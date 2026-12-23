@@ -10,18 +10,18 @@ The refactoring standard is `docs/agents/refactoring.md`; `check-it`'s refactori
 
 ## Development
 
-Gates, interop tests and fixture recording: `docs/development.md`.
+Before committing, run the gates in `docs/development.md`. Read it too before running interop tests, fuzzing or an example. Before recording a fixture or probing a server, read `docs/recording-fixtures.md`.
 
 ## Agent skills
 
 ### Issue tracker
 
-Issues are tracked in GitHub Issues for `kihyun1998/justvnc` (via the `gh` CLI). See `docs/agents/issue-tracker.md`.
+Before reading or changing a GitHub issue, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+Before applying a triage label, read `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Before exploring the code or naming a concept, read `docs/agents/domain.md`: it says how to use `GLOSSARY.md` and `docs/adr/`.

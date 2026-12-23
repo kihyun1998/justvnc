@@ -173,7 +173,7 @@ The Proxy frames every message in both directions without decoding pixels, and n
 
 ## Development
 
-Gates, interop tests and fixture recording: [`docs/development.md`](docs/development.md).
+Gates and interop tests: [`docs/development.md`](docs/development.md). Fixture recording: [`docs/recording-fixtures.md`](docs/recording-fixtures.md).
 
 ## License
 
