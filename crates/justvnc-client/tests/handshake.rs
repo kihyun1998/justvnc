@@ -1,5 +1,5 @@
 use justvnc_client::{
-    ClientConfig, ClientSession, Error, Event, HandshakeError, Limits, PixelFormat,
+    ClientConfig, ClientSession, Encoding, Error, Event, HandshakeError, Limits, PixelFormat,
 };
 
 const TIGERVNC_NONE: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
@@ -69,6 +69,36 @@ fn completes_a_3_8_none_handshake_with_tigervnc() {
         }
     );
     assert!(session.poll_event().is_none());
+}
+
+#[test]
+fn asks_for_the_chosen_encodings_in_their_order_after_the_pseudo_encodings() {
+    // DesktopSize (-223) and LastRect (-224), then what was chosen: ZRLE is 16, CopyRect 1.
+    let cases: [(Vec<Encoding>, &[u8]); 2] = [
+        (
+            vec![Encoding::Zrle, Encoding::CopyRect],
+            &[
+                2, 0, 0, 4, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x20, 0, 0, 0, 16, 0, 0, 0, 1,
+            ],
+        ),
+        (
+            vec![],
+            &[2, 0, 0, 2, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x20],
+        ),
+    ];
+    for (encodings, set_encodings) in cases {
+        let mut session = ClientSession::new(ClientConfig {
+            encodings,
+            ..ClientConfig::default()
+        });
+
+        receive(&mut session, TIGERVNC_NONE).unwrap();
+
+        assert_eq!(
+            drain_transmit(&mut session),
+            [&b"RFB 003.008\n\x01\x01"[..], set_encodings].concat()
+        );
+    }
 }
 
 #[test]

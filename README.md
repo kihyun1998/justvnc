@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ClientConfig` takes a password for VNC authentication and a pixel format to ask for. `justvnc::client::Framebuffer` applies the events to a whole-screen buffer.
+`ClientConfig` takes a password for VNC authentication, a pixel format to ask for, and the encodings to ask for, most preferred first, such as `encodings: vec![Encoding::Zrle, Encoding::CopyRect]`. By default it asks for CopyRect, Tight, ZRLE and Raw. The order is a hint the server may ignore; an encoding left out is one the server should not use, except Raw, which it may always send. `justvnc::client::Framebuffer` applies the events to a whole-screen buffer.
 
 ## Server
 

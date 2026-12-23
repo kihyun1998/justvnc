@@ -9,7 +9,7 @@ pub use justvnc_proto::{
     CutText, DesktopName, HandshakeError, Limits, MessageError, NotLatin1, Password, PixelFormat,
     ProtocolVersion, Rect, ServerInit,
 };
-pub use session::{ClientConfig, ClientSession, Error, Event, Rectangle};
+pub use session::{ClientConfig, ClientSession, Encoding, Error, Event, Rectangle};
 
 #[cfg(feature = "tokio")]
 pub mod tokio;

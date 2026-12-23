@@ -3,7 +3,7 @@
 
 mod common;
 
-use justvnc_client::{ClientConfig, ClientSession, Event, Rect, Rectangle};
+use justvnc_client::{ClientConfig, ClientSession, Encoding, Event, Rect, Rectangle};
 
 /// TigerVNC (256x128) answering two full updates of `make_zrle_image.py`'s image in Tight, with
 /// JPEG quality level 8 (-24) offered: each update holds two JPEG rectangles and a fill.
@@ -98,25 +98,25 @@ fn decodes_tigervncs_jpeg_as_libjpeg_does() {
     }
 }
 
+fn set_encodings(config: ClientConfig) -> Vec<i32> {
+    let mut session = ClientSession::new(config);
+    // Up to the end of ServerInit; SetEncodings follows the 14 handshake bytes it sends.
+    let start = 12 + 1 + usize::from(SERVER[12]) + 4;
+    let name = u32::from_be_bytes(SERVER[start + 20..start + 24].try_into().unwrap()) as usize;
+    session.receive(&SERVER[..start + 24 + name]).unwrap();
+    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
+        .flatten()
+        .collect();
+    transmit[14 + 4..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|e| i32::from_be_bytes(*e))
+        .collect()
+}
+
 #[test]
 fn asks_for_jpeg_quality_8_by_default_and_none_when_unset() {
-    let set_encodings = |config: ClientConfig| {
-        let mut session = ClientSession::new(config);
-        // Up to the end of ServerInit; SetEncodings follows the 14 handshake bytes it sends.
-        let start = 12 + 1 + usize::from(SERVER[12]) + 4;
-        let name = u32::from_be_bytes(SERVER[start + 20..start + 24].try_into().unwrap()) as usize;
-        session.receive(&SERVER[..start + 24 + name]).unwrap();
-        let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-            .flatten()
-            .collect();
-        transmit[14 + 4..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|e| i32::from_be_bytes(*e))
-            .collect::<Vec<i32>>()
-    };
-
     let default = set_encodings(ClientConfig::default());
     let unset = set_encodings(ClientConfig {
         jpeg_quality: None,
@@ -126,4 +126,25 @@ fn asks_for_jpeg_quality_8_by_default_and_none_when_unset() {
     // rfbproto: quality levels run from -32 (0) to -23 (9).
     assert_eq!(default.last(), Some(&-24));
     assert!(!unset.iter().any(|e| (-32..=-23).contains(e)), "{unset:?}");
+}
+
+#[test]
+fn asks_for_a_jpeg_quality_only_with_tight() {
+    let choosing = |encodings| {
+        set_encodings(ClientConfig {
+            encodings,
+            jpeg_quality: Some(5),
+            ..ClientConfig::default()
+        })
+    };
+
+    let without = choosing(vec![Encoding::Zrle, Encoding::Raw]);
+    let with = choosing(vec![Encoding::Raw, Encoding::Tight]);
+
+    // rfbproto: quality levels run from -32 (0) to -23 (9).
+    assert!(
+        !without.iter().any(|e| (-32..=-23).contains(e)),
+        "{without:?}"
+    );
+    assert_eq!(with.last(), Some(&-27));
 }

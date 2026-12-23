@@ -8,27 +8,39 @@ use justvnc_proto::{
     client_message, encoding,
 };
 
-/// Encodings the session asks for, most preferred first.
-const ENCODINGS: [i32; 6] = [
-    encoding::DESKTOP_SIZE,
-    encoding::LAST_RECT,
-    encoding::COPY_RECT,
-    encoding::TIGHT,
-    encoding::ZRLE,
-    encoding::RAW,
-];
+const PSEUDO_ENCODINGS: [i32; 2] = [encoding::DESKTOP_SIZE, encoding::LAST_RECT];
 
-/// The encodings to offer: `ENCODINGS`, then a JPEG quality level when one is configured.
 fn encodings(config: &ClientConfig) -> Vec<i32> {
-    #[cfg_attr(not(feature = "jpeg"), allow(unused_mut))]
-    let mut encodings = ENCODINGS.to_vec();
+    let mut encodings = PSEUDO_ENCODINGS.to_vec();
+    encodings.extend(config.encodings.iter().map(|e| e.number()));
     #[cfg(feature = "jpeg")]
-    if let Some(level) = config.jpeg_quality {
+    if let Some(level) = config.jpeg_quality
+        && config.encodings.contains(&Encoding::Tight)
+    {
         encodings.push(encoding::JPEG_QUALITY_LOWEST + i32::from(level.min(9)));
     }
-    #[cfg(not(feature = "jpeg"))]
-    let _ = config;
     encodings
+}
+
+/// An encoding the session can ask the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Encoding {
+    Raw,
+    CopyRect,
+    Zrle,
+    Tight,
+}
+
+impl Encoding {
+    fn number(self) -> i32 {
+        match self {
+            Self::Raw => encoding::RAW,
+            Self::CopyRect => encoding::COPY_RECT,
+            Self::Zrle => encoding::ZRLE,
+            Self::Tight => encoding::TIGHT,
+        }
+    }
 }
 
 /// How a client session behaves.
@@ -41,8 +53,11 @@ pub struct ClientConfig {
     /// Pixel format to ask the server for. Without one, the server's own format is used.
     pub pixel_format: Option<PixelFormat>,
     pub limits: Limits,
+    /// Encodings to ask the server for, most preferred first. The order is a hint the server may
+    /// ignore, and a server may send Raw even when it is not listed.
+    pub encodings: Vec<Encoding>,
     /// JPEG quality level to ask for, 0 (lowest) to 9 (highest); above 9 is taken as 9. Without
-    /// one, servers send no JPEG.
+    /// one, servers send no JPEG. Asked for only when `encodings` holds Tight.
     #[cfg(feature = "jpeg")]
     pub jpeg_quality: Option<u8>,
 }
@@ -54,6 +69,12 @@ impl Default for ClientConfig {
             password: None,
             pixel_format: None,
             limits: Limits::default(),
+            encodings: vec![
+                Encoding::CopyRect,
+                Encoding::Tight,
+                Encoding::Zrle,
+                Encoding::Raw,
+            ],
             #[cfg(feature = "jpeg")]
             jpeg_quality: Some(8),
         }

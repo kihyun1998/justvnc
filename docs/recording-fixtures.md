@@ -23,7 +23,7 @@ python interop/record_updates.py 127.0.0.1 15930 <prefix> --exec "podman exec jv
   "run:(xlogo -geometry 40x40+8+8 &); sleep 1" full "run:xdotool search --class xlogo windowmove 50 30" incremental full
 ```
 
-By default it offers the session's encodings (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw); `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
+By default it offers the encodings the session asks for by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw); `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
 
 ```sh
 python interop/make_zrle_image.py zrle-test.xwd

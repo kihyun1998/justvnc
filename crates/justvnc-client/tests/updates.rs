@@ -1,7 +1,8 @@
 mod common;
 
 use justvnc_client::{
-    ClientConfig, ClientSession, Error, Event, Framebuffer, Limits, MessageError, PixelFormat, Rect,
+    ClientConfig, ClientSession, Encoding, Error, Event, Framebuffer, Limits, MessageError,
+    PixelFormat, Rect,
 };
 
 const RETRO_SERVER: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none-retro-update.server.bin");
@@ -81,6 +82,24 @@ fn rebuilds_tigervncs_screen_from_a_raw_update() {
             assert_eq!(pixel, expected, "pixel ({x}, {y})");
         }
     }
+}
+
+#[test]
+fn accepts_raw_rectangles_it_did_not_ask_for() {
+    let mut session = ClientSession::new(ClientConfig {
+        encodings: vec![Encoding::Zrle],
+        ..ClientConfig::default()
+    });
+
+    session.receive(RETRO_SERVER).unwrap();
+
+    let events = drain_events(&mut session);
+    let rectangles = events
+        .iter()
+        .filter(|e| matches!(e, Event::Rectangle(_)))
+        .count();
+    assert_eq!(rectangles, 5);
+    assert_eq!(events.last(), Some(&Event::UpdateComplete));
 }
 
 /// Server bytes up to the end of ServerInit in the retro recording.

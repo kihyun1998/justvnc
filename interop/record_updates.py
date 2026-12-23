@@ -10,7 +10,7 @@ STEP is one of:
 
 The client side is scripted: an RFB 3.8 handshake with security type None, ClientInit with the
 shared flag set, and SetEncodings: by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), the list justvnc's
-client session sends, or --encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize and LastRect
+client session sends by default, or --encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize and LastRect
 rectangles are read, ZRLE and Tight only by their sizes and lengths (Tight with 3-byte TPIXELs);
 any other encoding stops the script. --pixel-format sends SetPixelFormat before SetEncodings;
 F is bits-per-pixel,depth,big-endian,red-max,green-max,blue-max,red-shift,green-shift,blue-shift

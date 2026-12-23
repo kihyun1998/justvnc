@@ -4,10 +4,14 @@
 //! The tests share the server's clipboard and pointer, so they must not run in parallel.
 #![cfg(feature = "tokio")]
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justvnc_client::tokio::{Connection, connect};
-use justvnc_client::{ClientConfig, CutText, Event, Framebuffer, Rect};
+use justvnc_client::{ClientConfig, CutText, Encoding, Event, Framebuffer, Rect};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 async fn connect_to_tigervnc() -> Connection<TcpStream> {
@@ -29,8 +33,8 @@ fn exec_in_container(command: &str) -> Vec<u8> {
     output.stdout
 }
 
-async fn next_matching(
-    connection: &mut Connection<TcpStream>,
+async fn next_matching<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
     wanted: impl Fn(&Event) -> bool,
 ) -> Event {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -215,7 +219,10 @@ fn matches_stipple(
         })
 }
 
-async fn read_update(connection: &mut Connection<TcpStream>, frame: &mut Framebuffer) {
+async fn read_update<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
+    frame: &mut Framebuffer,
+) {
     loop {
         let event = next_matching(connection, |_| true).await;
         frame.apply(&event);
@@ -223,6 +230,22 @@ async fn read_update(connection: &mut Connection<TcpStream>, frame: &mut Framebu
             return;
         }
     }
+}
+
+async fn full_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
+) -> Framebuffer {
+    let (width, height) = (connection.desktop().width, connection.desktop().height);
+    let mut frame = Framebuffer::new(width, height, connection.pixel_format());
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    connection.request_update(false, area).await.unwrap();
+    read_update(connection, &mut frame).await;
+    frame
 }
 
 /// Moves the pointer to (`x`, `y`) and reads updates until the cursor Xvnc draws is there and
@@ -261,22 +284,80 @@ async fn move_pointer_until_drawn(
 #[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
 async fn moves_tigervncs_pointer() {
     let mut connection = connect_to_tigervnc().await;
-    let desktop = connection.desktop().clone();
-    let (width, height) = (desktop.width, desktop.height);
-    let centre = (width / 2, height / 2);
-    let mut frame = Framebuffer::new(width, height, connection.pixel_format());
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    connection.request_update(false, area).await.unwrap();
-    read_update(&mut connection, &mut frame).await;
+    let mut frame = full_frame(&mut connection).await;
+    let centre = (frame.width() / 2, frame.height() / 2);
     move_pointer_until_drawn(&mut connection, &mut frame, centre, (200, 100)).await;
 
     move_pointer_until_drawn(&mut connection, &mut frame, (200, 100), centre).await;
 
     // Leave the pointer where a fresh Xvnc has it, so other tests see the cursor at the centre.
     move_pointer_until_drawn(&mut connection, &mut frame, centre, (200, 100)).await;
+}
+
+struct CountingStream {
+    stream: TcpStream,
+    received: usize,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.received += buf.filled().len() - before;
+        result
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
+async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
+    let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
+    let stream = CountingStream {
+        stream: TcpStream::connect(addr).await.unwrap(),
+        received: 0,
+    };
+    let config = ClientConfig {
+        encodings: vec![Encoding::Zrle],
+        ..ClientConfig::default()
+    };
+    let mut connection = connect(stream, config).await.unwrap();
+
+    let frame = full_frame(&mut connection).await;
+
+    assert_eq!((frame.width(), frame.height()), (1024, 768));
+    let (cursor_xs, cursor_ys) = cursor_box(512, 384);
+    assert!(matches_stipple(&frame, 0..1024, 0..cursor_ys.start));
+    assert!(matches_stipple(&frame, 0..1024, cursor_ys.end..768));
+    assert!(matches_stipple(
+        &frame,
+        0..cursor_xs.start,
+        cursor_ys.clone()
+    ));
+    assert!(matches_stipple(&frame, cursor_xs.end..1024, cursor_ys));
+    // RFC 6143 7.5.2: a server may answer in Raw whatever was asked for. Raw pixels alone would
+    // take 1024 x 768 x 4 bytes.
+    let received = connection.into_parts().0.received;
+    assert!(received < 1024 * 768 * 4, "{received} bytes received");
 }
