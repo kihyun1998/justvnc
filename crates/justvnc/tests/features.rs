@@ -54,3 +54,15 @@ fn frames_turns_on_the_exporter() {
 
     assert_eq!(config.keyframe_interval, std::time::Duration::from_secs(60));
 }
+
+#[cfg(all(feature = "client", feature = "tls"))]
+#[test]
+fn tls_reaches_the_client_roles_tokio_driver() {
+    use justvnc::client::tokio::ConnectError;
+
+    assert!(
+        ConnectError::CertificateRefused
+            .to_string()
+            .contains("certificate")
+    );
+}

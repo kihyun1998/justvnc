@@ -1,6 +1,9 @@
 //! Helpers shared by the session tests.
 #![allow(dead_code)]
 
+#[cfg(feature = "tls")]
+pub mod tls;
+
 use justvnc_client::{ClientConfig, ClientSession, Event};
 
 /// What TigerVNC sent up to the end of ServerInit: a 48x24 desktop, 32 bits per pixel,

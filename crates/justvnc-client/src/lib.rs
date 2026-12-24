@@ -13,7 +13,8 @@ pub use justvnc_proto::{
     ProtocolVersion, Rect, ServerInit,
 };
 pub use session::{
-    ClientConfig, ClientSession, Cursor, CutTextError, Encoding, Error, Event, Rectangle,
+    ClientConfig, ClientSession, Cursor, CutTextError, Encoding, Encryption, Error, Event,
+    Rectangle,
 };
 
 #[cfg(feature = "tokio")]

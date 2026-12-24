@@ -58,13 +58,31 @@ impl Encoding {
     }
 }
 
+/// Whether a session has to be encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encryption {
+    /// Encrypted where the server and the host can do it, and unencrypted otherwise.
+    /// [`ClientSession::is_encrypted`] says which. Somebody on the network can bring such a session
+    /// down to an unencrypted one: use `Require` for a server that was encrypted before.
+    #[default]
+    Prefer,
+    /// Encrypted, or the handshake fails with [`HandshakeError::EncryptionUnavailable`] before a
+    /// credential is sent.
+    Require,
+}
+
 /// How a client session behaves.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// Ask the server to leave other clients connected (ClientInit shared-flag).
     pub shared: bool,
-    /// Password for VNC authentication. Without one, VNC authentication is never chosen.
+    /// Password for VNC authentication, which is never chosen without one, and for X509Plain, which
+    /// gives it to the server as it is, inside TLS.
     pub password: Option<Password>,
+    /// User name for a server that asks for one with the password, over TLS (VeNCrypt's X509Plain).
+    pub username: Option<String>,
+    /// Whether the session has to be encrypted.
+    pub encryption: Encryption,
     /// Pixel format to ask the server for. Without one, the server's own format is used.
     pub pixel_format: Option<PixelFormat>,
     pub limits: Limits,
@@ -93,6 +111,8 @@ impl Default for ClientConfig {
         Self {
             shared: true,
             password: None,
+            username: None,
+            encryption: Encryption::Prefer,
             pixel_format: None,
             limits: Limits::default(),
             encodings: vec![
@@ -112,6 +132,12 @@ impl Default for ClientConfig {
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The server waits for TLS. Comes only in a session made `with_tls`, before
+    /// [`Event::Connected`]. The host sends what [`ClientSession::poll_transmit`] still has, does
+    /// the TLS handshake over the same stream, judges the server's certificate, and calls
+    /// [`ClientSession::tls_started`]. No credential has been sent yet: a host that does not trust
+    /// the certificate closes the connection instead.
+    StartTls,
     /// The handshake completed and the server described its desktop.
     Connected(ServerInit),
     /// Pixels for part of the framebuffer.
@@ -194,8 +220,8 @@ pub enum CutTextError {
     TooLong { max: u32 },
 }
 
-/// The client role as a state machine: bytes in, events and bytes to send out.
-#[derive(Debug)]
+/// The client role as a state machine: bytes in, events and bytes to send out. Its `Debug` output
+/// leaves out the bytes waiting to be sent, which can hold a password.
 pub struct ClientSession {
     phase: Phase,
     requested_format: Option<PixelFormat>,
@@ -205,6 +231,7 @@ pub struct ClientSession {
     desktop_size: DesktopSize,
     events: VecDeque<Event>,
     transmit: VecDeque<u8>,
+    encrypted: bool,
     failed: Option<Error>,
 }
 
@@ -223,12 +250,15 @@ enum Phase {
 impl ClientSession {
     pub fn new(config: ClientConfig) -> Self {
         let encodings = encodings(&config);
+        let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
+        if let Some(username) = config.username {
+            handshake = handshake.with_username(username);
+        }
+        if config.encryption == Encryption::Require {
+            handshake = handshake.requiring_encryption();
+        }
         Self {
-            phase: Phase::Handshake(ClientHandshake::new(
-                config.shared,
-                config.password,
-                config.limits,
-            )),
+            phase: Phase::Handshake(handshake),
             requested_format: config.pixel_format,
             limits: config.limits,
             encodings,
@@ -236,8 +266,34 @@ impl ClientSession {
             desktop_size: DesktopSize::default(),
             events: VecDeque::new(),
             transmit: VecDeque::new(),
+            encrypted: false,
             failed: None,
         }
+    }
+
+    /// Lets the session choose VeNCrypt with a certificate, for a host that can do TLS: one that
+    /// answers [`Event::StartTls`]. Call it before the first `receive`: it comes too
+    /// late once the security type is chosen, and does nothing after the handshake.
+    pub fn with_tls(mut self) -> Self {
+        if let Phase::Handshake(handshake) = self.phase {
+            self.phase = Phase::Handshake(handshake.with_tls());
+        }
+        self
+    }
+
+    /// The host has TLS up and trusts the server's certificate: from now on the session takes
+    /// decrypted bytes, and what it gives to send, a password among it, goes out encrypted. Does
+    /// nothing unless the session waits for TLS ([`Event::StartTls`]).
+    pub fn tls_started(&mut self) {
+        if let Phase::Handshake(handshake) = &mut self.phase {
+            handshake.tls_started();
+            self.encrypted = handshake.is_encrypted();
+        }
+    }
+
+    /// Whether the session runs inside TLS.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
 
     /// Feeds bytes received from the server. After an error, every later call returns it again.
@@ -329,7 +385,11 @@ impl ClientSession {
     fn process(&mut self, data: &[u8]) -> Result<(), Error> {
         let data = match &mut self.phase {
             Phase::Handshake(handshake) => {
+                let waited = handshake.wants_tls();
                 let Some(init) = handshake.receive(data).map_err(Error::Handshake)? else {
+                    if handshake.wants_tls() && !waited {
+                        self.events.push_back(Event::StartTls);
+                    }
                     return Ok(());
                 };
                 let remaining = handshake.take_remaining();
@@ -461,6 +521,17 @@ impl ClientSession {
         }
         received.drain(..start);
         Ok(())
+    }
+}
+
+impl std::fmt::Debug for ClientSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientSession")
+            .field("phase", &self.phase)
+            .field("encrypted", &self.encrypted)
+            .field("events", &self.events)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
     }
 }
 

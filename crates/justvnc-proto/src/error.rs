@@ -18,6 +18,28 @@ pub enum HandshakeError {
     UnexpectedSecurityType { value: u32 },
     /// None of the security types the server offered is one this session accepts.
     NoSupportedSecurityType { offered: Vec<u8> },
+    /// The server requires a user name and a password (VeNCrypt's X509Plain). The fields say which
+    /// of them no value was configured for.
+    CredentialsRequired { username: bool, password: bool },
+    /// Encryption is required, and the server offered no encrypted login this session can do.
+    /// `offered` holds the server's security types, or its VeNCrypt subtypes where it was asked for
+    /// them. No credential was sent.
+    EncryptionUnavailable { offered: Vec<u32> },
+    /// The server speaks a VeNCrypt version other than 0.2.
+    UnsupportedVeNCryptVersion { major: u8, minor: u8 },
+    /// The server refused VeNCrypt version 0.2.
+    VeNCryptVersionRefused,
+    /// The server chose VeNCrypt and listed no subtype.
+    NoVeNCryptSubtypes,
+    /// None of the VeNCrypt subtypes the server offered is one this session accepts. The security
+    /// type is chosen by then: a caller that wants to try the server's other security types
+    /// connects again without TLS.
+    NoSupportedVeNCryptSubtype { offered: Vec<u32> },
+    /// The server refused the VeNCrypt subtype it had offered.
+    VeNCryptSubtypeRefused { subtype: u32 },
+    /// Bytes arrived after the server's go-ahead for TLS and before TLS. An honest server waits for
+    /// the client there, so somebody on the network may have put them in.
+    DataBeforeTls,
     /// Authentication failed: the server reported it, or (server role) the host rejected the
     /// response. Only 3.8 carries a reason.
     SecurityFailed { reason: Option<String> },
@@ -78,6 +100,36 @@ impl std::fmt::Display for HandshakeError {
                 f,
                 "none of the security types the server offered ({offered:?}) is supported"
             ),
+            Self::CredentialsRequired { username, password } => {
+                let missing = match (username, password) {
+                    (true, true) => "neither is",
+                    (true, false) => "no user name is",
+                    _ => "no password is",
+                };
+                write!(
+                    f,
+                    "the server requires a user name and a password, and {missing} set"
+                )
+            }
+            Self::EncryptionUnavailable { offered } => write!(
+                f,
+                "encryption is required, and no login the server offered ({offered:?}) is encrypted \
+                 in a way that is supported"
+            ),
+            Self::UnsupportedVeNCryptVersion { major, minor } => write!(
+                f,
+                "the server speaks VeNCrypt {major}.{minor}, which is not supported"
+            ),
+            Self::VeNCryptVersionRefused => f.write_str("the server refused VeNCrypt 0.2"),
+            Self::NoVeNCryptSubtypes => f.write_str("the server offered no VeNCrypt subtype"),
+            Self::NoSupportedVeNCryptSubtype { offered } => write!(
+                f,
+                "none of the VeNCrypt subtypes the server offered ({offered:?}) is supported"
+            ),
+            Self::VeNCryptSubtypeRefused { subtype } => {
+                write!(f, "the server refused its VeNCrypt subtype {subtype}")
+            }
+            Self::DataBeforeTls => f.write_str("the server sent data before TLS was started"),
             Self::SecurityFailed { reason: None } => f.write_str("authentication failed"),
             Self::SecurityFailed {
                 reason: Some(reason),

@@ -1,6 +1,7 @@
 """Records both directions of an RFB handshake with a real server, up to ServerInit.
 
 Usage: python record_handshake.py HOST PORT OUT_PREFIX [--version 3.3|3.7|3.8] [--password PW] [--update]
+       [--vencrypt SUBTYPE [--username NAME]]
 
 The client side is scripted: it answers with --version (default 3.8), picks the first security
 type the server offers that it can do (None, or VNC authentication when --password is given),
@@ -9,12 +10,20 @@ set. With --update it then sends SetEncodings (DesktopSize, CopyRect, Raw) and a
 and reads one FramebufferUpdate of Raw and DesktopSize rectangles. Server bytes go to
 OUT_PREFIX.server.bin and client bytes to OUT_PREFIX.client.bin. It stops at the end of ServerInit
 (or of the update) or when the server closes.
+
+With --vencrypt it picks VeNCrypt and that subtype: 1, 2, 260 (X509None), 261 (X509Vnc) or 262
+(X509Plain). It takes any certificate. What crosses inside TLS goes, decrypted, to
+OUT_PREFIX.tls.server.bin and OUT_PREFIX.tls.client.bin.
 """
 import argparse
 import socket
+import ssl
 import struct
 
 from Crypto.Cipher import DES
+
+VENCRYPT = 19
+X509_NONE, X509_VNC, X509_PLAIN = 260, 261, 262
 
 
 def vnc_auth_response(password, challenge):
@@ -31,10 +40,22 @@ def main():
     p.add_argument("--version", default="3.8", choices=["3.3", "3.7", "3.8"])
     p.add_argument("--password")
     p.add_argument("--update", action="store_true")
+    p.add_argument("--vencrypt", type=int, choices=[1, 2, X509_NONE, X509_VNC, X509_PLAIN])
+    p.add_argument("--username", default="")
     a = p.parse_args()
 
     sock = socket.create_connection((a.host, a.port), timeout=10)
     server, client = bytearray(), bytearray()
+    recorded = {"": (server, client)}
+
+    def start_tls():
+        nonlocal sock, server, client
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        sock = context.wrap_socket(sock)
+        server, client = bytearray(), bytearray()
+        recorded[".tls"] = (server, client)
 
     def read(n):
         data = b""
@@ -68,13 +89,30 @@ def main():
                 return
             offered = read(count)
             usable = [t for t in offered if t == 1 or (t == 2 and a.password is not None)]
+            if a.vencrypt is not None:
+                usable = [t for t in offered if t == VENCRYPT]
             if not usable:
                 return
             chosen = usable[0]
             send(bytes([chosen]))
-        if chosen == 2:
+        if chosen == VENCRYPT:
+            read(2)
+            send(bytes([0, 2]))
+            if read(1) != b"\0":
+                return
+            read(4 * read(1)[0])
+            chosen = a.vencrypt
+            send(struct.pack(">I", chosen))
+            if chosen >= X509_NONE:
+                if read(1) != b"\1":
+                    return
+                start_tls()
+        if chosen in (2, X509_VNC):
             send(vnc_auth_response(a.password, read(16)))
-        if chosen == 2 or a.version == "3.8":
+        if chosen == X509_PLAIN:
+            username, password = a.username.encode(), a.password.encode()
+            send(struct.pack(">II", len(username), len(password)) + username + password)
+        if chosen != 1 or a.version == "3.8":
             if u32() != 0:
                 if a.version == "3.8":
                     read(u32())
@@ -96,10 +134,11 @@ def main():
         pass
     finally:
         sock.close()
-        for suffix, data in (("server", server), ("client", client)):
-            with open(f"{a.out_prefix}.{suffix}.bin", "wb") as f:
-                f.write(data)
-        print(f"server {len(server)} bytes, client {len(client)} bytes -> {a.out_prefix}.*.bin")
+        for part, (server, client) in recorded.items():
+            for suffix, data in (("server", server), ("client", client)):
+                with open(f"{a.out_prefix}{part}.{suffix}.bin", "wb") as f:
+                    f.write(data)
+            print(f"server {len(server)} bytes, client {len(client)} bytes -> {a.out_prefix}{part}.*.bin")
 
 
 if __name__ == "__main__":

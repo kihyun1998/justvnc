@@ -17,11 +17,12 @@ Nothing is on by default. Turn on the roles you use:
 | `record` | `justvnc::record`: Recordings of sessions, written and read; with `client`, replayed |
 | `frames` | Recordings exported as PNG keyframes and changed regions, with an index |
 | `tokio` | the Tokio drivers of whichever roles are on |
+| `tls` | TLS for the client role's Tokio driver, with rustls; includes that driver |
 | `jpeg` | Tight JPEG for the client role and the decoder, in pure Rust |
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
 
 ## Client
 
@@ -56,6 +57,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 The server's cursor comes as `Event::Cursor`, an RGBA image to draw at the user's own mouse position, so that the pointer does not wait for the network. The server then leaves the pointer out of the screen: a program that does not draw the cursor sets `cursor: false`.
 
 With `desktop_size_requests: true` a program can ask the server for another desktop size, such as its window's. `Event::ServerTakesDesktopSize` says that the server knows the request, `request_desktop_size(width, height)` makes it, and `Event::DesktopSizeAnswered` says what came of it, though a server may never answer. It is off by default because servers then answer a full update request with the size, and TigerVNC with no pixels until the next incremental request.
+
+### Encryption
+
+With the `tls` feature, `connect_tls` encrypts the session where the server has a certificate (VeNCrypt). It checks the certificate against the ones the operating system trusts. Many VNC servers have a self-signed one, so a certificate that does not pass is handed to a function of yours, and the connection goes on only if that returns `true`:
+
+```toml
+justvnc = { version = "0.0.0", features = ["client", "tls"] }
+```
+
+```rust,no_run
+use justvnc::client::tokio::{UntrustedCertificate, connect_tls};
+use justvnc::client::{ClientConfig, Encryption};
+use tokio::net::TcpStream;
+
+/// The fingerprint a person compared with the server's own once.
+const KNOWN: [u8; 32] = [0; 32];
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let stream = TcpStream::connect("vnc.example:5900").await?;
+    let config = ClientConfig {
+        username: Some("alice".into()),
+        password: Some("secret".into()),
+        encryption: Encryption::Require,
+        ..ClientConfig::default()
+    };
+    let accept = |certificate: UntrustedCertificate| async move { certificate.sha256 == KNOWN };
+    let connection = connect_tls(stream, "vnc.example", config, accept).await?;
+    assert!(connection.is_encrypted());
+    Ok(())
+}
+```
+
+No credential is sent before the certificate is accepted. By default (`Encryption::Prefer`) a server without a certificate is still logged in to, unencrypted, and `is_encrypted` says so. TigerVNC's default settings are such a server: its encryption is anonymous, which this crate does not support. `Encryption::Require` makes that an error instead.
 
 ## Server
 

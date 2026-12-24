@@ -1,5 +1,11 @@
 #![cfg_attr(
-    all(feature = "client", feature = "server", feature = "proxy", feature = "tokio"),
+    all(
+        feature = "client",
+        feature = "server",
+        feature = "proxy",
+        feature = "tokio",
+        feature = "tls"
+    ),
     doc = include_str!("../../../README.md")
 )]
 //! Rust VNC (RFB): client, server and Proxy roles, each behind a feature.

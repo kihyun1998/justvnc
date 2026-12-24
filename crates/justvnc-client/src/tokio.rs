@@ -7,6 +7,12 @@ use crate::{
     ServerInit,
 };
 
+#[cfg(feature = "tls")]
+mod tls;
+
+#[cfg(feature = "tls")]
+pub use tls::{MaybeTls, UntrustedCertificate, connect_tls};
+
 const READ_BUFFER: usize = 64 * 1024;
 
 /// A client role connected to a server whose handshake has completed.
@@ -25,6 +31,17 @@ pub enum ConnectError {
     Io(std::io::Error),
     /// The server closed the connection.
     Closed,
+    /// The server's name given to [`connect_tls`] is neither a DNS name nor an IP address. Nothing
+    /// was sent.
+    #[cfg(feature = "tls")]
+    InvalidServerName,
+    /// The TLS handshake failed. No credential was sent.
+    #[cfg(feature = "tls")]
+    Tls(std::io::Error),
+    /// The server's certificate is not trusted, and the caller did not accept it. No credential was
+    /// sent.
+    #[cfg(feature = "tls")]
+    CertificateRefused,
 }
 
 /// Why [`Connection::send_cut_text`] failed.
@@ -43,14 +60,23 @@ pub enum RequestDesktopSizeError {
     Connection(ConnectError),
 }
 
-/// Runs the client handshake over `stream`.
+/// Runs the client handshake over `stream`. It cannot do TLS: it logs in unencrypted, and fails
+/// where [`ClientConfig::encryption`] is [`Encryption::Require`](crate::Encryption::Require).
 pub async fn connect<S>(stream: S, config: ClientConfig) -> Result<Connection<S>, ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut stream = stream;
-    let mut session = ClientSession::new(config);
-    let mut buf = vec![0u8; READ_BUFFER];
+    finish_handshake(stream, ClientSession::new(config), vec![0; READ_BUFFER]).await
+}
+
+async fn finish_handshake<S>(
+    mut stream: S,
+    mut session: ClientSession,
+    mut buf: Vec<u8>,
+) -> Result<Connection<S>, ConnectError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         if let Event::Connected(desktop) = next_event(&mut stream, &mut session, &mut buf).await? {
             return Ok(Connection {
@@ -132,6 +158,11 @@ impl<S> Connection<S> {
         &self.desktop
     }
 
+    /// Whether the session runs inside TLS.
+    pub fn is_encrypted(&self) -> bool {
+        self.session.is_encrypted()
+    }
+
     /// The pixel format rectangles arrive in.
     pub fn pixel_format(&self) -> PixelFormat {
         self.session
@@ -158,7 +189,11 @@ where
         if let Some(event) = session.poll_event() {
             return Ok(event);
         }
-        let n = stream.read(buf).await?;
+        let n = match stream.read(buf).await {
+            // rustls gives this where the server closes without TLS's close_notify.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            read => read?,
+        };
         if n == 0 {
             return Err(ConnectError::Closed);
         }
@@ -187,6 +222,16 @@ impl std::fmt::Display for ConnectError {
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
             Self::Closed => f.write_str("the server closed the connection"),
+            #[cfg(feature = "tls")]
+            Self::InvalidServerName => {
+                f.write_str("the server's name is neither a DNS name nor an IP address")
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => f.write_str("the TLS handshake failed"),
+            #[cfg(feature = "tls")]
+            Self::CertificateRefused => {
+                f.write_str("the server's certificate is not trusted and was not accepted")
+            }
         }
     }
 }
@@ -233,6 +278,10 @@ impl std::error::Error for ConnectError {
             Self::Protocol(e) => e.source(),
             Self::Io(e) => e.source(),
             Self::Closed => None,
+            #[cfg(feature = "tls")]
+            Self::Tls(e) => Some(e),
+            #[cfg(feature = "tls")]
+            Self::InvalidServerName | Self::CertificateRefused => None,
         }
     }
 }

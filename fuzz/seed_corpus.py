@@ -28,10 +28,30 @@ def write(target, name, data):
     (path / name).write_bytes(data)
 
 
+def write_vencrypt_handshake(fixture, name):
+    """What the server sent before TLS and, where it did TLS, inside it: a pair of fixtures."""
+    if name.endswith(".tls"):
+        return
+    before_tls = fixture.read_bytes()
+    if "-3.7-" in name:
+        # TigerVNC always says 3.8, and the recording client answered 3.7.
+        before_tls = b"RFB 003.007\n" + before_tls[12:]
+    inside = fixture.with_name(f"{name}.tls.server.bin")
+    rest = inside.read_bytes() if inside.exists() else b""
+    credentials = (1 if "none" not in name else 0) | (2 if "x509plain" in name else 0)
+    for chunk in (0, 7):
+        for encryption in (0, 8):
+            write("client_handshake", f"{name}-{chunk}-{encryption}",
+                  bytes([credentials | 4 | encryption, chunk, len(before_tls)]) + before_tls + rest)
+
+
 def main():
     for fixture in sorted(FIXTURES.glob("*.server.bin")):
         b = fixture.read_bytes()
         name = fixture.name.removesuffix(".server.bin")
+        if "-vencrypt-" in name:
+            write_vencrypt_handshake(fixture, name)
+            continue
         password = 1 if "vncauth" in name else 0
         for chunk in (0, 7):
             write("client_handshake", f"{name}-{chunk}", bytes([password, chunk]) + b)

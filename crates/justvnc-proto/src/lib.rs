@@ -15,6 +15,7 @@ pub mod server;
 mod server_init;
 pub mod server_message;
 pub mod tight;
+mod vencrypt;
 mod version;
 pub mod vnc_auth;
 

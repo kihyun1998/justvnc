@@ -1,11 +1,13 @@
 FROM ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools \
-      x11-utils x11-xkb-utils xsel x11-apps xdotool \
+      x11-utils x11-xkb-utils xsel x11-apps xdotool openssl \
  && rm -rf /var/lib/apt/lists/*
 COPY start.sh /start.sh
 EXPOSE 5900
 # VNC_PASSWORD set: security type VncAuth with that password. Unset: security type None.
+# TLS_USER set too: X509Plain for that user with that password, X509Vnc and X509None, with a
+# self-signed certificate made at the start.
 # x11-utils (xev), x11-xkb-utils (xkbbell), xsel, x11-apps (xlogo) and xdotool let interop
 # tests and fixture recordings act on the X side.
 CMD ["sh", "/start.sh"]

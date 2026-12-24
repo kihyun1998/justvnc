@@ -7,12 +7,25 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"], optional = true }
 justvnc-decode.workspace = true
 justvnc-proto.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 tokio = { version = "1.54.0", default-features = false, features = ["io-util"], optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 
 [features]
 tokio = ["dep:tokio"]
+# TLS with rustls in the tokio driver (tokio::connect_tls).
+tls = [
+    "tokio",
+    "tokio/rt",
+    "dep:aws-lc-rs",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio-rustls",
+]
 # Tight JPEG: decodes it and asks for it (ClientConfig::jpeg_quality).
 jpeg = ["justvnc-decode/jpeg"]
 
@@ -20,8 +33,9 @@ jpeg = ["justvnc-decode/jpeg"]
 arboard = "3.7"
 flate2 = "1.1"
 minifb = "0.29"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1.54.0", features = ["macros", "rt", "net", "time", "rt-multi-thread", "sync"] }
 
 [[example]]
 name = "viewer"
-required-features = ["tokio"]
+required-features = ["tls"]

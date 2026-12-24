@@ -83,6 +83,60 @@ fn says_what_happened() {
             "none of the security types the server offered ([16, 19]) is supported",
         ),
         (
+            Box::new(HandshakeError::CredentialsRequired {
+                username: true,
+                password: true,
+            }),
+            "the server requires a user name and a password, and neither is set",
+        ),
+        (
+            Box::new(HandshakeError::CredentialsRequired {
+                username: true,
+                password: false,
+            }),
+            "the server requires a user name and a password, and no user name is set",
+        ),
+        (
+            Box::new(HandshakeError::CredentialsRequired {
+                username: false,
+                password: true,
+            }),
+            "the server requires a user name and a password, and no password is set",
+        ),
+        (
+            Box::new(HandshakeError::EncryptionUnavailable {
+                offered: vec![258, 2],
+            }),
+            "encryption is required, and no login the server offered ([258, 2]) is encrypted in a \
+             way that is supported",
+        ),
+        (
+            Box::new(HandshakeError::UnsupportedVeNCryptVersion { major: 0, minor: 1 }),
+            "the server speaks VeNCrypt 0.1, which is not supported",
+        ),
+        (
+            Box::new(HandshakeError::VeNCryptVersionRefused),
+            "the server refused VeNCrypt 0.2",
+        ),
+        (
+            Box::new(HandshakeError::NoVeNCryptSubtypes),
+            "the server offered no VeNCrypt subtype",
+        ),
+        (
+            Box::new(HandshakeError::NoSupportedVeNCryptSubtype {
+                offered: vec![257, 258],
+            }),
+            "none of the VeNCrypt subtypes the server offered ([257, 258]) is supported",
+        ),
+        (
+            Box::new(HandshakeError::VeNCryptSubtypeRefused { subtype: 261 }),
+            "the server refused its VeNCrypt subtype 261",
+        ),
+        (
+            Box::new(HandshakeError::DataBeforeTls),
+            "the server sent data before TLS was started",
+        ),
+        (
             Box::new(HandshakeError::SecurityFailed { reason: None }),
             "authentication failed",
         ),
@@ -286,5 +340,25 @@ fn goes_into_a_boxed_error_with_the_question_mark() {
     assert_eq!(
         connect().unwrap_err().to_string(),
         "the server closed the connection"
+    );
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn says_what_went_wrong_with_tls() {
+    let why = std::io::Error::other("received fatal alert: HandshakeFailure");
+    let failed = ConnectError::Tls(why);
+    assert_eq!(failed.to_string(), "the TLS handshake failed");
+    assert_eq!(
+        failed.source().unwrap().to_string(),
+        "received fatal alert: HandshakeFailure"
+    );
+    assert_eq!(
+        ConnectError::InvalidServerName.to_string(),
+        "the server's name is neither a DNS name nor an IP address"
+    );
+    assert_eq!(
+        ConnectError::CertificateRefused.to_string(),
+        "the server's certificate is not trusted and was not accepted"
     );
 }

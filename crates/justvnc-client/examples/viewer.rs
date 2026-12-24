@@ -1,14 +1,19 @@
 //! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse,
 //! forwards keyboard, mouse and clipboard, and asks the Target for the window's size.
 //!
-//! cargo run -p justvnc-client --features tokio --example viewer -- HOST:PORT
+//! cargo run -p justvnc-client --features tls --example viewer -- HOST:PORT
 //!
-//! Set JUSTVNC_PASSWORD for VNC authentication.
+//! Set JUSTVNC_PASSWORD for VNC authentication, and JUSTVNC_USERNAME too for a server that asks for
+//! both. The session is encrypted where the server has a certificate; one that is not trusted is
+//! shown on the terminal, and only the answer "yes" goes on.
 
+use std::error::Error;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
-use justvnc_client::tokio::{RequestDesktopSizeError, SendCutTextError, connect};
+use justvnc_client::tokio::{
+    RequestDesktopSizeError, SendCutTextError, UntrustedCertificate, connect_tls,
+};
 use justvnc_client::{
     ClientConfig, Cursor, DesktopSizeAnswer, Event, Framebuffer, Password, PixelFormat, Rect,
 };
@@ -66,6 +71,7 @@ fn main() {
     let password = std::env::var("JUSTVNC_PASSWORD")
         .ok()
         .map(|p| Password::from(p.as_str()));
+    let username = std::env::var("JUSTVNC_USERNAME").ok();
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (update_tx, update_rx) = std_mpsc::channel();
     std::thread::spawn(move || {
@@ -75,6 +81,7 @@ fn main() {
             .unwrap();
         let reason = match runtime.block_on(run_connection(
             addr,
+            username,
             password,
             command_rx,
             update_tx.clone(),
@@ -87,8 +94,40 @@ fn main() {
     run_window(command_tx, update_rx);
 }
 
+/// Shows a certificate that is not trusted on the terminal, and asks.
+async fn ask_on_the_terminal(certificate: UntrustedCertificate) -> bool {
+    let fingerprint: Vec<String> = certificate
+        .sha256
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    eprintln!(
+        "the server's certificate is not trusted: {}\n\
+         its SHA-256 fingerprint: {}\n\
+         type yes to connect all the same:",
+        certificate.reason,
+        fingerprint.join(":")
+    );
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    });
+    matches!(answer.await, Ok(Ok(line)) if line.trim() == "yes")
+}
+
+fn with_sources(error: impl Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(e) = source {
+        text = format!("{text}: {e}");
+        source = e.source();
+    }
+    text
+}
+
 async fn run_connection(
     addr: String,
+    username: Option<String>,
     password: Option<Password>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: std_mpsc::Sender<Update>,
@@ -96,19 +135,29 @@ async fn run_connection(
     let stream = tokio::net::TcpStream::connect(&addr)
         .await
         .map_err(|e| e.to_string())?;
+    let host = addr.rsplit_once(':').map_or(&*addr, |(host, _)| host);
+    let host = host.trim_matches(['[', ']']);
     let config = ClientConfig {
+        username,
         password,
         pixel_format: Some(XRGB8888),
         desktop_size_requests: true,
         ..ClientConfig::default()
     };
-    let mut connection = connect(stream, config).await.map_err(|e| e.to_string())?;
+    let mut connection = connect_tls(stream, host, config, ask_on_the_terminal)
+        .await
+        .map_err(with_sources)?;
     let desktop = connection.desktop().clone();
     eprintln!(
-        "connected to {:?}, {}x{}",
+        "connected to {:?}, {}x{}, {}",
         desktop.name.to_string_lossy(),
         desktop.width,
-        desktop.height
+        desktop.height,
+        if connection.is_encrypted() {
+            "encrypted"
+        } else {
+            "not encrypted"
+        }
     );
     let mut framebuffer = Framebuffer::new(desktop.width, desktop.height, XRGB8888);
     let whole = |fb: &Framebuffer| Rect {

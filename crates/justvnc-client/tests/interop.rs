@@ -1,4 +1,4 @@
-//! Connects to a real VNC server. Run with `--features tokio -- --ignored --test-threads=1`,
+//! Connects to a real VNC server. Run with `--features tls -- --ignored --test-threads=1`,
 //! JUSTVNC_TIGERVNC_ADDR pointing at the container in `interop/tigervnc` and
 //! JUSTVNC_TIGERVNC_EXEC the command that runs a program inside it (e.g. `docker exec tigervnc`).
 //! The tests share the server's clipboard and pointer, so they must not run in parallel.
@@ -6,6 +6,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -493,9 +494,22 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
     .await;
 }
 
+#[derive(Debug)]
 struct CountingStream {
     stream: TcpStream,
     received: usize,
+    /// What the client sent, readable also after the stream is gone.
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CountingStream {
+    async fn connect(addr: String) -> Self {
+        Self {
+            stream: TcpStream::connect(addr).await.unwrap(),
+            received: 0,
+            sent: Arc::default(),
+        }
+    }
 }
 
 impl AsyncRead for CountingStream {
@@ -517,7 +531,11 @@ impl AsyncWrite for CountingStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = result {
+            self.sent.lock().unwrap().extend(&buf[..written]);
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -533,10 +551,7 @@ impl AsyncWrite for CountingStream {
 #[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
 async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
     let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
-    let stream = CountingStream {
-        stream: TcpStream::connect(addr).await.unwrap(),
-        received: 0,
-    };
+    let stream = CountingStream::connect(addr).await;
     let config = ClientConfig {
         encodings: vec![Encoding::Zrle],
         cursor: false,
@@ -560,4 +575,178 @@ async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
     // take 1024 x 768 x 4 bytes.
     let received = connection.into_parts().0.received;
     assert!(received < 1024 * 768 * 4, "{received} bytes received");
+}
+
+/// TLS and VeNCrypt. JUSTVNC_TIGERVNC_TLS_ADDR is a container started with VNC_PASSWORD, TLS_USER
+/// and XVNC_ARGS=-retro; its Xvnc offers X509Plain, X509Vnc and X509None, in that order.
+/// JUSTVNC_TIGERVNC_AUTH_ADDR is one with TigerVNC's default SecurityTypes, `TLSVnc,VncAuth`.
+#[cfg(feature = "tls")]
+mod tls {
+    use justvnc_client::tokio::{ConnectError, MaybeTls, UntrustedCertificate, connect_tls};
+    use justvnc_client::{Encryption, Error, HandshakeError};
+
+    use super::*;
+
+    /// The user the container is started with (TLS_USER) in CI.
+    const TIGERVNC_USER: &str = "justvnc";
+
+    fn config(username: Option<&str>, password: Option<&str>) -> ClientConfig {
+        ClientConfig {
+            username: username.map(Into::into),
+            password: password.map(Into::into),
+            cursor: false,
+            ..ClientConfig::default()
+        }
+    }
+
+    async fn server_at(variable: &str) -> CountingStream {
+        let addr = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
+        CountingStream::connect(addr).await
+    }
+
+    struct Attempt {
+        result: Result<Connection<MaybeTls<CountingStream>>, ConnectError>,
+        sent: Vec<u8>,
+    }
+
+    /// Connects to the server `variable` names, taking its certificate or not.
+    async fn attempt(variable: &str, config: ClientConfig, accept: bool) -> Attempt {
+        let stream = server_at(variable).await;
+        let sent = stream.sent.clone();
+        let answer = |_: UntrustedCertificate| async move { accept };
+        let attempt = connect_tls(stream, "127.0.0.1", config, answer);
+        let result = tokio::time::timeout(Duration::from_secs(20), attempt)
+            .await
+            .expect("handshake timed out");
+        let sent = sent.lock().unwrap().clone();
+        Attempt { result, sent }
+    }
+
+    /// The types of the TLS records in `bytes` (RFC 8446 5.1: type, version, length).
+    fn record_types(mut bytes: &[u8]) -> Vec<u8> {
+        let mut types = Vec::new();
+        while let Some((&[kind, _, _, high, low], rest)) = bytes.split_first_chunk() {
+            types.push(kind);
+            bytes = &rest[usize::from(u16::from_be_bytes([high, low]))..];
+        }
+        types
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TigerVNC with TLS_USER and XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_TLS_ADDR"]
+    async fn receives_a_picture_over_each_certificate_subtype() {
+        let (user, password) = (Some(TIGERVNC_USER), Some(TIGERVNC_PASSWORD));
+        for (config, subtype) in [
+            (config(None, None), 260u32),
+            (config(None, password), 261),
+            (config(user, password), 262),
+        ] {
+            let config = ClientConfig {
+                encryption: Encryption::Require,
+                ..config
+            };
+
+            let Attempt { result, sent } = attempt("JUSTVNC_TIGERVNC_TLS_ADDR", config, true).await;
+
+            let mut connection = result.unwrap();
+            assert!(connection.is_encrypted());
+            assert_eq!(sent[15..19], subtype.to_be_bytes());
+            let frame = full_frame(&mut connection).await;
+            assert!(matches_stipple(&frame, 0..1024, 0..300), "{subtype}");
+        }
+    }
+
+    /// Under TLS 1.3 the client sends ClientHello (22), ChangeCipherSpec (20) and, as application
+    /// data (23), Finished. X509Plain's login would be one more record.
+    const TLS_HANDSHAKE_ONLY: [u8; 3] = [22, 20, 23];
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with TLS_USER; set JUSTVNC_TIGERVNC_TLS_ADDR"]
+    async fn sends_no_credential_where_the_certificate_is_refused() {
+        let config = config(Some(TIGERVNC_USER), Some(TIGERVNC_PASSWORD));
+
+        let Attempt { result, sent } = attempt("JUSTVNC_TIGERVNC_TLS_ADDR", config, false).await;
+
+        assert!(
+            matches!(result, Err(ConnectError::CertificateRefused)),
+            "{result:?}"
+        );
+        assert_eq!(record_types(&sent[19..]), TLS_HANDSHAKE_ONLY);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with TLS_USER; set JUSTVNC_TIGERVNC_TLS_ADDR"]
+    async fn sends_no_credential_where_the_question_gets_no_answer() {
+        let config = config(Some(TIGERVNC_USER), Some(TIGERVNC_PASSWORD));
+        let stream = server_at("JUSTVNC_TIGERVNC_TLS_ADDR").await;
+        let sent = stream.sent.clone();
+        let (asked_tx, asked) = tokio::sync::oneshot::channel();
+        let ask = |_| async move {
+            asked_tx.send(()).unwrap();
+            std::future::pending().await
+        };
+        let unanswered = async {
+            asked.await.expect("not asked");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+
+        tokio::select! {
+            result = connect_tls(stream, "127.0.0.1", config, ask) => panic!("{result:?}"),
+            () = unanswered => {}
+        }
+
+        assert_eq!(
+            record_types(&sent.lock().unwrap()[19..]),
+            TLS_HANDSHAKE_ONLY
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with TLS_USER; set JUSTVNC_TIGERVNC_TLS_ADDR"]
+    async fn reports_why_tigervnc_rejected_a_user() {
+        let config = config(Some(TIGERVNC_USER), Some("wrong-pw"));
+
+        let Attempt { result, .. } = attempt("JUSTVNC_TIGERVNC_TLS_ADDR", config, true).await;
+
+        let Err(ConnectError::Protocol(Error::Handshake(error))) = result else {
+            panic!("expected a handshake error, got {result:?}");
+        };
+        assert_eq!(
+            error,
+            HandshakeError::SecurityFailed {
+                reason: Some("Authentication failure: invalid password or username".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TigerVNC with its default SecurityTypes; set JUSTVNC_TIGERVNC_AUTH_ADDR"]
+    async fn logs_in_unencrypted_to_tigervncs_default_settings_unless_that_is_refused() {
+        let config = config(None, Some(TIGERVNC_PASSWORD));
+
+        let preferring = attempt("JUSTVNC_TIGERVNC_AUTH_ADDR", config.clone(), false).await;
+
+        let connection = preferring.result.unwrap();
+        assert!(!connection.is_encrypted());
+        assert_eq!(connection.desktop().name.to_string_lossy(), "justvnc-test");
+        let took_vncauth_in_vencrypt = b"RFB 003.008\n\x13\x00\x02\x00\x00\x00\x02";
+        assert_eq!(preferring.sent[..19], took_vncauth_in_vencrypt[..]);
+
+        let config = ClientConfig {
+            encryption: Encryption::Require,
+            ..config
+        };
+        let Attempt { result, sent } = attempt("JUSTVNC_TIGERVNC_AUTH_ADDR", config, false).await;
+
+        let Err(ConnectError::Protocol(Error::Handshake(error))) = result else {
+            panic!("expected a handshake error, got {result:?}");
+        };
+        assert_eq!(
+            error,
+            HandshakeError::EncryptionUnavailable {
+                offered: vec![258, 2]
+            }
+        );
+        assert_eq!(sent, took_vncauth_in_vencrypt[..15]);
+    }
 }

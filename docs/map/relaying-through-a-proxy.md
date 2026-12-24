@@ -1,6 +1,6 @@
 # Relaying through a Proxy
 
-How `justvnc_proxy::ProxySession` takes a Viewer to a Target and relays between them (ADR-0003). The viewer leg is `justvnc_proto::server::ServerHandshake`, the target leg `justvnc_proto::client::ClientHandshake`; after both, each direction is framed with `ClientMessageReader` and `ServerMessageReader` and forwarded byte for byte. Nothing is decoded: `justvnc-proxy` depends on `justvnc-proto` only, and CI fails if `cargo tree` shows flate2, miniz_oxide, zune-jpeg or `justvnc-decode` under it.
+How `justvnc_proxy::ProxySession` takes a Viewer to a Target and relays between them (ADR-0003). The viewer leg is `justvnc_proto::server::ServerHandshake`, the target leg `justvnc_proto::client::ClientHandshake`; after both, each direction is framed with `ClientMessageReader` and `ServerMessageReader` and forwarded byte for byte. Nothing is decoded: `justvnc-proxy` depends on `justvnc-proto` only, and CI fails if `cargo tree` shows flate2, miniz_oxide, zune-jpeg, `justvnc-decode` or a TLS library (rustls, tokio-rustls, aws-lc-rs) under it. The target leg never chooses VeNCrypt, because the Proxy does not tell the handshake it can do TLS (`rfb-handshake.md`, "VeNCrypt").
 
 ## The handshake
 

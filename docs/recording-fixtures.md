@@ -6,10 +6,10 @@ Session tests are driven by bytes recorded from real servers. The recorder needs
 
 ```sh
 python interop/record_handshake.py HOST PORT crates/justvnc-client/tests/fixtures/<server>-<version>-<case> \
-  [--version 3.3|3.7|3.8] [--password PW] [--update]
+  [--version 3.3|3.7|3.8] [--password PW] [--username NAME] [--vencrypt 1|2|260|261|262] [--update]
 ```
 
-It writes `<prefix>.server.bin` and `<prefix>.client.bin`. `--update` also asks for one full Raw update. Keep its screen small (`GEOMETRY=48x24`); a 1024x768 update is 3 MB. For a 3.3 or 3.7 server, use `interop/x11vnc`, which takes `RFB_VERSION` and `VNC_PASSWORD`:
+It writes `<prefix>.server.bin` and `<prefix>.client.bin`. `--update` also asks for one full Raw update. Keep its screen small (`GEOMETRY=48x24`); a 1024x768 update is 3 MB. `--vencrypt` takes security type 19 and that subtype. What crosses before TLS goes to the two files, and what crosses inside it, decrypted, to `<prefix>.tls.server.bin` and `<prefix>.tls.client.bin`; the certificate is not checked. Record from a container started with `TLS_USER` ([`development.md`](development.md)). For a 3.3 or 3.7 server, use `interop/x11vnc`, which takes `RFB_VERSION` and `VNC_PASSWORD`:
 
 ```sh
 podman build -t justvnc-x11vnc interop/x11vnc

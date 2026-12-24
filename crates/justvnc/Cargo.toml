@@ -27,6 +27,8 @@ record = ["dep:justvnc-record"]
 frames = ["record", "client", "justvnc-record/frames"]
 # The tokio drivers of whichever roles are on.
 tokio = ["justvnc-client?/tokio", "justvnc-server?/tokio", "justvnc-proxy?/tokio"]
+# TLS in the client role's tokio driver, with rustls; includes that driver.
+tls = ["justvnc-client?/tls"]
 # Tight JPEG, for the client role and the decoder.
 jpeg = ["justvnc-client?/jpeg", "justvnc-decode?/jpeg"]
 

@@ -17,22 +17,25 @@ The umbrella crate `justvnc` is checked with every combination of its features (
 cargo hack check -p justvnc --feature-powerset --no-dev-deps
 ```
 
-Its README examples are doc tests, compiled when `client`, `server`, `proxy` and `tokio` are all on, so `cargo test --workspace --all-features` fails if they drift from the API.
+Its README examples are doc tests, compiled when `client`, `server`, `proxy`, `tokio` and `tls` are all on, so `cargo test --workspace --all-features` fails if they drift from the API.
 
 The JPEG tests run only with the feature: `cargo test --workspace --all-features`. CI also runs `cargo test --workspace` to cover the session without it.
 
 ## Interop tests
 
-Interop tests connect to a real VNC server and are `#[ignore]`d by default. The servers are the containers defined under `interop/` (Docker or Podman). TigerVNC runs twice, without and with a password:
+Interop tests connect to a real VNC server and are `#[ignore]`d by default. The servers are the containers defined under `interop/` (Docker or Podman). TigerVNC runs three times: without a password, with one and TigerVNC's default security types (anonymous TLS or none), and with a certificate:
 
 ```sh
 podman build -t justvnc-tigervnc interop/tigervnc
 podman run -d --rm --name jv-tiger -e XVNC_ARGS=-retro -p 15900:5900 justvnc-tigervnc
-podman run -d --rm --name jv-tiger-auth -e VNC_PASSWORD=justvnc-secret -p 15901:5900 justvnc-tigervnc
+podman run -d --rm --name jv-tiger-auth -e VNC_PASSWORD=justvnc-secret \
+  -e XVNC_ARGS="-SecurityTypes TLSVnc,VncAuth" -p 15901:5900 justvnc-tigervnc
+podman run -d --rm --name jv-tiger-tls -e VNC_PASSWORD=justvnc-secret -e TLS_USER=justvnc \
+  -e XVNC_ARGS=-retro -p 15902:5900 justvnc-tigervnc
 JUSTVNC_TIGERVNC_ADDR=127.0.0.1:15900 JUSTVNC_TIGERVNC_AUTH_ADDR=127.0.0.1:15901 \
-JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
-  cargo test -p justvnc-client --features tokio --test interop -- --ignored --test-threads=1
-podman rm -f jv-tiger jv-tiger-auth
+JUSTVNC_TIGERVNC_TLS_ADDR=127.0.0.1:15902 JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
+  cargo test -p justvnc-client --features tls --test interop -- --ignored --test-threads=1
+podman rm -f jv-tiger jv-tiger-auth jv-tiger-tls
 ```
 
 The Proxy's interop tests take the same variables and containers:
@@ -47,7 +50,9 @@ The tests share one X server (its clipboard, pointer and size), so they run one 
 
 The container takes `GEOMETRY` (default `1024x768`) and `XVNC_ARGS`; `-retro` draws a known stipple the frame test checks.
 
-Ports 15900/15901 avoid a VNC server that may already be listening on 5900 locally (see `docs/map/rfb-handshake.md`). CI uses 5900/5901.
+With `TLS_USER` beside `VNC_PASSWORD`, the container makes a self-signed certificate when it starts, adds that user with that password, and offers only the certificate subtypes of VeNCrypt. No private key is kept in this public repository: the driver's tests make their certificates when they run, too.
+
+Ports 15900 to 15902 avoid a VNC server that may already be listening on 5900 locally (see `docs/map/rfb-handshake.md`). CI uses 5900 to 5902.
 
 ## Fuzzing
 
@@ -66,10 +71,10 @@ The targets are `server_messages` and `client_messages` (framing in each directi
 ## Example Viewer
 
 ```sh
-cargo run -p justvnc-client --features tokio --example viewer -- 127.0.0.1:15900
+cargo run -p justvnc-client --features tls --example viewer -- 127.0.0.1:15900
 ```
 
-`JUSTVNC_PASSWORD` sets the VNC password. It syncs the local clipboard both ways, so running it replaces whatever the clipboard held.
+`JUSTVNC_PASSWORD` sets the password, and `JUSTVNC_USERNAME` the user name for a server that asks for both. Where the server's certificate is not trusted, the Viewer prints its fingerprint and asks on the terminal; the window opens only after `yes`. It prints whether the session is encrypted. It syncs the local clipboard both ways, so running it replaces whatever the clipboard held.
 
 ## Example server
 
