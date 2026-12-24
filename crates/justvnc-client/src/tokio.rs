@@ -3,7 +3,8 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ClientConfig, ClientSession, CutTextError, Error, Event, PixelFormat, Rect, ServerInit,
+    ClientConfig, ClientSession, CutTextError, DesktopSizeError, Error, Event, PixelFormat, Rect,
+    ServerInit,
 };
 
 const READ_BUFFER: usize = 64 * 1024;
@@ -31,6 +32,14 @@ pub enum ConnectError {
 pub enum SendCutTextError {
     /// Nothing was sent, and the connection goes on.
     NotSent(CutTextError),
+    Connection(ConnectError),
+}
+
+/// Why [`Connection::request_desktop_size`] failed.
+#[derive(Debug)]
+pub enum RequestDesktopSizeError {
+    /// Nothing was sent, and the connection goes on.
+    NotSent(DesktopSizeError),
     Connection(ConnectError),
 }
 
@@ -90,6 +99,23 @@ where
         flush(&mut self.stream, &mut self.session)
             .await
             .map_err(SendCutTextError::Connection)
+    }
+
+    /// Asks the server to make its desktop `width` x `height`, as
+    /// [`ClientSession::request_desktop_size`] does. `Ok` means that the request was sent: the
+    /// answer comes as [`Event::DesktopSizeAnswered`], and only in an update, so keep an
+    /// incremental update request outstanding.
+    pub async fn request_desktop_size(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Result<(), RequestDesktopSizeError> {
+        self.session
+            .request_desktop_size(width, height)
+            .map_err(RequestDesktopSizeError::NotSent)?;
+        flush(&mut self.stream, &mut self.session)
+            .await
+            .map_err(RequestDesktopSizeError::Connection)
     }
 
     /// Waits for the session's next event, reading from the server and answering it as needed.
@@ -175,6 +201,24 @@ impl std::fmt::Display for SendCutTextError {
 }
 
 impl std::error::Error for SendCutTextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotSent(e) => e.source(),
+            Self::Connection(e) => e.source(),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestDesktopSizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) => e.fmt(f),
+            Self::Connection(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RequestDesktopSizeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotSent(e) => e.source(),

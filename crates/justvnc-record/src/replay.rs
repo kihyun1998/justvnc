@@ -109,6 +109,11 @@ impl<R: Read> Replay<R> {
                         "a Recording holds no cursor shapes",
                     )));
                 }
+                Framed::ExtendedDesktopSize { .. } | Framed::DesktopSizeNotSet { .. } => {
+                    return Err(ReplayError::Message(MessageError::Malformed(
+                        "a Recording holds no ExtendedDesktopSize rectangles",
+                    )));
+                }
                 Framed::ExtendedCutText(_) | Framed::OversizedExtendedCutText { .. } => {
                     return Err(ReplayError::Message(MessageError::Malformed(
                         "a Recording holds no Extended Clipboard messages",

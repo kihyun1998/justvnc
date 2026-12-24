@@ -43,9 +43,12 @@ def main():
         end = init + 24 + struct.unpack(">I", b[init + 20:init + 24])[0]
         if end >= len(b):
             continue
-        for offered in (0, 1, 3, 7):
+        for offered in (0, 1, 3, 7, 15):
             write("server_messages", f"{name}-{offered}", b[init + 4:init + 20] + b[init:init + 4]
                   + bytes([offered]) + b[end:])
+        if "extended-desktop-size" in name:
+            for chunk in (0, 7):
+                write("client_session", f"{name}-{chunk}-asks", bytes([32, chunk]) + b)
         if "extended-clipboard" in name:
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-sends", bytes([16, chunk]) + b + ASKS)

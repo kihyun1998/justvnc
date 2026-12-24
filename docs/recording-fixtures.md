@@ -23,14 +23,14 @@ python interop/record_server_messages.py 127.0.0.1 15900 <prefix> --extended-cli
   "printf 'text' | xsel -i -b"
 ```
 
-For updates, `interop/record_updates.py` takes a list of steps (`full`, `incremental`, `pointer:X,Y`, `run:CMD`) and records each update the server sends:
+For updates, `interop/record_updates.py` takes a list of steps (`full`, `incremental`, `pointer:X,Y`, `size:WxH`, `run:CMD`) and records each update the server sends:
 
 ```sh
 python interop/record_updates.py 127.0.0.1 15930 <prefix> --exec "podman exec jv-rec" \
   "run:(xlogo -geometry 40x40+8+8 &); sleep 1" full "run:xdotool search --class xlogo windowmove 50 30" incremental full
 ```
 
-By default it offers the encodings the session asks for by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), without Extended Clipboard, whose messages it does not read, and without the two cursor pseudo-encodings, so the pointer stays in the picture; `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
+By default it offers the encodings the session asks for by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), without Extended Clipboard, whose messages it does not read, without ExtendedDesktopSize, which the session offers only when asked to, and without the two cursor pseudo-encodings, so the pointer stays in the picture; `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
 
 ```sh
 python interop/make_zrle_image.py zrle-test.xwd
@@ -72,6 +72,14 @@ The cursor fixtures come from the interop container (`jv-tiger`, started with `-
 ```sh
 python interop/record_updates.py 127.0.0.1 15900 <prefix>-cursor --exec "podman exec jv-tiger" --encodings=-239,16,0 \
   full pointer:200,100 incremental "run:xdotool mousemove 600 400; sleep 1.5" incremental
+```
+
+The desktop size fixture comes from TigerVNC with a small screen, offering ExtendedDesktopSize (`-308`):
+
+```sh
+podman run -d --rm --name jv-rec -e GEOMETRY=48x24 -e XVNC_ARGS=-retro -p 15930:5900 justvnc-tigervnc
+python interop/record_updates.py 127.0.0.1 15930 <prefix> --exec "podman exec jv-rec" --encodings=-223,-308,16,0 \
+  full incremental size:64x32 incremental incremental size:20000x600 incremental size:48x24 incremental
 ```
 
 Name a fixture after the server that produced it, and note where it came from in the map note for that area.

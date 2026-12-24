@@ -2,7 +2,7 @@
 //! and encoded for it.
 
 use crate::extended_clipboard::ExtendedCutText;
-use crate::{CutText, Limits, MessageError, PixelFormat, Rect, encoding, tight};
+use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen, encoding, tight};
 
 /// One framed piece of the server's message stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,19 @@ pub enum Framed {
     Copy { rect: Rect, src_x: u16, src_y: u16 },
     /// The framebuffer is now `width` x `height` (DesktopSize pseudo-encoding).
     DesktopSize { width: u16, height: u16 },
+    /// The framebuffer is `width` x `height`, which may be what it was, and shows `screens`
+    /// (ExtendedDesktopSize pseudo-encoding). `requested` says that this answers the client's own
+    /// SetDesktopSize, which was done.
+    ExtendedDesktopSize {
+        width: u16,
+        height: u16,
+        screens: Vec<Screen>,
+        requested: bool,
+    },
+    /// The client's own SetDesktopSize was not done, or not yet, for the reason `status` gives in
+    /// rfbproto's codes (ExtendedDesktopSize pseudo-encoding). The framebuffer stays as it is: the
+    /// size and the screens the rectangle holds are undefined, and left out.
+    DesktopSizeNotSet { status: u16 },
     /// The cursor's shape (Cursor or Cursor With Alpha pseudo-encoding). `rect` holds its size, and
     /// its hotspot as the position. `data` is what `encoding` says: pixels and a bitmask, or for
     /// Cursor With Alpha the Raw pixels inside it.
@@ -50,6 +63,7 @@ pub struct ServerMessageReader {
     last_rect: bool,
     extended_clipboard: bool,
     cursor: bool,
+    extended_desktop_size: bool,
     rectangles: Rectangles,
     /// Bytes per pixel and per TPIXEL, and LastRect, to take from the next message on.
     next_format: Option<(usize, usize)>,
@@ -89,6 +103,7 @@ impl ServerMessageReader {
             last_rect: false,
             extended_clipboard: false,
             cursor: false,
+            extended_desktop_size: false,
             rectangles: Rectangles::None,
             next_format: None,
             next_last_rect: None,
@@ -115,6 +130,12 @@ impl ServerMessageReader {
         self
     }
 
+    /// Accepts the ExtendedDesktopSize pseudo-encoding, for a client that offered it.
+    pub fn with_extended_desktop_size(mut self) -> Self {
+        self.extended_desktop_size = true;
+        self
+    }
+
     /// Frames pixels in `format` from the next message on. A FramebufferUpdate already under way
     /// keeps the format it started in (rfbproto has the client send SetPixelFormat only with no
     /// update request outstanding).
@@ -126,6 +147,11 @@ impl ServerMessageReader {
     /// latest SetEncodings says.
     pub fn set_last_rect(&mut self, last_rect: bool) {
         self.next_last_rect = Some(last_rect);
+    }
+
+    /// The framebuffer's width and height, as the pieces framed so far left them.
+    pub fn framebuffer_size(&self) -> (u16, u16) {
+        (self.width, self.height)
     }
 
     /// Frames the next piece at the start of `buf`. Returns it and how many bytes of `buf` it
@@ -346,6 +372,9 @@ impl ServerMessageReader {
             encoding::CURSOR | encoding::CURSOR_WITH_ALPHA if self.cursor => {
                 self.read_cursor(buf, rect, encoding)
             }
+            encoding::EXTENDED_DESKTOP_SIZE if self.extended_desktop_size => {
+                self.read_extended_desktop_size(buf, rect)
+            }
             encoding::LAST_RECT if self.last_rect => Ok(Some((Framed::UpdateEnd, RECT_HEADER))),
             encoding::TIGHT => {
                 if !rect.fits_in(self.width, self.height) {
@@ -385,6 +414,46 @@ impl ServerMessageReader {
             }
             _ => Err(MessageError::UnsupportedEncoding { encoding }),
         }
+    }
+
+    fn read_extended_desktop_size(
+        &mut self,
+        buf: &[u8],
+        header: Rect,
+    ) -> Result<Option<(Framed, usize)>, MessageError> {
+        const REQUESTED_BY_THIS_CLIENT: u16 = 1;
+        const NO_ERROR: u16 = 0;
+        const SCREENS: usize = RECT_HEADER + 4;
+        let Rect {
+            x: reason,
+            y: status,
+            width,
+            height,
+        } = header;
+        let requested = reason == REQUESTED_BY_THIS_CLIENT;
+        let not_set = requested && status != NO_ERROR;
+        if !not_set {
+            self.limits.check_framebuffer(width, height)?;
+        }
+        let Some(&count) = buf.get(RECT_HEADER) else {
+            return Ok(None);
+        };
+        let end = SCREENS + usize::from(count) * Screen::LEN;
+        let Some(screens) = buf.get(SCREENS..end) else {
+            return Ok(None);
+        };
+        if not_set {
+            return Ok(Some((Framed::DesktopSizeNotSet { status }, end)));
+        }
+        (self.width, self.height) = (width, height);
+        let (screens, _) = screens.as_chunks();
+        let framed = Framed::ExtendedDesktopSize {
+            width,
+            height,
+            screens: screens.iter().map(Screen::from_bytes).collect(),
+            requested,
+        };
+        Ok(Some((framed, end)))
     }
 
     fn read_cursor(

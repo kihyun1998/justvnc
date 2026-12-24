@@ -1,7 +1,7 @@
 //! Client-to-server messages: encoded for the wire, and framed from it.
 
 use crate::extended_clipboard::ExtendedCutText;
-use crate::{CutText, Limits, MessageError, PixelFormat, Rect};
+use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen};
 
 /// One message from the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,7 @@ const FRAMEBUFFER_UPDATE_REQUEST: u8 = 3;
 const KEY_EVENT: u8 = 4;
 const POINTER_EVENT: u8 = 5;
 const CLIENT_CUT_TEXT: u8 = 6;
+const SET_DESKTOP_SIZE: u8 = 251;
 
 impl ClientMessageReader {
     pub fn new(limits: Limits) -> Self {
@@ -196,6 +197,24 @@ pub fn extended_client_cut_text(message: &ExtendedCutText) -> Vec<u8> {
     let mut out = vec![CLIENT_CUT_TEXT, 0, 0, 0];
     out.extend_from_slice(&(-length).to_be_bytes());
     out.extend_from_slice(&body);
+    out
+}
+
+/// SetDesktopSize (message type 251), for a server that has sent an ExtendedDesktopSize rectangle:
+/// a framebuffer of `width` x `height` that shows `screens`.
+///
+/// # Panics
+///
+/// If there are more than 255 screens.
+pub fn set_desktop_size(width: u16, height: u16, screens: &[Screen]) -> Vec<u8> {
+    let count = u8::try_from(screens.len()).expect("at most 255 screens");
+    let mut out = vec![SET_DESKTOP_SIZE, 0];
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&[count, 0]);
+    for screen in screens {
+        out.extend_from_slice(&screen.to_bytes());
+    }
     out
 }
 

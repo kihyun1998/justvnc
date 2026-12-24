@@ -21,7 +21,7 @@ Nothing is on by default. Turn on the roles you use:
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
 
 ## Client
 
@@ -54,6 +54,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `ClientConfig` takes a password for VNC authentication, a pixel format to ask for, and the encodings to ask for, most preferred first, such as `encodings: vec![Encoding::Zrle, Encoding::CopyRect]`. By default it asks for CopyRect, Tight, ZRLE and Raw. The order is a hint the server may ignore; an encoding left out is one the server should not use, except Raw, which it may always send. `justvnc::client::Framebuffer` applies the events to a whole-screen buffer.
 
 The server's cursor comes as `Event::Cursor`, an RGBA image to draw at the user's own mouse position, so that the pointer does not wait for the network. The server then leaves the pointer out of the screen: a program that does not draw the cursor sets `cursor: false`.
+
+With `desktop_size_requests: true` a program can ask the server for another desktop size, such as its window's. `Event::ServerTakesDesktopSize` says that the server knows the request, `request_desktop_size(width, height)` makes it, and `Event::DesktopSizeAnswered` says what came of it. It is off by default because servers then answer a full update request with the size, and TigerVNC with no pixels until the next incremental request.
 
 ## Server
 

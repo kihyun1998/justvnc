@@ -9,8 +9,8 @@
 
 use std::error::Error;
 
-use justvnc::client::CutTextError;
-use justvnc::client::tokio::{ConnectError, SendCutTextError};
+use justvnc::client::tokio::{ConnectError, RequestDesktopSizeError, SendCutTextError};
+use justvnc::client::{CutTextError, DesktopSizeError};
 use justvnc::decode::DecodeError;
 use justvnc::proto::{CutText, HandshakeError, MessageError, PixelFormat, ProtocolVersion, Rect};
 use justvnc::proxy::tokio::ProxyError;
@@ -28,6 +28,8 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<ConnectError>();
     is_error::<CutTextError>();
     is_error::<SendCutTextError>();
+    is_error::<DesktopSizeError>();
+    is_error::<RequestDesktopSizeError>();
     is_error::<justvnc::server::Error>();
     is_error::<ServeError>();
     is_error::<justvnc::proxy::Error>();
@@ -124,6 +126,21 @@ fn says_what_happened() {
             "the clipboard text is longer than the 1048576 bytes the server takes",
         ),
         (
+            Box::new(DesktopSizeError::Unsupported),
+            "the server has not said that it takes a desktop size",
+        ),
+        (
+            Box::new(DesktopSizeError::Empty),
+            "a desktop size of 0 cannot be asked for",
+        ),
+        (
+            Box::new(DesktopSizeError::TooLarge {
+                max_width: 8192,
+                max_height: 4096,
+            }),
+            "the desktop size is above the limit of 8192x4096",
+        ),
+        (
             Box::new(DecodeError::UnsupportedEncoding { encoding: 2 }),
             "no decoder for encoding 2",
         ),
@@ -206,6 +223,12 @@ fn a_wrapper_that_adds_nothing_shows_the_error_it_wraps() {
     assert_eq!(sent.to_string(), refused.to_string());
     assert_eq!(
         SendCutTextError::Connection(ConnectError::Closed).to_string(),
+        "the server closed the connection"
+    );
+    let empty = RequestDesktopSizeError::NotSent(DesktopSizeError::Empty);
+    assert_eq!(empty.to_string(), DesktopSizeError::Empty.to_string());
+    assert_eq!(
+        RequestDesktopSizeError::Connection(ConnectError::Closed).to_string(),
         "the server closed the connection"
     );
 

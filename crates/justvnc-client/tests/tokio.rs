@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use justvnc_client::tokio::{Connection, SendCutTextError, connect};
-use justvnc_client::{ClientConfig, CutTextError, Event};
+use justvnc_client::tokio::{Connection, RequestDesktopSizeError, SendCutTextError, connect};
+use justvnc_client::{ClientConfig, CutTextError, DesktopSizeError, Event};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const TIGERVNC: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
@@ -20,6 +20,13 @@ const CLIENT_CAPS: [u8; 16] = [
 const IN_FLIGHT: usize = CLIENT_CAPS.len() - 6;
 
 async fn connected(capacity: usize) -> (Connection<DuplexStream>, DuplexStream) {
+    connected_with(capacity, ClientConfig::default()).await
+}
+
+async fn connected_with(
+    capacity: usize,
+    config: ClientConfig,
+) -> (Connection<DuplexStream>, DuplexStream) {
     let (client, mut server) = duplex(capacity);
     let handshake = async {
         let (mut from_client, mut to_client) = tokio::io::split(&mut server);
@@ -36,7 +43,7 @@ async fn connected(capacity: usize) -> (Connection<DuplexStream>, DuplexStream) 
         };
         tokio::join!(write, read);
     };
-    let (connection, ()) = tokio::join!(connect(client, ClientConfig::default()), handshake);
+    let (connection, ()) = tokio::join!(connect(client, config), handshake);
     (connection.unwrap(), server)
 }
 
@@ -119,4 +126,45 @@ async fn text_too_long_for_the_server_is_not_sent_and_the_connection_goes_on() {
     );
     connection.key_event(true, 0x61).await.unwrap();
     assert_eq!(read(&mut server).await, [4, 1, 0, 0, 0, 0, 0, 0x61]);
+}
+
+#[tokio::test]
+async fn a_desktop_size_is_sent_once_the_server_takes_one() {
+    let config = ClientConfig {
+        desktop_size_requests: true,
+        ..ClientConfig::default()
+    };
+    let (mut connection, mut server) = connected_with(1024, config).await;
+
+    let refused = connection.request_desktop_size(800, 600).await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(RequestDesktopSizeError::NotSent(
+                DesktopSizeError::Unsupported
+            ))
+        ),
+        "{refused:?}"
+    );
+    // One ExtendedDesktopSize rectangle (-308): the server's 1024x768, and no screens.
+    let update = [
+        0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 3, 0, 0xff, 0xff, 0xfe, 0xcc, 0, 0, 0, 0,
+    ];
+    server.write_all(&update).await.unwrap();
+    assert_eq!(
+        connection.next_event().await.unwrap(),
+        Event::ServerTakesDesktopSize
+    );
+
+    connection.request_desktop_size(800, 600).await.unwrap();
+
+    // Nothing was sent for the refused request, so these are the first bytes.
+    assert_eq!(
+        read(&mut server).await,
+        [
+            251, 0, 0x03, 0x20, 0x02, 0x58, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x20, 0x02, 0x58,
+            0, 0, 0, 0
+        ]
+    );
 }

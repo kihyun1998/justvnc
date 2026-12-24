@@ -7,9 +7,9 @@ pub struct Limits {
     pub max_name_length: u32,
     /// Longest failure reason accepted from a server, in bytes.
     pub max_reason_length: u32,
-    /// Widest framebuffer accepted from ServerInit or DesktopSize, in pixels.
+    /// Widest framebuffer accepted from ServerInit, DesktopSize or ExtendedDesktopSize, in pixels.
     pub max_framebuffer_width: u32,
-    /// Tallest framebuffer accepted from ServerInit or DesktopSize, in pixels.
+    /// Tallest framebuffer accepted from ServerInit, DesktopSize or ExtendedDesktopSize, in pixels.
     pub max_framebuffer_height: u32,
     /// Most rectangles accepted in one FramebufferUpdate.
     pub max_rectangles_per_update: u32,

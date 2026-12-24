@@ -10,7 +10,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justvnc_client::tokio::{Connection, connect};
-use justvnc_client::{ClientConfig, Cursor, Encoding, Event, Framebuffer, Rect};
+use justvnc_client::{
+    ClientConfig, Cursor, DesktopSizeAnswer, Encoding, Event, Framebuffer, Limits, Rect,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -381,6 +383,114 @@ async fn receives_tigervncs_cursor_while_it_moves_the_pointer() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     exec_in_container("xdotool mousemove 512 384");
     assert_eq!(next_cursor(&mut connection, area).await, None);
+}
+
+fn desktop_size_config() -> ClientConfig {
+    ClientConfig {
+        desktop_size_requests: true,
+        ..ClientConfig::default()
+    }
+}
+
+async fn wait_until_it_takes_a_size(connection: &mut Connection<TcpStream>) {
+    let area = whole_screen(connection.desktop().width, connection.desktop().height);
+    connection.request_update(false, area).await.unwrap();
+    next_matching(connection, |e| *e == Event::ServerTakesDesktopSize).await;
+    next_matching(connection, |e| *e == Event::UpdateComplete).await;
+}
+
+/// Asks for `width` x `height`. Returns the sizes the desktop took up to the answer, and the answer.
+async fn ask_for_size(
+    connection: &mut Connection<TcpStream>,
+    width: u16,
+    height: u16,
+) -> (Vec<(u16, u16)>, DesktopSizeAnswer) {
+    let area = whole_screen(width, height);
+    connection
+        .request_desktop_size(width, height)
+        .await
+        .unwrap();
+    connection.request_update(true, area).await.unwrap();
+    let mut sizes = Vec::new();
+    let mut answer = None;
+    loop {
+        match next_matching(connection, |_| true).await {
+            Event::DesktopResized { width, height } => sizes.push((width, height)),
+            Event::DesktopSizeAnswered(a) => answer = Some(a),
+            Event::UpdateComplete => match answer {
+                Some(answer) => return (sizes, answer),
+                None => connection.request_update(true, area).await.unwrap(),
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Runs `test` and then gives the server the size it had before, also where `test` panicked.
+async fn with_the_size_put_back(test: impl Future<Output = ()> + Send + 'static) {
+    let before = connect_to_tigervnc().await.desktop().clone();
+
+    let outcome = tokio::spawn(test).await;
+
+    let mut connection = connect_to_tigervnc_with(desktop_size_config()).await;
+    let after = connection.desktop().clone();
+    if (after.width, after.height) != (before.width, before.height) {
+        wait_until_it_takes_a_size(&mut connection).await;
+        let (_, answer) = ask_for_size(&mut connection, before.width, before.height).await;
+        assert_eq!(answer, DesktopSizeAnswer::Done, "the size was not put back");
+    }
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
+async fn gives_tigervncs_desktop_another_size() {
+    with_the_size_put_back(async {
+        let mut connection = connect_to_tigervnc_with(desktop_size_config()).await;
+        wait_until_it_takes_a_size(&mut connection).await;
+
+        let (sizes, answer) = ask_for_size(&mut connection, 800, 600).await;
+
+        assert_eq!(sizes, [(800, 600)]);
+        assert_eq!(answer, DesktopSizeAnswer::Done);
+        let mut frame = Framebuffer::new(800, 600, connection.pixel_format());
+        let area = whole_screen(800, 600);
+        connection.request_update(true, area).await.unwrap();
+        read_update(&mut connection, &mut frame).await;
+        assert_eq!((frame.width(), frame.height()), (800, 600));
+        // Above and below the pointer, which Xvnc draws where it was, at (512, 384).
+        let (_, pointer) = cursor_box(512, 384);
+        assert!(matches_stipple(&frame, 0..800, 0..pointer.start));
+        assert!(matches_stipple(&frame, 0..800, pointer.end..600));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a running TigerVNC; set JUSTVNC_TIGERVNC_ADDR"]
+async fn is_told_that_tigervnc_prohibits_a_size() {
+    with_the_size_put_back(async {
+        let before = connect_to_tigervnc().await.desktop().clone();
+        let mut connection = connect_to_tigervnc_with(ClientConfig {
+            limits: Limits {
+                max_framebuffer_width: 20000,
+                ..Limits::default()
+            },
+            ..desktop_size_config()
+        })
+        .await;
+        wait_until_it_takes_a_size(&mut connection).await;
+
+        let (sizes, answer) = ask_for_size(&mut connection, 20000, 600).await;
+
+        assert_eq!(sizes, []);
+        assert_eq!(answer, DesktopSizeAnswer::Prohibited);
+        let after = connect_to_tigervnc().await.desktop().clone();
+        assert_eq!((after.width, after.height), (before.width, before.height));
+    })
+    .await;
 }
 
 struct CountingStream {

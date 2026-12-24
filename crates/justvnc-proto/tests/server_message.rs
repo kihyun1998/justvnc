@@ -1,6 +1,6 @@
 use justvnc_proto::extended_clipboard::ExtendedCutText;
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
-use justvnc_proto::{Limits, MessageError, PixelFormat};
+use justvnc_proto::{Limits, MessageError, PixelFormat, Rect, Screen};
 
 const XRGB: PixelFormat = PixelFormat {
     bits_per_pixel: 32,
@@ -139,6 +139,45 @@ fn frames_a_negative_cut_text_length_only_when_extended_clipboard_was_offered() 
             length: 0xffff_fffc,
             max: 1024 * 1024
         })
+    );
+}
+
+#[test]
+fn frames_extended_desktop_size_only_when_it_was_offered() {
+    // One rectangle: another client's change (reason 2, status 0) to 800x600, encoding -308. Then
+    // one screen and its padding: id 0x6b8b4567, at (1, 2), 799x598, flags 0x80000001.
+    let update = [
+        0, 0, 0, 1, 0, 2, 0, 0, 0x03, 0x20, 0x02, 0x58, 0xff, 0xff, 0xfe, 0xcc, 1, 0, 0, 0, 0x6b,
+        0x8b, 0x45, 0x67, 0, 1, 0, 2, 0x03, 0x1f, 0x02, 0x56, 0x80, 0, 0, 1,
+    ];
+    let mut with =
+        ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_extended_desktop_size();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default());
+
+    assert_eq!(
+        with.next(&update),
+        Ok(Some((
+            Framed::ExtendedDesktopSize {
+                width: 800,
+                height: 600,
+                screens: vec![Screen {
+                    id: 0x6b8b_4567,
+                    rect: Rect {
+                        x: 1,
+                        y: 2,
+                        width: 799,
+                        height: 598,
+                    },
+                    flags: 0x8000_0001,
+                }],
+                requested: false,
+            },
+            36
+        )))
+    );
+    assert_eq!(
+        without.next(&update),
+        Err(MessageError::UnsupportedEncoding { encoding: -308 })
     );
 }
 

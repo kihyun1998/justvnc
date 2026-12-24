@@ -9,9 +9,10 @@ Right after ServerInit, before the host can ask for anything: SetPixelFormat, wh
 SetEncodings names, in this order:
 
 1. DesktopSize, LastRect and Extended Clipboard, always. The session handles all three by itself, so they are not a choice, and a desktop resize is reported whatever was chosen.
-2. Cursor With Alpha and Cursor, when `ClientConfig::cursor` is on, which it is by default (see "The cursor").
-3. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
-4. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
+2. ExtendedDesktopSize, when `ClientConfig::desktop_size_requests` is on, which it is not by default (see "Asking for a desktop size").
+3. Cursor With Alpha and Cursor, when `ClientConfig::cursor` is on, which it is by default (see "The cursor").
+4. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
+5. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
 
 From then on the session also answers the server's Extended Clipboard messages without the host asking (see `input-and-clipboard.md`).
 
@@ -68,11 +69,30 @@ A server draws the pointer into the framebuffer, where it trails behind the mous
 
 Not checked: QEMU writes its cursor's 32-bit words as they lie in memory, which on a little-endian host reads as blue, green, red, alpha instead of the order rfbproto gives. That is from its source; no QEMU server was at hand.
 
+## Asking for a desktop size
+
+A host can ask the server to make its desktop as large as the Viewer's window (`ClientSession::request_desktop_size`). The session offers ExtendedDesktopSize (-308) for it, and the request is a SetDesktopSize message (251), both from rfbproto. What the session knows between the two is in `justvnc-client`'s `desktop_size.rs`.
+
+- **Off by default** is the maintainer's call (#20). With the pseudo-encoding offered, TigerVNC 1.13.1 answers every full update request with an update that holds the size and no pixels, three times in a row when asked three times, and the picture comes with the next incremental request. A host that saves the answer to one full request would save a black picture. x11vnc 0.9.16 sends the size first too, and then the pixels in a second update.
+- **The first rectangle says that the server knows the request** (`Event::ServerTakesDesktopSize`), not that it allows one. rfbproto forbids SetDesktopSize before it, so the session refuses to send one. Xtightvnc 1.3.10 never sends the rectangle.
+- **The rectangle's position is not a position.** Its x is the reason and its y the status. The status counts only where the reason is 1, this client's own request; any other reason, an unknown one too, is a change by the server.
+- **With reason 1 and a status other than 0 the size and the screens are undefined**, so framing leaves them out (`Framed::DesktopSizeNotSet`) and they are not checked against the limits. TigerVNC's refusals carry the current size.
+- **A size is reported only where it differs from the current one.** TigerVNC sends the size again with every full update, and three or four rectangles with reason 0 before the one that answers the request, all in one update (its `VNCServerST::setDesktopSize` calls the extra ones unnecessary). rfbproto lets a client drop its picture only for a size that differs. The reader's `framebuffer_size` is the one record of the current size.
+- **A request is one screen as large as the desktop**, with the id and flags of the first screen the server last described, which rfbproto asks a client to keep, or 0 and 0 where it described none. Other screens the server had go, as with TigerVNC Viewer in a window (`DesktopWindow::remoteResize`). Layouts of several screens are #45.
+- **A size over the session's own framebuffer limits is not asked for**: the server's yes would end the session.
+- **The answer comes only in an update.** TigerVNC sends nothing until an update is requested. The host keeps an incremental request outstanding, and reacts to a new size with an incremental one: rfbproto warns that a full one loops, since the server answers it with the size again.
+- **Refusals seen.** TigerVNC with `-AcceptSetDesktopSize=0` and x11vnc answer "prohibited" (1) to everything. TigerVNC answers it to a side over 16384 too, and "invalid layout" (3) to a layout with no screens, one that reaches outside the framebuffer, 0x0, and a size its X server does not take: at 64x32 it refused 48x24. That last refusal turns the screen off first (`ResizeScreen` in `unix/common/randr.cxx`), and the server then describes a stand-in screen with id 0, so a refusal can come after rectangles that change the screen's id.
+- **Framing accepts the rectangle only where it was offered** (`ServerMessageReader::with_extended_desktop_size`), as with LastRect and the cursor. The Proxy and Recordings do not turn it on (#45).
+
+The example Viewer asks once its window has kept one size for 0.5 s, TigerVNC Viewer's delay, since dragging an edge changes the size many times a second. A minimised window, which Windows gives the size 0x0, does not count as a new size, so restoring it asks for nothing. The Viewer draws no frame for an update without pixels, so the old picture stays until the new one is there.
+
+Not run: QEMU. Its source (`ui/vnc.c`) answers "forwarded" (4), or 3 where the guest's display cannot be told of a size.
+
 ## Untrusted sizes
 
 Everything is checked before the bytes it announces are waited for:
 
-- the framebuffer size from ServerInit and from DesktopSize, against `max_framebuffer_width` / `max_framebuffer_height`. The default of 8192 is vnc-rs's limit too.
+- the framebuffer size from ServerInit, DesktopSize and ExtendedDesktopSize, against `max_framebuffer_width` / `max_framebuffer_height`. The default of 8192 is vnc-rs's limit too.
 - the rectangle count, against `max_rectangles_per_update`. The default of 16384 is **not measured**: no real server's rectangle counts have been recorded. Revisit it once Hextile- or tile-based servers are recorded.
 - every Raw and ZRLE rectangle, and both sides of every CopyRect, lies inside the current framebuffer.
 - a cursor's width and height, against `max_cursor_side`. The default of 256 is TigerVNC's `maxCursorSize`. Without it a 65535x65535 cursor would make the reader wait for 17 GB.
@@ -97,5 +117,7 @@ A session that has returned an error keeps returning it. In the message phase th
 `tigervnc-3.8-none-tight-jpeg` is TigerVNC 1.13.1 at `GEOMETRY=256x128`, showing `make_zrle_image.py`'s image, answering two full Tight updates with quality level 8 offered. Each holds two JPEG rectangles (256x64 and 192x64) and a fill. JPEG is lossy, so the Raw picture cannot be the expected value: against it the JPEG pixels differ by 1.5 to 2.6 on average and up to 28. The expected value is `.libjpeg.bin`, the same JFIF data decoded by Pillow's libjpeg (`interop/tight_jpeg_reference.py`). zune-jpeg was measured against it at max 2, mean 0.02, from IDCT and upsampling rounding. The test allows max 3, mean 0.1: an order of magnitude below the loss itself, so a real decoding error cannot pass.
 
 `tigervnc-3.8-none-cursor` and `tigervnc-3.8-none-cursor-with-alpha` are TigerVNC 1.13.1 with `-retro` at 1024x768, offered Cursor alone and Cursor With Alpha alone, with ZRLE. Each holds three updates: a full one with an empty cursor, one after a PointerEvent with the X cursor (16x16, hotspot (7, 7), 176 opaque pixels), and one after `xdotool` moved the pointer, with an empty cursor again. The expected image in `tests/cursor.rs` was read from the bytes by a script apart from justvnc and is the same in both. Cursor alone is recorded because the session always offers both, so the CI interop test only ever sees TigerVNC's Cursor With Alpha. That cursor has no partly transparent pixels, so partial alpha is tested with hand-built bytes.
+
+`tigervnc-3.8-none-extended-desktop-size` is TigerVNC 1.13.1 with `-retro` at 48x24, offered ExtendedDesktopSize with ZRLE. It is asked for 64x32 (done), 20000x600 (prohibited) and 48x24 (invalid layout, above). The recorder keeps the screen's id by itself, so its client bytes are the expected value for the session's requests. The CI interop test does the first two live at 1024x768, where TigerVNC takes the first size back, and puts it back even where the test fails, since the tests share one server.
 
 The client bytes of these recordings carry the SetEncodings the session sent when they were recorded. `tigervnc-3.8-none-retro-update` was re-recorded when CopyRect joined the list, and its server bytes came out identical. Since ZRLE joined, tests cut SetEncodings out of recordings before comparing (`tests/common`), and `handshake.rs` alone pins the list. A server answers with any encoding the client offered, so a recording made with a shorter list stays a valid answer.

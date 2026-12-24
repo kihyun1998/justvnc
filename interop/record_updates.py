@@ -7,13 +7,15 @@ STEP is one of:
   full         send a full FramebufferUpdateRequest for the whole screen and read the update
   incremental  the same, incremental
   pointer:X,Y  send a PointerEvent at (X, Y) with no button held, then wait half a second
+  size:WxH     send a SetDesktopSize for W x H, one screen with the id and flags of the first screen
+               the server last described; its answer comes with the next update asked for
   run:CMD      run CMD in the container with DISPLAY=:0, then wait half a second
 
 The client side is scripted: an RFB 3.8 handshake with security type None, ClientInit with the
 shared flag set, and SetEncodings: by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), the list justvnc's
 client session sends by default less Extended Clipboard and the two cursor pseudo-encodings, or
---encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize, LastRect, Cursor and Cursor With Alpha (Raw
-inside) rectangles are read, ZRLE and Tight only by their sizes and lengths (Tight with 3-byte
+--encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize, ExtendedDesktopSize, LastRect, Cursor and
+Cursor With Alpha (Raw inside) rectangles are read, ZRLE and Tight only by their sizes and lengths (Tight with 3-byte
 TPIXELs); any other encoding stops the script. --pixel-format sends SetPixelFormat before SetEncodings;
 F is bits-per-pixel,depth,big-endian,red-max,green-max,blue-max,red-shift,green-shift,blue-shift
 (true colour), e.g. 16,16,0,31,63,31,11,5,0.
@@ -103,6 +105,7 @@ def main():
     encodings = [int(e) for e in a.encodings.split(",")]
     send(struct.pack(f">BBH{len(encodings)}i", 2, 0, len(encodings), *encodings))
 
+    screen_id, screen_flags = 0, 0
     for step in a.steps:
         if step.startswith("run:"):
             command = step[len("run:"):]
@@ -117,6 +120,10 @@ def main():
             send(struct.pack(">BBHH", 5, 0, x, y))
             time.sleep(0.5)
             continue
+        if step.startswith("size:"):
+            w, h = (int(v) for v in step[len("size:"):].split("x"))
+            send(struct.pack(">BxHHBxIHHHHI", 251, w, h, 1, screen_id, 0, 0, w, h, screen_flags))
+            continue
         incremental = {"full": 0, "incremental": 1}[step]
         send(struct.pack(">BBHHHH", 3, incremental, 0, 0, width, height))
         assert read(1) == b"\0", "expected a FramebufferUpdate"
@@ -124,7 +131,7 @@ def main():
         kinds = []
         # 0xFFFF rectangles: as many as come before a LastRect (-224).
         while rects == 0xFFFF or len(kinds) < rects:
-            _, _, w, h, encoding = struct.unpack(">HHHHi", read(12))
+            x, y, w, h, encoding = struct.unpack(">HHHHi", read(12))
             kinds.append(encoding)
             if encoding == 0:
                 read(w * h * bytes_per_pixel)
@@ -136,6 +143,12 @@ def main():
                 read_tight(read, w, h, 3)
             elif encoding == -223:
                 width, height = w, h
+            elif encoding == -308:
+                screens = [read(16) for _ in range(read(4)[0])]
+                print(f"  reason {x}, status {y}, {w}x{h}, screens {[s.hex() for s in screens]}")
+                if x != 1 or y == 0:
+                    width, height = w, h
+                    screen_id, screen_flags = struct.unpack(">I8xI", screens[0]) if screens else (0, 0)
             elif encoding == -224:
                 break
             elif encoding == -239:

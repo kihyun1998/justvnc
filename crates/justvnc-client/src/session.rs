@@ -9,6 +9,7 @@ use justvnc_proto::{
 };
 
 use crate::clipboard::Clipboard;
+use crate::desktop_size::{DesktopSize, DesktopSizeAnswer, DesktopSizeError};
 
 const PSEUDO_ENCODINGS: [i32; 3] = [
     encoding::DESKTOP_SIZE,
@@ -20,6 +21,9 @@ const CURSOR_ENCODINGS: [i32; 2] = [encoding::CURSOR_WITH_ALPHA, encoding::CURSO
 
 fn encodings(config: &ClientConfig) -> Vec<i32> {
     let mut encodings = PSEUDO_ENCODINGS.to_vec();
+    if config.desktop_size_requests {
+        encodings.push(encoding::EXTENDED_DESKTOP_SIZE);
+    }
     if config.cursor {
         encodings.extend(CURSOR_ENCODINGS);
     }
@@ -72,6 +76,12 @@ pub struct ClientConfig {
     /// a host that ignores the event shows no pointer: one that does not draw a cursor turns this
     /// off.
     pub cursor: bool,
+    /// Ask the server to take desktop sizes ([`ClientSession::request_desktop_size`]), reported as
+    /// [`Event::ServerTakesDesktopSize`] where it does. Off by default, because it changes what a
+    /// full update request brings: TigerVNC answers every one with an update that holds the size
+    /// and no pixels, and the picture comes with the next incremental request. A host that asks
+    /// for one full update and saves it would save a black picture.
+    pub desktop_size_requests: bool,
     /// JPEG quality level to ask for, 0 (lowest) to 9 (highest); above 9 is taken as 9. Without
     /// one, servers send no JPEG. Asked for only when `encodings` holds Tight.
     #[cfg(feature = "jpeg")]
@@ -92,6 +102,7 @@ impl Default for ClientConfig {
                 Encoding::Raw,
             ],
             cursor: true,
+            desktop_size_requests: false,
             #[cfg(feature = "jpeg")]
             jpeg_quality: Some(8),
         }
@@ -108,8 +119,19 @@ pub enum Event {
     /// Copy the pixels at (`src_x`, `src_y`), as big as `rect`, to `rect`. The source is read as
     /// it was before the copy, even where it overlaps `rect`.
     Copy { rect: Rect, src_x: u16, src_y: u16 },
-    /// The framebuffer is now `width` x `height`.
+    /// The framebuffer is now `width` x `height`, by this host's request, another client's or the
+    /// server's own doing. What it shows comes with the next updates. Keep the pixels both sizes
+    /// share, as [`Framebuffer`](crate::Framebuffer) does, and ask for the rest with an
+    /// incremental request, not a full one: a server that takes desktop sizes answers a full
+    /// request with its size again, and rfbproto warns of an endless loop.
     DesktopResized { width: u16, height: u16 },
+    /// The server knows [`ClientSession::request_desktop_size`], which from now on does not fail
+    /// with [`DesktopSizeError::Unsupported`]. It may still refuse every size. Comes once, with an
+    /// update, and only where [`ClientConfig::desktop_size_requests`] is on.
+    ServerTakesDesktopSize,
+    /// The server's answer to one [`ClientSession::request_desktop_size`]. Where it changed the
+    /// size, [`Event::DesktopResized`] comes first.
+    DesktopSizeAnswered(DesktopSizeAnswer),
     /// The cursor to draw at the host's own mouse position from now on, or `None` to draw none.
     /// `None` is not an error: often the server draws the pointer into the framebuffer itself for
     /// now. A server without this feature never sends the event and always draws the pointer
@@ -179,6 +201,7 @@ pub struct ClientSession {
     limits: Limits,
     encodings: Vec<i32>,
     clipboard: Clipboard,
+    desktop_size: DesktopSize,
     events: VecDeque<Event>,
     transmit: VecDeque<u8>,
     failed: Option<Error>,
@@ -209,6 +232,7 @@ impl ClientSession {
             limits: config.limits,
             encodings,
             clipboard: Clipboard::default(),
+            desktop_size: DesktopSize::default(),
             events: VecDeque::new(),
             transmit: VecDeque::new(),
             failed: None,
@@ -257,6 +281,21 @@ impl ClientSession {
     /// and then ignore it: text outside Latin-1 can be lost there without an error.
     pub fn send_cut_text(&mut self, text: &str) -> Result<(), CutTextError> {
         self.clipboard.send(text, &mut self.transmit)
+    }
+
+    /// Asks the server to make its desktop `width` x `height`, as one screen: where it had several,
+    /// the others go. Fails, sending nothing, where the server has not said that it takes a size
+    /// ([`Event::ServerTakesDesktopSize`]), or where the size is 0 or over the session's limits.
+    ///
+    /// The answer comes as [`Event::DesktopSizeAnswered`], and only in an update, so keep an
+    /// incremental update request outstanding.
+    pub fn request_desktop_size(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Result<(), DesktopSizeError> {
+        self.desktop_size
+            .request(width, height, &self.limits, &mut self.transmit)
     }
 
     /// The pixel format rectangles arrive in, once the handshake has completed.
@@ -321,6 +360,9 @@ impl ClientSession {
         if self.encodings.contains(&encoding::CURSOR) {
             reader = reader.with_cursor();
         }
+        if self.encodings.contains(&encoding::EXTENDED_DESKTOP_SIZE) {
+            reader = reader.with_extended_desktop_size();
+        }
         self.phase = Phase::Messages {
             reader,
             decoder: Decoder::new(),
@@ -350,6 +392,7 @@ impl ClientSession {
             let dropped = (*dropping).min(received.len() - start);
             *dropping -= dropped;
             start += dropped;
+            let size = reader.framebuffer_size();
             let Some((framed, used)) = reader.next(&received[start..]).map_err(Error::Message)?
             else {
                 break;
@@ -368,6 +411,29 @@ impl ClientSession {
                 }),
                 Framed::Copy { rect, src_x, src_y } => Event::Copy { rect, src_x, src_y },
                 Framed::DesktopSize { width, height } => Event::DesktopResized { width, height },
+                Framed::ExtendedDesktopSize {
+                    width,
+                    height,
+                    screens,
+                    requested,
+                } => {
+                    self.desktop_size.keep_first_of(&screens);
+                    self.events
+                        .extend(self.desktop_size.event_for_first_rectangle());
+                    if (width, height) != size {
+                        self.events
+                            .push_back(Event::DesktopResized { width, height });
+                    }
+                    if !requested {
+                        continue;
+                    }
+                    Event::DesktopSizeAnswered(DesktopSizeAnswer::Done)
+                }
+                Framed::DesktopSizeNotSet { status } => {
+                    self.events
+                        .extend(self.desktop_size.event_for_first_rectangle());
+                    Event::DesktopSizeAnswered(DesktopSizeAnswer::not_set(status))
+                }
                 Framed::Cursor {
                     rect,
                     encoding,

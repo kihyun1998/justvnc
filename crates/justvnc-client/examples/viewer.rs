@@ -1,5 +1,5 @@
-//! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse, and
-//! forwards keyboard, mouse and clipboard.
+//! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse,
+//! forwards keyboard, mouse and clipboard, and asks the Target for the window's size.
 //!
 //! cargo run -p justvnc-client --features tokio --example viewer -- HOST:PORT
 //!
@@ -8,8 +8,10 @@
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
-use justvnc_client::tokio::{SendCutTextError, connect};
-use justvnc_client::{ClientConfig, Cursor, Event, Framebuffer, Password, PixelFormat, Rect};
+use justvnc_client::tokio::{RequestDesktopSizeError, SendCutTextError, connect};
+use justvnc_client::{
+    ClientConfig, Cursor, DesktopSizeAnswer, Event, Framebuffer, Password, PixelFormat, Rect,
+};
 use minifb::{InputCallback, Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use tokio::sync::mpsc;
 
@@ -18,6 +20,7 @@ enum Command {
     Key { down: bool, keysym: u32 },
     Pointer { buttons: u8, x: u16, y: u16 },
     CutText(String),
+    DesktopSize { width: u16, height: u16 },
 }
 
 /// What the connection tells the window.
@@ -38,6 +41,8 @@ enum ServerCursor {
     Empty,
     Shape(Cursor),
 }
+
+const RESIZE_DELAY: Duration = Duration::from_millis(500);
 
 /// 32 bits per pixel, little-endian, red in bits 16-23: each pixel read as a little-endian u32
 /// is 0x00RRGGBB, the layout minifb draws.
@@ -94,6 +99,7 @@ async fn run_connection(
     let config = ClientConfig {
         password,
         pixel_format: Some(XRGB8888),
+        desktop_size_requests: true,
         ..ClientConfig::default()
     };
     let mut connection = connect(stream, config).await.map_err(|e| e.to_string())?;
@@ -115,27 +121,32 @@ async fn run_connection(
         .request_update(false, whole(&framebuffer))
         .await
         .map_err(|e| e.to_string())?;
+    let mut painted = false;
     loop {
         tokio::select! {
             event = connection.next_event() => {
                 let event = event.map_err(|e| e.to_string())?;
                 framebuffer.apply(&event);
                 match event {
+                    Event::Rectangle(_) | Event::Copy { .. } => painted = true,
                     Event::UpdateComplete => {
-                        let pixels = framebuffer
-                            .pixels()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|p| u32::from_le_bytes(*p))
-                            .collect();
-                        let frame = Update::Frame {
-                            width: usize::from(framebuffer.width()),
-                            height: usize::from(framebuffer.height()),
-                            pixels,
-                        };
-                        if updates.send(frame).is_err() {
-                            return Ok(());
+                        // An update that tells a size holds no pixels: the picture comes next.
+                        if std::mem::take(&mut painted) {
+                            let pixels = framebuffer
+                                .pixels()
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|p| u32::from_le_bytes(*p))
+                                .collect();
+                            let frame = Update::Frame {
+                                width: usize::from(framebuffer.width()),
+                                height: usize::from(framebuffer.height()),
+                                pixels,
+                            };
+                            if updates.send(frame).is_err() {
+                                return Ok(());
+                            }
                         }
                         connection
                             .request_update(true, whole(&framebuffer))
@@ -150,6 +161,9 @@ async fn run_connection(
                         let _ = updates.send(Update::CutText(text));
                     }
                     Event::CutTextTooLong => eprintln!("clipboard not taken: too long"),
+                    Event::DesktopSizeAnswered(answer) if answer != DesktopSizeAnswer::Done => {
+                        eprintln!("desktop size not set: {answer:?}");
+                    }
                     Event::Bell => {
                         let _ = updates.send(Update::Bell);
                     }
@@ -169,6 +183,16 @@ async fn run_connection(
                         Err(SendCutTextError::Connection(e)) => Err(e),
                         Ok(()) => Ok(()),
                     },
+                    Command::DesktopSize { width, height } => {
+                        match connection.request_desktop_size(width, height).await {
+                            Err(RequestDesktopSizeError::NotSent(e)) => {
+                                eprintln!("desktop size not asked for: {e}");
+                                Ok(())
+                            }
+                            Err(RequestDesktopSizeError::Connection(e)) => Err(e),
+                            Ok(()) => Ok(()),
+                        }
+                    }
                 };
                 sent.map_err(|e| e.to_string())?;
             }
@@ -205,6 +229,8 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
     let mut last_pointer = None;
     let mut system_pointer = true;
     let mut with_cursor = Vec::new();
+    let mut window_size = window.get_size();
+    let mut resized_at = None;
 
     while window.is_open() {
         while let Ok(update) = updates.try_recv() {
@@ -245,6 +271,20 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
                 y,
             });
             let _ = commands.send(Command::Pointer { buttons, x, y });
+        }
+
+        let size = window.get_size();
+        // Windows gives a minimised window the size 0x0.
+        let minimised = size.0 == 0 || size.1 == 0;
+        if size != window_size && !minimised {
+            window_size = size;
+            resized_at = Some(Instant::now());
+        }
+        if resized_at.is_some_and(|at| at.elapsed() >= RESIZE_DELAY) {
+            resized_at = None;
+            if let (Ok(width), Ok(height)) = (window_size.0.try_into(), window_size.1.try_into()) {
+                let _ = commands.send(Command::DesktopSize { width, height });
+            }
         }
 
         if last_clipboard_check.elapsed() > Duration::from_millis(500) {

@@ -120,6 +120,29 @@ fn asks_for_the_chosen_encodings_in_their_order_after_the_pseudo_encodings() {
 }
 
 #[test]
+fn offers_extended_desktop_size_when_the_host_asks_for_desktop_sizes() {
+    let mut session = ClientSession::new(ClientConfig {
+        encodings: vec![Encoding::Zrle],
+        cursor: false,
+        desktop_size_requests: true,
+        ..ClientConfig::default()
+    });
+
+    receive(&mut session, TIGERVNC_NONE).unwrap();
+
+    // DesktopSize (-223), LastRect (-224), Extended Clipboard (0xc0a1e5ce), then
+    // ExtendedDesktopSize (-308) and ZRLE (16).
+    let set_encodings = [
+        2, 0, 0, 5, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x20, 0xc0, 0xa1, 0xe5, 0xce, 0xff,
+        0xff, 0xfe, 0xcc, 0, 0, 0, 16,
+    ];
+    assert_eq!(
+        drain_transmit(&mut session),
+        [&b"RFB 003.008\n\x01\x01"[..], &set_encodings].concat()
+    );
+}
+
+#[test]
 fn answers_a_nonstandard_server_version_with_3_3() {
     // RFC 6143 7.1.1: versions other than 3.3, 3.7 and 3.8 are interpreted as 3.3.
     for version in [
