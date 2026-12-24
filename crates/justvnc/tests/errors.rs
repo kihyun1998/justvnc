@@ -9,7 +9,7 @@
 
 use std::error::Error;
 
-use justvnc::client::tokio::ConnectError;
+use justvnc::client::tokio::{ConnectError, SendCutTextError};
 use justvnc::decode::DecodeError;
 use justvnc::proto::{CutText, HandshakeError, MessageError, PixelFormat, ProtocolVersion, Rect};
 use justvnc::proxy::tokio::ProxyError;
@@ -25,6 +25,7 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<DecodeError>();
     is_error::<justvnc::client::Error>();
     is_error::<ConnectError>();
+    is_error::<SendCutTextError>();
     is_error::<justvnc::server::Error>();
     is_error::<ServeError>();
     is_error::<justvnc::proxy::Error>();
@@ -193,6 +194,14 @@ fn a_wrapper_that_adds_nothing_shows_the_error_it_wraps() {
     let wrapped = ConnectError::Protocol(justvnc::client::Error::Handshake(inner.clone()));
     assert_eq!(wrapped.to_string(), inner.to_string());
     assert!(wrapped.source().is_none(), "the message is already there");
+
+    let refused = CutText::from_text("\u{20ac}").unwrap_err();
+    let sent = SendCutTextError::NotLatin1(refused);
+    assert_eq!(sent.to_string(), refused.to_string());
+    assert_eq!(
+        SendCutTextError::Connection(ConnectError::Closed).to_string(),
+        "the server closed the connection"
+    );
 
     let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
     let served = ServeError::Io(io);

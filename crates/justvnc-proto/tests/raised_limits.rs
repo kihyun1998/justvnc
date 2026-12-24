@@ -58,6 +58,15 @@ fn waits_for_cut_text_of_u32_max_bytes() {
 }
 
 #[test]
+fn waits_for_an_extended_clipboard_message_of_2_gib() {
+    let mut reader = ServerMessageReader::new(&XRGB, 64, 64, RAISED).with_extended_clipboard();
+
+    // i32::MIN, the longest a negative length can say.
+    let provide = [3, 0, 0, 0, 0x80, 0, 0, 0, 0x10, 0, 0, 1];
+    assert_eq!(reader.next(&provide), Ok(None));
+}
+
+#[test]
 fn waits_for_zrle_data_of_u32_max_bytes() {
     let mut reader = ServerMessageReader::new(&XRGB, 64, 64, RAISED);
     let update = [

@@ -8,9 +8,11 @@ Right after ServerInit, before the host can ask for anything: SetPixelFormat, wh
 
 SetEncodings names, in this order:
 
-1. DesktopSize and LastRect, always. The session handles both by itself, so they are not a choice, and a desktop resize is reported whatever was chosen.
+1. DesktopSize, LastRect and Extended Clipboard, always. The session handles all three by itself, so they are not a choice, and a desktop resize is reported whatever was chosen.
 2. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
 3. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
+
+From then on the session also answers the server's Extended Clipboard messages without the host asking (see `input-and-clipboard.md`).
 
 An encoding the session learns to decode later needs a value in `Encoding` and a place in the default list, or no server will send it by default.
 

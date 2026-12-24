@@ -2,7 +2,7 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{ClientConfig, ClientSession, CutText, Error, Event, PixelFormat, Rect, ServerInit};
+use crate::{ClientConfig, ClientSession, Error, Event, NotLatin1, PixelFormat, Rect, ServerInit};
 
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -22,6 +22,14 @@ pub enum ConnectError {
     Io(std::io::Error),
     /// The server closed the connection.
     Closed,
+}
+
+/// Why [`Connection::send_cut_text`] failed.
+#[derive(Debug)]
+pub enum SendCutTextError {
+    /// The server takes only Latin-1, and the text does not fit it. The connection goes on.
+    NotLatin1(NotLatin1),
+    Connection(ConnectError),
 }
 
 /// Runs the client handshake over `stream`.
@@ -70,14 +78,21 @@ where
         flush(&mut self.stream, &mut self.session).await
     }
 
-    /// Gives the server new clipboard text.
-    pub async fn send_cut_text(&mut self, text: &CutText) -> Result<(), ConnectError> {
-        self.session.send_cut_text(text);
-        flush(&mut self.stream, &mut self.session).await
+    /// Gives the server new clipboard text. A server that takes UTF-8 may ask for the text only
+    /// when a program there pastes it, and [`Connection::next_event`] is what answers. As with
+    /// [`ClientSession::send_cut_text`], `Ok` does not mean the text arrived.
+    pub async fn send_cut_text(&mut self, text: &str) -> Result<(), SendCutTextError> {
+        self.session
+            .send_cut_text(text)
+            .map_err(SendCutTextError::NotLatin1)?;
+        flush(&mut self.stream, &mut self.session)
+            .await
+            .map_err(SendCutTextError::Connection)
     }
 
-    /// Waits for the session's next event, reading from the server as needed. Cancel-safe: a
-    /// cancelled call loses no bytes and no events.
+    /// Waits for the session's next event, reading from the server and answering it as needed.
+    /// Cancel-safe: a cancelled call loses no bytes and no events, and the next call on the
+    /// connection first sends what is left of an answer cut short.
     pub async fn next_event(&mut self) -> Result<Event, ConnectError> {
         next_event(&mut self.stream, &mut self.session, &mut self.buf).await
     }
@@ -111,6 +126,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
+        flush(stream, session).await?;
         if let Some(event) = session.poll_event() {
             return Ok(event);
         }
@@ -119,7 +135,6 @@ where
             return Err(ConnectError::Closed);
         }
         session.receive(&buf[..n]).map_err(ConnectError::Protocol)?;
-        flush(stream, session).await?;
     }
 }
 
@@ -127,9 +142,7 @@ async fn flush<S>(stream: &mut S, session: &mut ClientSession) -> Result<(), Con
 where
     S: AsyncWrite + Unpin,
 {
-    while let Some(bytes) = session.poll_transmit() {
-        stream.write_all(&bytes).await?;
-    }
+    stream.write_all_buf(session.unsent()).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -146,6 +159,24 @@ impl std::fmt::Display for ConnectError {
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
             Self::Closed => f.write_str("the server closed the connection"),
+        }
+    }
+}
+
+impl std::fmt::Display for SendCutTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLatin1(e) => e.fmt(f),
+            Self::Connection(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SendCutTextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotLatin1(e) => e.source(),
+            Self::Connection(e) => e.source(),
         }
     }
 }

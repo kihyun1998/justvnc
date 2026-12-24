@@ -10,6 +10,16 @@ FIXTURES = pathlib.Path(__file__).parent.parent / "crates/justvnc-client/tests/f
 CORPUS = pathlib.Path(__file__).parent / "corpus"
 
 
+def extended_cut_text(flags, data=b""):
+    return struct.pack(">B3xiI", 3, -4 - len(data), flags) + data
+
+
+# Extended Clipboard messages the recording lacks: a request and a peek, and the caps of
+# libvncserver 0.9.14, which takes no notify and 1 MiB unasked.
+ASKS = extended_cut_text(0x02000001) + extended_cut_text(0x04000000)
+LIBVNCSERVER_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 1 << 20))
+
+
 def write(target, name, data):
     path = CORPUS / target
     path.mkdir(parents=True, exist_ok=True)
@@ -31,9 +41,14 @@ def main():
         end = init + 24 + struct.unpack(">I", b[init + 20:init + 24])[0]
         if end >= len(b):
             continue
-        for last_rect in (0, 1):
-            write("server_messages", f"{name}-{last_rect}", b[init + 4:init + 20] + b[init:init + 4]
-                  + bytes([last_rect]) + b[end:])
+        for offered in (0, 1, 3):
+            write("server_messages", f"{name}-{offered}", b[init + 4:init + 20] + b[init:init + 4]
+                  + bytes([offered]) + b[end:])
+        if "extended-clipboard" in name:
+            for chunk in (0, 7):
+                write("client_session", f"{name}-{chunk}-sends", bytes([16, chunk]) + b + ASKS)
+                write("client_session", f"{name}-{chunk}-libvncserver",
+                      bytes([16, chunk]) + b[:end] + LIBVNCSERVER_CAPS + ASKS)
 
     for fixture in sorted(FIXTURES.glob("*.client.bin")):
         b = fixture.read_bytes()

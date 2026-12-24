@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use justvnc_client::{ClientConfig, CutText, Event, Framebuffer, Rect};
+use justvnc_client::{ClientConfig, Event, Framebuffer, Rect};
 use justvnc_proxy::tokio::serve;
 use justvnc_proxy::{ForwardAll, Password, ProxyConfig, SecurityType, verify};
 use tokio::net::{TcpListener, TcpStream};
@@ -110,8 +110,7 @@ async fn relays_clipboard_text_to_tigervnc() {
     let proxy = proxy_to(env("JUSTVNC_TIGERVNC_ADDR"), None).await;
     let mut connection = viewer(proxy).await;
 
-    let text = CutText::from_text("through the proxy").unwrap();
-    connection.send_cut_text(&text).await.unwrap();
+    connection.send_cut_text("through the proxy").await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let exec = env("JUSTVNC_TIGERVNC_EXEC");

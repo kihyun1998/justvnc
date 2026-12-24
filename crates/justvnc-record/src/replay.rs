@@ -103,7 +103,12 @@ impl<R: Read> Replay<R> {
                 Framed::DesktopSize { width, height } => Event::DesktopResized { width, height },
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
-                Framed::CutText(text) => Event::CutText(text),
+                Framed::CutText(text) => Event::CutText(text.to_string()),
+                Framed::ExtendedCutText(_) | Framed::OversizedExtendedCutText { .. } => {
+                    return Err(ReplayError::Message(MessageError::Malformed(
+                        "a Recording holds no Extended Clipboard messages",
+                    )));
+                }
             });
         }
         if at != bytes.len() {

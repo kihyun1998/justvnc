@@ -418,6 +418,7 @@ name = "justvnc-client"
 version = "0.0.0"
 dependencies = [
  "arboard",
+ "flate2",
  "justvnc-decode",
  "justvnc-proto",
  "minifb",

@@ -1,6 +1,7 @@
 //! Server-to-client messages: framed from the wire (where each message and rectangle ends),
 //! and encoded for it.
 
+use crate::extended_clipboard::ExtendedCutText;
 use crate::{CutText, Limits, MessageError, PixelFormat, Rect, encoding, tight};
 
 /// One framed piece of the server's message stream.
@@ -22,6 +23,12 @@ pub enum Framed {
     Bell,
     /// ServerCutText.
     CutText(CutText),
+    /// ServerCutText in its Extended Clipboard form.
+    ExtendedCutText(ExtendedCutText),
+    /// An Extended Clipboard message too long to accept. Only its header and flags are framed: the
+    /// next `left` bytes of the stream are the rest of it, for the caller to drop as they come
+    /// before it frames anything else.
+    OversizedExtendedCutText { flags: u32, left: u32 },
 }
 
 /// Frames the server's messages after ServerInit, one piece at a time.
@@ -33,6 +40,7 @@ pub struct ServerMessageReader {
     height: u16,
     limits: Limits,
     last_rect: bool,
+    extended_clipboard: bool,
     rectangles: Rectangles,
     /// Bytes per pixel and per TPIXEL, and LastRect, to take from the next message on.
     next_format: Option<(usize, usize)>,
@@ -58,6 +66,7 @@ const UPDATE_HEADER: usize = 4;
 const RECT_HEADER: usize = 12;
 const CUT_TEXT_HEADER: usize = 8;
 const COPY_RECT_DATA: usize = 4;
+const EXTENDED_CUT_TEXT_ALLOWANCE: u32 = 1024;
 
 impl ServerMessageReader {
     /// A reader for a `width` x `height` framebuffer whose pixels use `format`.
@@ -69,6 +78,7 @@ impl ServerMessageReader {
             height,
             limits,
             last_rect: false,
+            extended_clipboard: false,
             rectangles: Rectangles::None,
             next_format: None,
             next_last_rect: None,
@@ -79,6 +89,13 @@ impl ServerMessageReader {
     /// ends an update, and a count of 0xFFFF means "until the LastRect".
     pub fn with_last_rect(mut self) -> Self {
         self.last_rect = true;
+        self
+    }
+
+    /// Accepts the Extended Clipboard form of ServerCutText, for a client that offered it. Without
+    /// this its negative length reads as a length above any limit.
+    pub fn with_extended_clipboard(mut self) -> Self {
+        self.extended_clipboard = true;
         self
     }
 
@@ -153,7 +170,11 @@ impl ServerMessageReader {
         let Some(header) = buf.first_chunk::<CUT_TEXT_HEADER>() else {
             return Ok(None);
         };
-        let length = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let length = [header[4], header[5], header[6], header[7]];
+        if self.extended_clipboard && i32::from_be_bytes(length) < 0 {
+            return self.read_extended_cut_text(buf, i32::from_be_bytes(length).unsigned_abs());
+        }
+        let length = u32::from_be_bytes(length);
         let max = self.limits.max_cut_text_length;
         if length > max {
             return Err(MessageError::LimitExceeded {
@@ -168,6 +189,43 @@ impl ServerMessageReader {
         };
         Ok(Some((
             Framed::CutText(CutText::from_latin1(text.to_vec())),
+            end,
+        )))
+    }
+
+    fn read_extended_cut_text(
+        &self,
+        buf: &[u8],
+        length: u32,
+    ) -> Result<Option<(Framed, usize)>, MessageError> {
+        const FLAGS: usize = 4;
+        const DATA: usize = CUT_TEXT_HEADER + FLAGS;
+        let Some(left) = length.checked_sub(FLAGS as u32) else {
+            return Err(MessageError::Malformed(
+                "Extended Clipboard message shorter than its flags",
+            ));
+        };
+        let Some(flags) = buf.get(CUT_TEXT_HEADER..DATA) else {
+            return Ok(None);
+        };
+        let flags = u32::from_be_bytes([flags[0], flags[1], flags[2], flags[3]]);
+        let max = self
+            .limits
+            .max_cut_text_length
+            .saturating_mul(2)
+            .saturating_add(EXTENDED_CUT_TEXT_ALLOWANCE);
+        if length > max {
+            return Ok(Some((
+                Framed::OversizedExtendedCutText { flags, left },
+                DATA,
+            )));
+        }
+        let end = DATA.saturating_add(left as usize);
+        let Some(data) = buf.get(DATA..end) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Framed::ExtendedCutText(ExtendedCutText::from_parts(flags, data)?),
             end,
         )))
     }

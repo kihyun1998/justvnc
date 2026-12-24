@@ -5,6 +5,7 @@ pub mod client_message;
 mod cut_text;
 pub mod encoding;
 mod error;
+pub mod extended_clipboard;
 mod limits;
 mod password;
 mod pixel_format;

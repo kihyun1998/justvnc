@@ -21,7 +21,7 @@ Nothing is on by default. Turn on the roles you use:
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard.
 
 ## Client
 

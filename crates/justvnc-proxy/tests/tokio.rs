@@ -264,8 +264,7 @@ async fn the_tap_filters_and_ends_a_session_served_over_tcp() {
         let mut connection = justvnc_client::tokio::connect(stream, config)
             .await
             .unwrap();
-        let text = justvnc_client::CutText::from_text("secret").unwrap();
-        connection.send_cut_text(&text).await.unwrap();
+        connection.send_cut_text("secret").await.unwrap();
         connection.key_event(true, 0x61).await.unwrap();
         connection.key_event(false, 0x61).await.unwrap();
         // The Proxy ends the session and drops the Viewer's connection.

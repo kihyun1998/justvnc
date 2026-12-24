@@ -16,6 +16,13 @@ podman build -t justvnc-x11vnc interop/x11vnc
 podman run -d --rm --name jv-x11 -e RFB_VERSION=3.3 -p 15910:5900 justvnc-x11vnc
 ```
 
+For what a server sends between updates (clipboard, bell), `interop/record_server_messages.py` runs X commands in the container. With `--extended-clipboard` it offers Extended Clipboard and answers the server's *caps* and *notify*:
+
+```sh
+python interop/record_server_messages.py 127.0.0.1 15900 <prefix> --extended-clipboard --exec "podman exec jv-tiger" \
+  "printf 'text' | xsel -i -b"
+```
+
 For updates, `interop/record_updates.py` takes a list of steps (`full`, `incremental`, `run:CMD`) and records each update the server sends:
 
 ```sh
@@ -23,7 +30,7 @@ python interop/record_updates.py 127.0.0.1 15930 <prefix> --exec "podman exec jv
   "run:(xlogo -geometry 40x40+8+8 &); sleep 1" full "run:xdotool search --class xlogo windowmove 50 30" incremental full
 ```
 
-By default it offers the encodings the session asks for by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw); `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
+By default it offers the encodings the session asks for by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), without Extended Clipboard, whose messages it does not read; `--encodings 0` asks for Raw only, which gives a reference picture for a compressed recording. The ZRLE fixture was made like this, on x11vnc (`GEOMETRY` sets its screen size):
 
 ```sh
 python interop/make_zrle_image.py zrle-test.xwd

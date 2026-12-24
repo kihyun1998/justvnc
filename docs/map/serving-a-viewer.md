@@ -59,7 +59,7 @@ ClientCutText is checked against `max_cut_text_length` before its bytes are wait
 
 ## The tokio driver and cancellation
 
-`Connection::serve` and `Connection::damage` are cancel-safe, so a host can `select!` between them (the `pattern` example does). The bytes taken from the session are kept in the connection until written, and the next call writes what a cancelled one did not. Writing them with `write_all` from a local buffer, as the client driver does, would lose the unwritten part of a cancelled write and corrupt the stream. `a_serve_cancelled_while_writing_loses_no_bytes` cancels a serve blocked on a 64-byte pipe.
+`Connection::serve` and `Connection::damage` are cancel-safe, so a host can `select!` between them (the `pattern` example does). The bytes taken from the session are kept in the connection until written, and the next call writes what a cancelled one did not. Writing them with `write_all` from a local buffer would lose the unwritten part of a cancelled write and corrupt the stream. `a_serve_cancelled_while_writing_loses_no_bytes` cancels a serve blocked on a 64-byte pipe.
 
 ## A real Viewer
 

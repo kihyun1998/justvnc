@@ -6,6 +6,9 @@ The client side is scripted: an RFB 3.8 handshake with security type None, Clien
 shared flag set, then SetEncodings (Raw) and nothing else, so the server sends no updates. Each
 CMD then runs in the container with DISPLAY=:0, and whatever the server sends within a second of
 it is kept. Server bytes go to OUT_PREFIX.server.bin and client bytes to OUT_PREFIX.client.bin.
+
+With --extended-clipboard, SetEncodings holds Extended Clipboard too, and the client answers the
+server's caps with its own and each notify that lists text with a request.
 """
 import argparse
 import shlex
@@ -14,6 +17,33 @@ import struct
 import subprocess
 import time
 
+EXTENDED_CLIPBOARD = -1063131698
+TEXT, CAPS, REQUEST, NOTIFY = 1, 1 << 24, 1 << 25, 1 << 27
+ACTIONS = 0x1F << 24
+
+
+def answers(messages):
+    """The client's answers to the whole messages at the start of `messages`, and their length."""
+    out, at = b"", 0
+    while at < len(messages):
+        if messages[at] == 2:  # Bell
+            at += 1
+            continue
+        assert messages[at] == 3, f"message type {messages[at]} is not expected"
+        if len(messages) < at + 8:
+            break
+        length = struct.unpack(">i", messages[at + 4:at + 8])[0]
+        if len(messages) < at + 8 + abs(length):
+            break
+        if length < 0:
+            flags = struct.unpack(">I", messages[at + 8:at + 12])[0]
+            if flags & CAPS:
+                out += struct.pack(">B3xiII", 6, -8, TEXT | ACTIONS, 0)
+            elif flags & NOTIFY and flags & TEXT:
+                out += struct.pack(">B3xiI", 6, -4, TEXT | REQUEST)
+        at += 8 + abs(length)
+    return out, at
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -21,6 +51,7 @@ def main():
     p.add_argument("port", type=int)
     p.add_argument("out_prefix")
     p.add_argument("--exec", required=True, dest="exec_prefix")
+    p.add_argument("--extended-clipboard", action="store_true")
     p.add_argument("commands", nargs="+")
     a = p.parse_args()
 
@@ -49,10 +80,12 @@ def main():
     send(b"\x01")
     header = read(24)
     read(int.from_bytes(header[20:24], "big"))
-    send(struct.pack(">BBHi", 2, 0, 1, 0))
+    encodings = [EXTENDED_CLIPBOARD, 0] if a.extended_clipboard else [0]
+    send(struct.pack(f">BBH{len(encodings)}i", 2, 0, len(encodings), *encodings))
+    answered = len(server)
 
     sock.settimeout(1.0)
-    for command in a.commands:
+    for command in ["true"] * a.extended_clipboard + a.commands:
         subprocess.run(shlex.split(a.exec_prefix) + ["sh", "-c", f"export DISPLAY=:0; {command}"], check=True)
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
@@ -63,6 +96,11 @@ def main():
             if not chunk:
                 break
             server.extend(chunk)
+            if a.extended_clipboard:
+                reply, used = answers(server[answered:])
+                answered += used
+                if reply:
+                    send(reply)
     sock.close()
     for suffix, data in (("server", server), ("client", client)):
         with open(f"{a.out_prefix}.{suffix}.bin", "wb") as f:

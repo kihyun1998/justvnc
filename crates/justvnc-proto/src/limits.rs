@@ -13,7 +13,8 @@ pub struct Limits {
     pub max_framebuffer_height: u32,
     /// Most rectangles accepted in one FramebufferUpdate.
     pub max_rectangles_per_update: u32,
-    /// Longest clipboard text accepted in ServerCutText, in bytes.
+    /// Longest clipboard text accepted, in bytes: of Latin-1 in ServerCutText, and of UTF-8 as
+    /// Extended Clipboard carries it (CRLF line ends and a terminating NUL included).
     pub max_cut_text_length: u32,
     /// Longest compressed data accepted for one rectangle (ZRLE), in bytes.
     pub max_compressed_length: u32,

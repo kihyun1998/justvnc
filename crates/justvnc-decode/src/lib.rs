@@ -1,5 +1,6 @@
-//! Pixel decoding for RFB encodings.
+//! Pixel decoding for RFB encodings, and the zlib streams of Extended Clipboard.
 
+pub mod clipboard;
 mod tight;
 mod zrle;
 
@@ -8,7 +9,7 @@ use justvnc_proto::{PixelFormat, Rect, encoding};
 use crate::tight::TightDecoder;
 use crate::zrle::ZrleDecoder;
 
-/// Why a framed rectangle could not be decoded.
+/// Why a framed rectangle or clipboard text could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     /// No decoder exists for this encoding.
@@ -19,6 +20,8 @@ pub enum DecodeError {
     Corrupt(&'static str),
     /// The data uses a part of the encoding not supported yet, as named.
     Unsupported(&'static str),
+    /// Extended Clipboard data that is not what its message says, as described.
+    CorruptClipboard(&'static str),
 }
 
 /// Turns framed rectangles into pixels. Holds the state some encodings keep across a connection.
@@ -84,6 +87,7 @@ impl std::fmt::Display for DecodeError {
             }
             Self::Corrupt(what) => write!(f, "corrupt rectangle data: {what}"),
             Self::Unsupported(what) => write!(f, "not supported: {what}"),
+            Self::CorruptClipboard(what) => write!(f, "corrupt clipboard data: {what}"),
         }
     }
 }

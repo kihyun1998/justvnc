@@ -1,7 +1,7 @@
 //! Frames arbitrary bytes as the server's messages after ServerInit.
 //!
 //! Input: PIXEL_FORMAT (16 bytes), framebuffer width and height (U16 each), a flags byte (bit 0:
-//! LastRect offered), then the message stream.
+//! LastRect offered; bit 1: Extended Clipboard offered), then the message stream.
 #![no_main]
 
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
@@ -14,12 +14,14 @@ fn reader(head: &[u8; HEAD]) -> ServerMessageReader {
     let format = PixelFormat::from_bytes(head[..PixelFormat::LEN].try_into().unwrap());
     let width = u16::from_be_bytes([head[16], head[17]]);
     let height = u16::from_be_bytes([head[18], head[19]]);
-    let reader = ServerMessageReader::new(&format, width, height, Limits::default());
+    let mut reader = ServerMessageReader::new(&format, width, height, Limits::default());
     if head[20] & 1 != 0 {
-        reader.with_last_rect()
-    } else {
-        reader
+        reader = reader.with_last_rect();
     }
+    if head[20] & 2 != 0 {
+        reader = reader.with_extended_clipboard();
+    }
+    reader
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -53,5 +55,8 @@ fuzz_target!(|data: &[u8]| {
             "{framed:?} used no bytes"
         );
         at += used;
+        if let Framed::OversizedExtendedCutText { left, .. } = framed {
+            at = stream.len().min(at + left as usize);
+        }
     }
 });

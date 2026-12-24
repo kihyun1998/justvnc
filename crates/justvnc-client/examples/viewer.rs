@@ -8,8 +8,8 @@
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
-use justvnc_client::tokio::connect;
-use justvnc_client::{ClientConfig, CutText, Event, Framebuffer, Password, PixelFormat, Rect};
+use justvnc_client::tokio::{SendCutTextError, connect};
+use justvnc_client::{ClientConfig, Event, Framebuffer, Password, PixelFormat, Rect};
 use minifb::{InputCallback, Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use tokio::sync::mpsc;
 
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 enum Command {
     Key { down: bool, keysym: u32 },
     Pointer { buttons: u8, x: u16, y: u16 },
-    CutText(CutText),
+    CutText(String),
 }
 
 /// What the connection tells the window.
@@ -136,8 +136,9 @@ async fn run_connection(
                             .map_err(|e| e.to_string())?;
                     }
                     Event::CutText(text) => {
-                        let _ = updates.send(Update::CutText(text.to_string()));
+                        let _ = updates.send(Update::CutText(text));
                     }
+                    Event::CutTextTooLong => eprintln!("clipboard not taken: too long"),
                     Event::Bell => {
                         let _ = updates.send(Update::Bell);
                     }
@@ -149,7 +150,14 @@ async fn run_connection(
                 let sent = match command {
                     Command::Key { down, keysym } => connection.key_event(down, keysym).await,
                     Command::Pointer { buttons, x, y } => connection.pointer_event(buttons, x, y).await,
-                    Command::CutText(text) => connection.send_cut_text(&text).await,
+                    Command::CutText(text) => match connection.send_cut_text(&text).await {
+                        Err(SendCutTextError::NotLatin1(e)) => {
+                            eprintln!("clipboard not sent: {e}");
+                            Ok(())
+                        }
+                        Err(SendCutTextError::Connection(e)) => Err(e),
+                        Ok(()) => Ok(()),
+                    },
                 };
                 sent.map_err(|e| e.to_string())?;
             }
@@ -225,14 +233,11 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
         if last_clipboard_check.elapsed() > Duration::from_millis(500) {
             last_clipboard_check = Instant::now();
             let current = clipboard.as_mut().and_then(|c| c.get_text().ok());
-            if current.is_some() && current != last_clipboard {
-                last_clipboard = current.clone();
-                match CutText::from_text(current.as_deref().unwrap_or_default()) {
-                    Ok(text) => {
-                        let _ = commands.send(Command::CutText(text));
-                    }
-                    Err(e) => eprintln!("clipboard not sent: {:?} is not Latin-1", e.character),
-                }
+            if let Some(text) = current
+                && last_clipboard.as_ref() != Some(&text)
+            {
+                last_clipboard = Some(text.clone());
+                let _ = commands.send(Command::CutText(text));
             }
         }
 

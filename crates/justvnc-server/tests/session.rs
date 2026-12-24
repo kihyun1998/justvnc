@@ -227,8 +227,7 @@ fn input_from_the_viewer_reaches_the_framebuffer() {
     pair.client.key_event(true, 0x61);
     pair.client.key_event(false, 0x61);
     pair.client.pointer_event(0b1, 10, 20);
-    pair.client
-        .send_cut_text(&CutText::from_text("hello").unwrap());
+    pair.client.send_cut_text("hello").unwrap();
     pair.pump();
 
     assert_eq!(pair.pattern.keys, [(true, 0x61), (false, 0x61)]);

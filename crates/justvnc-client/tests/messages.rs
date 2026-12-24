@@ -1,6 +1,5 @@
-use justvnc_client::{
-    ClientConfig, ClientSession, CutText, Error, Event, Limits, MessageError, NotLatin1,
-};
+use justvnc_client::{ClientConfig, ClientSession, Error, Event, Limits, MessageError, NotLatin1};
+use justvnc_proto::CutText;
 
 /// TigerVNC answering an X clipboard change to "from-x\né" (UTF-8) and one `xkbbell`.
 const CUT_TEXT_AND_BELL: &[u8] =
@@ -22,16 +21,12 @@ fn reports_tigervncs_clipboard_text_and_bells() {
     assert_eq!(
         events[1..],
         [
-            Event::CutText(CutText::from_latin1(b"from-x\n\xe9".to_vec())),
+            Event::CutText("from-x\né".into()),
             Event::Bell,
             Event::Bell,
             Event::Bell,
         ]
     );
-    let Event::CutText(text) = &events[1] else {
-        unreachable!()
-    };
-    assert_eq!(text.to_string(), "from-x\né");
 }
 
 /// Server bytes up to the end of ServerInit in the recording.
@@ -105,7 +100,7 @@ fn sends_pointer_events() {
 fn sends_clipboard_text_as_latin1() {
     let mut session = connected(ClientConfig::default());
 
-    session.send_cut_text(&CutText::from_text("café\r\nline2").unwrap());
+    session.send_cut_text("café\r\nline2").unwrap();
 
     // RFC 6143 7.5.6: type 6, 3 bytes padding, length as U32, Latin-1 text with LF line ends.
     let mut expected = vec![6, 0, 0, 0, 0, 0, 0, 10];
@@ -115,10 +110,13 @@ fn sends_clipboard_text_as_latin1() {
 
 #[test]
 fn refuses_clipboard_text_latin1_cannot_hold() {
+    let mut session = connected(ClientConfig::default());
+
     assert_eq!(
-        CutText::from_text("안녕"),
+        session.send_cut_text("안녕"),
         Err(NotLatin1 { character: '안' })
     );
+    assert_eq!(transmit(&mut session), []);
 }
 
 #[test]

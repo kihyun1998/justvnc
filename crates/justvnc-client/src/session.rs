@@ -4,11 +4,17 @@ use justvnc_decode::{DecodeError, Decoder};
 use justvnc_proto::client::ClientHandshake;
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_proto::{
-    CutText, HandshakeError, Limits, MessageError, Password, PixelFormat, Rect, ServerInit,
+    HandshakeError, Limits, MessageError, NotLatin1, Password, PixelFormat, Rect, ServerInit,
     client_message, encoding,
 };
 
-const PSEUDO_ENCODINGS: [i32; 2] = [encoding::DESKTOP_SIZE, encoding::LAST_RECT];
+use crate::clipboard::Clipboard;
+
+const PSEUDO_ENCODINGS: [i32; 3] = [
+    encoding::DESKTOP_SIZE,
+    encoding::LAST_RECT,
+    encoding::EXTENDED_CLIPBOARD,
+];
 
 fn encodings(config: &ClientConfig) -> Vec<i32> {
     let mut encodings = PSEUDO_ENCODINGS.to_vec();
@@ -95,8 +101,15 @@ pub enum Event {
     DesktopResized { width: u16, height: u16 },
     /// Every rectangle of one FramebufferUpdate has been reported.
     UpdateComplete,
-    /// The server has new clipboard text (ServerCutText).
-    CutText(CutText),
+    /// The server has new clipboard text. CRLF line ends become LF in UTF-8 text, and stay in
+    /// Latin-1 text, where RFB allows only LF.
+    CutText(String),
+    /// The server says it takes clipboard text in UTF-8: from now on
+    /// [`ClientSession::send_cut_text`] returns no error. It comes some time after `Connected`,
+    /// and not at all from a server that takes only Latin-1.
+    ServerTakesUtf8,
+    /// The server's clipboard text was longer than `Limits::max_cut_text_length` and was dropped.
+    CutTextTooLong,
     /// The server rang its bell.
     Bell,
 }
@@ -126,8 +139,9 @@ pub struct ClientSession {
     requested_format: Option<PixelFormat>,
     limits: Limits,
     encodings: Vec<i32>,
+    clipboard: Clipboard,
     events: VecDeque<Event>,
-    transmit: Vec<u8>,
+    transmit: VecDeque<u8>,
     failed: Option<Error>,
 }
 
@@ -139,6 +153,7 @@ enum Phase {
         decoder: Decoder,
         format: PixelFormat,
         received: Vec<u8>,
+        dropping: usize,
     },
 }
 
@@ -154,8 +169,9 @@ impl ClientSession {
             requested_format: config.pixel_format,
             limits: config.limits,
             encodings,
+            clipboard: Clipboard::default(),
             events: VecDeque::new(),
-            transmit: Vec::new(),
+            transmit: VecDeque::new(),
             failed: None,
         }
     }
@@ -175,7 +191,7 @@ impl ClientSession {
     /// Asks the server for the contents of `area`: everything, or only what changed.
     pub fn request_update(&mut self, incremental: bool, area: Rect) {
         self.transmit
-            .extend_from_slice(&client_message::framebuffer_update_request(
+            .extend(client_message::framebuffer_update_request(
                 incremental,
                 area,
             ));
@@ -184,20 +200,24 @@ impl ClientSession {
     /// Tells the server that `keysym` (an X11 keysym) was pressed or released.
     pub fn key_event(&mut self, down: bool, keysym: u32) {
         self.transmit
-            .extend_from_slice(&client_message::key_event(down, keysym));
+            .extend(client_message::key_event(down, keysym));
     }
 
     /// Tells the server where the pointer is and which buttons are held: buttons 1 to 8 are
     /// bits 0 to 7, and a wheel step is a press and release of button 4 (up) or 5 (down).
     pub fn pointer_event(&mut self, buttons: u8, x: u16, y: u16) {
         self.transmit
-            .extend_from_slice(&client_message::pointer_event(buttons, x, y));
+            .extend(client_message::pointer_event(buttons, x, y));
     }
 
-    /// Gives the server new clipboard text.
-    pub fn send_cut_text(&mut self, text: &CutText) {
-        self.transmit
-            .extend_from_slice(&client_message::client_cut_text(text));
+    /// Gives the server new clipboard text. Fails, sending nothing, where the text does not fit
+    /// Latin-1 and the server has not said it takes UTF-8 ([`Event::ServerTakesUtf8`]).
+    ///
+    /// `Ok` does not mean the text arrived. Some servers, x11vnc among them, say they take UTF-8
+    /// and then ignore it, and give a size over which text is not sent to them unless they ask
+    /// for it: text outside Latin-1 can be lost there without an error.
+    pub fn send_cut_text(&mut self, text: &str) -> Result<(), NotLatin1> {
+        self.clipboard.send(text, &mut self.transmit)
     }
 
     /// The pixel format rectangles arrive in, once the handshake has completed.
@@ -210,13 +230,15 @@ impl ClientSession {
 
     /// Next bytes to send to the server, if any.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        let bytes = std::mem::take(self.unsent());
+        (!bytes.is_empty()).then(|| bytes.into())
+    }
+
+    pub(crate) fn unsent(&mut self) -> &mut VecDeque<u8> {
         if let Phase::Handshake(handshake) = &mut self.phase {
-            let mut bytes = handshake.take_transmit();
-            bytes.append(&mut self.transmit);
-            return (!bytes.is_empty()).then_some(bytes);
+            prepend(handshake.take_transmit(), &mut self.transmit);
         }
-        let bytes = std::mem::take(&mut self.transmit);
-        (!bytes.is_empty()).then_some(bytes)
+        &mut self.transmit
     }
 
     /// Next event for the host, if any.
@@ -231,9 +253,7 @@ impl ClientSession {
                     return Ok(());
                 };
                 let remaining = handshake.take_remaining();
-                let mut handshake_bytes = handshake.take_transmit();
-                handshake_bytes.append(&mut self.transmit);
-                self.transmit = handshake_bytes;
+                prepend(handshake.take_transmit(), &mut self.transmit);
                 self.start_messages(init)?;
                 remaining
             }
@@ -252,16 +272,18 @@ impl ClientSession {
         }
         if let Some(requested) = &self.requested_format {
             self.transmit
-                .extend_from_slice(&client_message::set_pixel_format(requested));
+                .extend(client_message::set_pixel_format(requested));
         }
         self.transmit
-            .extend_from_slice(&client_message::set_encodings(&self.encodings));
+            .extend(client_message::set_encodings(&self.encodings));
         self.phase = Phase::Messages {
             reader: ServerMessageReader::new(&format, init.width, init.height, self.limits)
-                .with_last_rect(),
+                .with_last_rect()
+                .with_extended_clipboard(),
             decoder: Decoder::new(),
             format,
             received: Vec::new(),
+            dropping: 0,
         };
         self.events.push_back(Event::Connected(init));
         Ok(())
@@ -273,13 +295,22 @@ impl ClientSession {
             decoder,
             format,
             received,
+            dropping,
         } = &mut self.phase
         else {
             return Ok(());
         };
+        self.clipboard.new_input();
         received.extend_from_slice(data);
         let mut start = 0;
-        while let Some((framed, used)) = reader.next(&received[start..]).map_err(Error::Message)? {
+        loop {
+            let dropped = (*dropping).min(received.len() - start);
+            *dropping -= dropped;
+            start += dropped;
+            let Some((framed, used)) = reader.next(&received[start..]).map_err(Error::Message)?
+            else {
+                break;
+            };
             start += used;
             let event = match framed {
                 Framed::Rectangle {
@@ -296,13 +327,35 @@ impl ClientSession {
                 Framed::DesktopSize { width, height } => Event::DesktopResized { width, height },
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
-                Framed::CutText(text) => Event::CutText(text),
+                Framed::CutText(text) => self.clipboard.receive_latin1(&text),
+                Framed::ExtendedCutText(message) => {
+                    let max = self.limits.max_cut_text_length;
+                    let event = self
+                        .clipboard
+                        .receive(&message, max, &mut self.transmit)
+                        .map_err(Error::Decode)?;
+                    let Some(event) = event else { continue };
+                    event
+                }
+                Framed::OversizedExtendedCutText { flags, left } => {
+                    *dropping = left as usize;
+                    let Some(event) = self.clipboard.receive_oversized(flags) else {
+                        continue;
+                    };
+                    event
+                }
             };
             self.events.push_back(event);
         }
         received.drain(..start);
         Ok(())
     }
+}
+
+fn prepend(first: Vec<u8>, rest: &mut VecDeque<u8>) {
+    let mut bytes = VecDeque::from(first);
+    bytes.append(rest);
+    *rest = bytes;
 }
 
 impl std::fmt::Display for Error {

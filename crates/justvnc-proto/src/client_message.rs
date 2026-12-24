@@ -1,5 +1,6 @@
 //! Client-to-server messages: encoded for the wire, and framed from it.
 
+use crate::extended_clipboard::ExtendedCutText;
 use crate::{CutText, Limits, MessageError, PixelFormat, Rect};
 
 /// One message from the client.
@@ -181,6 +182,20 @@ pub fn client_cut_text(text: &CutText) -> Vec<u8> {
     let mut out = vec![6, 0, 0, 0];
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(bytes);
+    out
+}
+
+/// ClientCutText in its Extended Clipboard form.
+///
+/// # Panics
+///
+/// If the message is longer than `i32::MAX` bytes.
+pub fn extended_client_cut_text(message: &ExtendedCutText) -> Vec<u8> {
+    let body = message.to_body();
+    let length = i32::try_from(body.len()).expect("the message fits an S32 length");
+    let mut out = vec![CLIENT_CUT_TEXT, 0, 0, 0];
+    out.extend_from_slice(&(-length).to_be_bytes());
+    out.extend_from_slice(&body);
     out
 }
 

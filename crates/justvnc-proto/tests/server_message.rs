@@ -1,3 +1,4 @@
+use justvnc_proto::extended_clipboard::ExtendedCutText;
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_proto::{Limits, MessageError, PixelFormat};
 
@@ -112,6 +113,31 @@ fn takes_last_rect_from_the_next_message_on() {
             field: "number-of-rectangles",
             length: 65535,
             max: 16384
+        })
+    );
+}
+
+#[test]
+fn frames_a_negative_cut_text_length_only_when_extended_clipboard_was_offered() {
+    // A notify that lists text: length -4, then the flags.
+    let notify = [3, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0x08, 0, 0, 1];
+    let mut with =
+        ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_extended_clipboard();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default());
+
+    assert_eq!(
+        with.next(&notify),
+        Ok(Some((
+            Framed::ExtendedCutText(ExtendedCutText::Notify { formats: 1 }),
+            12
+        )))
+    );
+    assert_eq!(
+        without.next(&notify),
+        Err(MessageError::LimitExceeded {
+            field: "cut-text-length",
+            length: 0xffff_fffc,
+            max: 1024 * 1024
         })
     );
 }

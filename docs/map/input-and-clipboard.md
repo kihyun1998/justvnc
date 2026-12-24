@@ -1,20 +1,36 @@
 # Input and clipboard
 
-What a client sends besides update requests, and the two small server messages that are not updates. Encoding: `justvnc_proto::client_message::{key_event, pointer_event, client_cut_text}`. Framing: `ServerMessageReader` (Bell, ServerCutText). Text: `justvnc_proto::CutText`. A minimal host that uses all of it: `justvnc-client/examples/viewer.rs`.
+What a client sends besides update requests, and the two small server messages that are not updates. Encoding: `justvnc_proto::client_message::{key_event, pointer_event, client_cut_text, extended_client_cut_text}`. Framing: `ServerMessageReader` (Bell, ServerCutText). Latin-1 text: `justvnc_proto::CutText`. UTF-8 text: `justvnc_proto::extended_clipboard` (messages), `justvnc_decode::clipboard` (zlib) and `justvnc-client/src/clipboard.rs` (what the session answers). A minimal host that uses all of it: `justvnc-client/examples/viewer.rs`.
 
 ## Rules taken from the specs
 
 - **KeyEvent** carries an X11 keysym, whatever the platform (RFC 6143 §7.5.4). The library takes the keysym as given; choosing it (layouts, dead keys, Ctrl+letter) is the host's job, and the example shows one way to do it. Latin-1 characters are their own keysym; any other Unicode character is `0x01000000` plus its code point.
 - **PointerEvent** puts buttons 1 to 8 in bits 0 to 7. A wheel step is a press and release of button 4 (up) or 5 (down), so it is two PointerEvents.
-- **Cut text is Latin-1 with LF line ends**, both ways (§7.5.6, §7.6.4). `CutText::from_text` refuses a character Latin-1 cannot hold (`NotLatin1`) instead of replacing it: a silent `?` would corrupt the clipboard without anyone noticing. It turns CRLF into LF because the rule belongs to the protocol, not to each caller; Windows clipboards are CRLF. A lone CR is kept. UTF-8 clipboards need the Extended Clipboard pseudo-encoding, which is not implemented.
+- **Cut text is Latin-1 with LF line ends**, both ways (§7.5.6, §7.6.4), unless Extended Clipboard is in use (below). `CutText::from_text` refuses a character Latin-1 cannot hold (`NotLatin1`) instead of replacing it: a silent `?` would corrupt the clipboard without anyone noticing. It turns CRLF into LF because the rule belongs to the protocol, not to each caller; Windows clipboards are CRLF. A lone CR is kept.
 - **ServerCutText length** is a peer-chosen U32, checked against `max_cut_text_length` (default 1 MiB, vnc-rs's figure too) before the text is waited for.
+
+## Extended Clipboard
+
+The client role always offers the Extended Clipboard pseudo-encoding (0xC0A1E5CE), and text then crosses as UTF-8 (rfbproto, "Extended Clipboard Pseudo-Encoding"). A ServerCutText or ClientCutText whose length is negative holds flags that name one action (*caps*, *request*, *peek*, *notify*, *provide*) and the formats it is about. The host hands over and receives plain strings; the session does the rest. The Proxy and the server role do not have it (#43), so a Viewer connected through a Proxy has Latin-1 only.
+
+- **When the server takes UTF-8**: once its *caps* list text and *provide*. They arrive after the handshake, in answer to SetEncodings, so text given to the session before `Event::ServerTakesUtf8` goes as Latin-1 or is refused with `NotLatin1`.
+- **Sending** is a *notify*; the text goes when the server sends a *request*. TigerVNC sends one only when an X program asks for the selection, so a host that does not keep reading events blocks a paste on the server.
+- **A server whose *caps* lack *notify*** gets the text as a *provide* unasked, if it is within the size the *caps* gave, after an ordinary Latin-1 message if it fits Latin-1. This is libvncserver 0.9.14 (x11vnc 0.9.16), which announces the extension and drops the *provide*: the Latin-1 message is what arrives there. Nothing on the wire shows the drop, so text outside Latin-1 is lost without an error, and so is text over the size unless the server asks for it.
+- **The session's text is dropped once the server has its own**: at a *notify* that lists text, a Latin-1 ServerCutText, or a *provide* nobody asked for. A *provide* that answers a *request* does not drop it, because the *notify* before it already did, and text the host sent since then is newer. Dropping it there would leave the server's next *request* unanswered and the paste waiting.
+- **Requests that arrive in the same bytes get one *provide***. A *request* is 12 bytes and its answer can be megabytes, so a hostile server could otherwise make the client queue gigabytes.
+- **The wire form of text** has CRLF line ends and a terminating NUL, both counted in its size. Exactly one trailing NUL is removed; invalid UTF-8 becomes U+FFFD.
+- **Each *provide* is its own zlib stream**, ended by a sync flush. libvncserver 0.9.14 closes the connection at a finished stream ("zlib inflation error"); TigerVNC sends and takes unfinished ones. Incoming streams are read only as far as the text, so either ending is accepted, and what follows the text is not checked.
+- **Two limits.** `max_cut_text_length` bounds the size inside the stream, checked before anything of that size is allocated. The message on the wire may be twice that and 1 KiB: a deflate literal costs at most 9 bits in a fixed block, and a stored block costs 5 bytes, so only a server that cuts its stream into blocks of a few bytes goes past it. A longer message is not buffered: framing returns its flags and the count of bytes to drop (`Framed::OversizedExtendedCutText`), which keeps `ServerMessageReader` free of partly read messages. Over either limit the session reports `Event::CutTextTooLong` and goes on.
+- **A message that names no action, two actions or an unknown one ends the session** (*caps* may be combined with others). The spec forbids it, and TigerVNC and noVNC end the session there too. A message over the wire limit is skipped without this check.
+
+The tokio adapter's `next_event` now writes answers, so a cancelled call can stop in the middle of one. The session owns the unsent bytes, and `AsyncWriteExt::write_all_buf` removes from them only what the stream took (its "Cancel safety" section), so the next call on the connection goes on from there, and `into_parts` keeps them.
 
 ## What TigerVNC was seen to do
 
 Probed against TigerVNC 1.13.1 in `interop/tigervnc` (see `docs/development.md`):
 
 - ClientCutText in Latin-1 lands in both X selections, CLIPBOARD and PRIMARY, converted to UTF-8.
-- A change to the X clipboard is sent as ServerCutText in Latin-1. Invalid UTF-8 in the selection arrives as `?`.
+- To a client without Extended Clipboard, a change to the X clipboard is sent as ServerCutText in Latin-1. Invalid UTF-8 in the selection arrives as `?`. With it, a *notify* is sent, and a *provide* once requested. Its *caps* are `0x1f000001` with size 0.
 - A client's ClientCutText is **not** relayed to other VNC clients, so a test cannot check clipboard sending through a second connection. It has to read the X selection (`xsel`).
 - It normalises CRLF to LF on its own, so the interop test cannot catch a client that forgets to. The session test can.
 - One `xkbbell` arrives as **three** Bell messages.
@@ -23,3 +39,5 @@ Probed against TigerVNC 1.13.1 in `interop/tigervnc` (see `docs/development.md`)
 ## Fixture
 
 `tigervnc-3.8-none-cut-text-and-bell` comes from `interop/record_server_messages.py`, run while `printf 'from-x\n\303\251' | xsel -i -b` and then `xkbbell` executed in the container.
+
+`tigervnc-3.8-none-extended-clipboard` comes from the same script with `--extended-clipboard`, run while `xsel -i -b` took "첫째 줄\n둘째 줄" (written as `printf` octal escapes). Its client bytes hold the script's own *caps* and *request*.

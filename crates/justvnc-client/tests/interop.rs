@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justvnc_client::tokio::{Connection, connect};
-use justvnc_client::{ClientConfig, CutText, Encoding, Event, Framebuffer, Rect};
+use justvnc_client::{ClientConfig, Encoding, Event, Framebuffer, Rect};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -142,8 +142,10 @@ async fn captures_a_frame_from_tigervnc() {
 async fn sends_clipboard_text_tigervnc_takes() {
     let mut connection = connect_to_tigervnc().await;
 
-    let text = CutText::from_text("justvnc caf\u{e9}\r\nline2").unwrap();
-    connection.send_cut_text(&text).await.unwrap();
+    connection
+        .send_cut_text("justvnc caf\u{e9}\r\nline2")
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // TigerVNC stores the Latin-1 text in the X clipboard as UTF-8.
@@ -165,7 +167,49 @@ async fn receives_clipboard_text_from_tigervnc() {
     let Event::CutText(text) = event else {
         unreachable!()
     };
-    assert_eq!(text.to_string(), "from X \u{e9}");
+    assert_eq!(text, "from X \u{e9}");
+}
+
+const KOREAN: &str = "안녕하세요, justvnc\n둘째 줄\n셋째 줄";
+
+#[tokio::test]
+#[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn sends_korean_text_tigervnc_takes() {
+    let mut connection = connect_to_tigervnc().await;
+    next_matching(&mut connection, |e| *e == Event::ServerTakesUtf8).await;
+
+    connection.send_cut_text(KOREAN).await.unwrap();
+
+    // Xvnc asks for the text only once xsel asks for the selection, so the session has to answer
+    // while xsel runs.
+    let xsel = tokio::task::spawn_blocking(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        exec_in_container("timeout 5 xsel -o -b")
+    });
+    let pasted = tokio::select! {
+        pasted = xsel => pasted.unwrap(),
+        error = async {
+            loop {
+                if let Err(e) = connection.next_event().await {
+                    return e;
+                }
+            }
+        } => panic!("the connection ended: {error}"),
+    };
+    assert_eq!(String::from_utf8(pasted).unwrap(), KOREAN);
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn receives_korean_text_from_tigervnc() {
+    let mut connection = connect_to_tigervnc().await;
+    next_matching(&mut connection, |e| *e == Event::ServerTakesUtf8).await;
+
+    let octal: String = KOREAN.bytes().map(|b| format!("\\{b:03o}")).collect();
+    exec_in_container(&format!("printf '{octal}' | xsel -i -b"));
+
+    let event = next_matching(&mut connection, |e| matches!(e, Event::CutText(_))).await;
+    assert_eq!(event, Event::CutText(KOREAN.into()));
 }
 
 #[tokio::test]
