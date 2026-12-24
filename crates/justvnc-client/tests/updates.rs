@@ -1,5 +1,6 @@
 mod common;
 
+use common::{connected, drain_events};
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Error, Event, Framebuffer, Limits, MessageError,
     PixelFormat, Rect,
@@ -14,10 +15,6 @@ fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
         out.extend_from_slice(&bytes);
     }
     out
-}
-
-fn drain_events(session: &mut ClientSession) -> Vec<Event> {
-    std::iter::from_fn(|| session.poll_event()).collect()
 }
 
 /// Xvnc's `-retro` root window: a 4-pixel diagonal stipple, white where this holds.
@@ -107,16 +104,6 @@ const RETRO_HANDSHAKE_LEN: usize = 54;
 /// Client bytes up to the end of ClientInit; SetEncodings follows in the recording.
 const RETRO_CLIENT_HANDSHAKE_LEN: usize = 14;
 const WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0];
-
-fn connected(config: ClientConfig) -> ClientSession {
-    let mut session = ClientSession::new(config);
-    session
-        .receive(&RETRO_SERVER[..RETRO_HANDSHAKE_LEN])
-        .unwrap();
-    drain_transmit(&mut session);
-    drain_events(&mut session);
-    session
-}
 
 fn rect_header(x: u16, y: u16, width: u16, height: u16, encoding: i32) -> Vec<u8> {
     [x, y, width, height]

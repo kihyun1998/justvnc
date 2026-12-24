@@ -411,17 +411,13 @@ fn read_export(dir: &std::path::Path) -> Vec<Frame> {
         .collect()
 }
 
-#[test]
-fn exports_pngs_and_an_index_that_rebuild_the_session() {
-    let recording = tigervnc_copyrect();
-    let dir = std::env::temp_dir().join(format!("justvnc-frames-test-{}", std::process::id()));
+/// The frames of `recording` exported to a directory named after `test` and read back.
+fn exported(test: &str, recording: &[u8]) -> Vec<Frame> {
+    let dir = std::env::temp_dir().join(format!("justvnc-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
     let written = export_frames(
-        Frames::new(
-            Replay::new(&recording[..]).unwrap(),
-            FramesConfig::default(),
-        ),
+        Frames::new(Replay::new(recording).unwrap(), FramesConfig::default()),
         &dir,
     )
     .unwrap();
@@ -429,8 +425,48 @@ fn exports_pngs_and_an_index_that_rebuild_the_session() {
     let read = read_export(&dir);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(written, read.len());
+    read
+}
+
+#[test]
+fn exports_pngs_and_an_index_that_rebuild_the_session() {
+    let recording = tigervnc_copyrect();
+
+    let read = exported("frames-test", &recording);
+
     assert_eq!(read, frames(&recording, FramesConfig::default()));
     assert_rebuilds(&recording, &read);
+}
+
+#[test]
+fn exports_black_as_black_and_white_as_white_in_one_bit_a_colour() {
+    // TigerVNC Viewer's lowest colour level.
+    let one_bit = PixelFormat {
+        bits_per_pixel: 8,
+        depth: 3,
+        red_max: 1,
+        green_max: 1,
+        blue_max: 1,
+        red_shift: 2,
+        green_shift: 1,
+        blue_shift: 0,
+        ..XRGB
+    };
+    let mut script = Script::new();
+    script.sent(0, &client_message::set_pixel_format(&one_bit));
+    let update = [
+        &server_message::framebuffer_update(1)[..],
+        &server_message::rectangle(rect(0, 0, 16, 16), encoding::RAW),
+        &[0b000, 0b111, 0b100, 0b001].repeat(64),
+    ]
+    .concat();
+    script.shown(1, &update);
+
+    let read = exported("one-bit-test", &script.finish());
+
+    assert_eq!(kinds(&read), [(1, FrameKind::Keyframe)]);
+    let four_pixels = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
+    assert_eq!(read[0].rgb, four_pixels.repeat(64));
 }
 
 #[test]

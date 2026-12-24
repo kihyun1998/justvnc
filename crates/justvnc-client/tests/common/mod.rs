@@ -1,4 +1,26 @@
 //! Helpers shared by the session tests.
+#![allow(dead_code)]
+
+use justvnc_client::{ClientConfig, ClientSession, Event};
+
+/// What TigerVNC sent up to the end of ServerInit: a 48x24 desktop, 32 bits per pixel,
+/// little-endian, red, green and blue at shifts 16, 8 and 0.
+const HANDSHAKE: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-none-retro-update.server.bin")
+    .first_chunk::<54>()
+    .unwrap();
+
+/// A session that has finished `HANDSHAKE`, with nothing left to send or report.
+pub fn connected(config: ClientConfig) -> ClientSession {
+    let mut session = ClientSession::new(config);
+    session.receive(HANDSHAKE).unwrap();
+    while session.poll_transmit().is_some() {}
+    drain_events(&mut session);
+    session
+}
+
+pub fn drain_events(session: &mut ClientSession) -> Vec<Event> {
+    std::iter::from_fn(|| session.poll_event()).collect()
+}
 
 /// `client` (bytes a client sent) with the SetEncodings message that starts at `at` cut out.
 ///

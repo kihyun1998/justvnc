@@ -40,7 +40,7 @@ With the `frames` feature, `Frames` turns a Recording into images and `export_fr
 - A frame is taken at the end of each update (`UpdateComplete`), at that entry's time. The changed regions come from the replayed events (each `Rectangle` and `Copy`), so nothing compares pixels; each region is cropped from the screen as the update left it, so overlapping regions of one update agree.
 - A keyframe is taken instead of regions at the first update, after a desktop size change (the receiver cannot draw regions onto a picture of another size), after a pixel format change (the screen starts again, black, in the new format, as the replay example does), and at the first update that changes something once the interval has passed. An update that changes nothing takes nothing, so a still screen writes no images however long it lasts.
 - A Recording that ends inside an update gives what that update changed so far.
-- Colours become 8-bit red, green and blue, each scaled `(c * 255 + (max + 1) / 2) / max`, the rounding the server role measured from TigerVNC (`serving-a-viewer.md`).
+- Colours become 8-bit red, green and blue, scaled as the server role scales them (`justvnc_proto::scale_colour`, `serving-a-viewer.md`, "Pixel format").
 
 `index.csv` starts with the header `time_us,kind,x,y,width,height,file`, then one line per image in order: microseconds since the session started, `keyframe` or `region`, the rectangle, and the PNG's file name (numbered `000001.png` on). Drawing the images in that order, a keyframe replacing the screen and a region drawn at its x and y, rebuilds the replayed screen at every update; `tests/frames.rs` checks that for the three TigerVNC recordings and for big-endian 32-bit, reading the index and the PNGs back.
 
@@ -50,3 +50,4 @@ With the `frames` feature, `Frames` turns a Recording into images and `export_fr
 
 - Replaying a Proxy's Recording of TigerVNC's Raw/CopyRect, Tight JPEG with LastRect, and RGB565 recordings gives the picture the client role decodes from the same bytes (`tests/replay.rs`).
 - Live: the `proxy` example in front of TigerVNC 1.13.1 recorded a session from `interop/record_updates.py`. Its entries to the Viewer were byte for byte what the recorder received after ServerInit, and all 19 replayed without error. The `frames` example turned it into 12 images: the first-update keyframe, then the regions of the logo's move.
+- Live, in one bit a colour: the same way, `interop/record_updates.py` asked TigerVNC 1.13.1 with `-retro` for `8,3,0,1,1,1,2,1,0` and Raw. The PNG of the 1024x768 keyframe matched the stipple rule (`framebuffer-updates.md`) at all 786176 pixels outside the cursor.

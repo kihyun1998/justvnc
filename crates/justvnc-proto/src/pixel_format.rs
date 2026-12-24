@@ -83,6 +83,19 @@ impl PixelFormat {
     }
 }
 
+/// The colour in the low bits of `value` that `from_max` covers, scaled from 0..=`from_max` to
+/// 0..=`to_max`, rounded as TigerVNC rounds 8-bit colours. Both maxes are ones a valid
+/// [`PixelFormat`] has. A `from_max` of 0, a colour with no bits, gives 0.
+pub fn scale_colour(value: u32, from_max: u16, to_max: u16) -> u32 {
+    let (from_max, to_max) = (u32::from(from_max), u32::from(to_max));
+    let colour = value & from_max;
+    match from_max {
+        0 => 0,
+        1 => colour * to_max,
+        _ => (colour * to_max + from_max.div_ceil(2)) / from_max,
+    }
+}
+
 impl std::fmt::Display for PixelFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} bpp, depth {}, ", self.bits_per_pixel, self.depth)?;

@@ -1,4 +1,4 @@
-use justvnc_proto::PixelFormat;
+use justvnc_proto::{PixelFormat, scale_colour};
 
 /// `pixels` in `from` rewritten in `to`. Both are valid true-colour formats.
 pub(crate) fn convert(pixels: &[u8], from: &PixelFormat, to: &PixelFormat) -> Vec<u8> {
@@ -22,22 +22,12 @@ pub(crate) fn convert(pixels: &[u8], from: &PixelFormat, to: &PixelFormat) -> Ve
         let converted = channels
             .iter()
             .map(|&(from_max, from_shift, to_max, to_shift)| {
-                let c = (value >> from_shift) & u32::from(from_max);
-                scale(c, from_max, to_max) << to_shift
+                scale_colour(value >> from_shift, from_max, to_max) << to_shift
             })
             .fold(0, |a, b| a | b);
         write(converted, to_len, to.big_endian, &mut out);
     }
     out
-}
-
-/// `c` from 0..=`from_max` to 0..=`to_max`, rounded half up.
-fn scale(c: u32, from_max: u16, to_max: u16) -> u32 {
-    if from_max == 0 {
-        return 0;
-    }
-    let (from_max, to_max) = (u32::from(from_max), u32::from(to_max));
-    (c * to_max + from_max.div_ceil(2)) / from_max
 }
 
 fn read(pixel: &[u8], big_endian: bool) -> u32 {

@@ -237,6 +237,44 @@ fn converts_from_a_framebuffer_that_is_not_8_bits_a_colour() {
 }
 
 #[test]
+fn converts_from_a_framebuffer_with_one_bit_a_colour() {
+    struct OneBit;
+    impl Framebuffer for OneBit {
+        fn size(&self) -> (u16, u16) {
+            (3, 1)
+        }
+        fn pixel_format(&self) -> PixelFormat {
+            format(8, 3, false, [1, 1, 1], [2, 1, 0])
+        }
+        fn read(&self, _: Rect) -> Vec<u8> {
+            vec![0b000, 0b111, 0b100]
+        }
+    }
+    let config = ClientConfig {
+        pixel_format: Some(XRGB),
+        ..ClientConfig::default()
+    };
+    let mut pair = common::Pair::with(ServerConfig::default(), config, OneBit);
+    pair.pump();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: 3,
+        height: 1,
+    };
+    pair.client.request_update(false, whole);
+    pair.pump();
+
+    let events = pair.client_events();
+    let pixels = events.iter().find_map(|e| match e {
+        ClientEvent::Rectangle(r) => Some(&r.pixels[..]),
+        _ => None,
+    });
+    let black_white_red = [0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0];
+    assert_eq!(pixels, Some(&black_white_red[..]));
+}
+
+#[test]
 fn refuses_a_colour_mapped_pixel_format() {
     let mut server = ServerSession::with_challenge(ServerConfig::default(), [0; 16]);
     let mut canvas = Canvas::default();

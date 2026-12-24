@@ -21,7 +21,7 @@ pub use cut_text::{CutText, NotLatin1};
 pub use error::{HandshakeError, MessageError};
 pub use limits::Limits;
 pub use password::Password;
-pub use pixel_format::PixelFormat;
+pub use pixel_format::{PixelFormat, scale_colour};
 pub use rect::Rect;
 pub use server_init::{DesktopName, ServerInit};
 pub use version::ProtocolVersion;

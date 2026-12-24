@@ -1,7 +1,10 @@
 //! Extended Clipboard (rfbproto): text crosses as UTF-8 with a server that offers it.
 
+mod common;
+
 use std::io::Write;
 
+use common::{connected, drain_events};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
@@ -93,10 +96,6 @@ fn sent_text(provide: &[u8]) -> Vec<u8> {
     text.to_vec()
 }
 
-fn events(session: &mut ClientSession) -> Vec<Event> {
-    std::iter::from_fn(|| session.poll_event()).collect()
-}
-
 fn transmit(session: &mut ClientSession) -> Vec<u8> {
     std::iter::from_fn(|| session.poll_transmit())
         .flatten()
@@ -104,26 +103,20 @@ fn transmit(session: &mut ClientSession) -> Vec<u8> {
 }
 
 fn connected_with(max_cut_text_length: u32) -> ClientSession {
-    let mut session = ClientSession::new(ClientConfig {
+    connected(ClientConfig {
         limits: Limits {
             max_cut_text_length,
             ..Limits::default()
         },
         ..ClientConfig::default()
-    });
-    session
-        .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
-        .unwrap();
-    transmit(&mut session);
-    events(&mut session);
-    session
+    })
 }
 
 fn after_caps(caps: &[u8]) -> ClientSession {
     let mut session = connected_with(Limits::default().max_cut_text_length);
     session.receive(caps).unwrap();
     transmit(&mut session);
-    events(&mut session);
+    drain_events(&mut session);
     session
 }
 
@@ -140,7 +133,7 @@ fn takes_korean_text_tigervnc_offers() {
         .unwrap();
 
     assert_eq!(
-        events(&mut session)[1..],
+        drain_events(&mut session)[1..],
         [
             Event::ServerTakesUtf8,
             Event::CutText("첫째 줄\n둘째 줄".into())
@@ -162,7 +155,7 @@ fn takes_extended_messages_split_at_every_point() {
         session.receive(&messages[at..]).unwrap();
 
         assert_eq!(
-            events(&mut session),
+            drain_events(&mut session),
             [
                 Event::ServerTakesUtf8,
                 Event::CutText("첫째 줄\n둘째 줄".into())
@@ -186,7 +179,7 @@ fn answers_every_caps_and_reports_utf8_once() {
         .unwrap();
 
     assert_eq!(transmit(&mut session), [own_caps(), own_caps()].concat());
-    assert_eq!(events(&mut session), [Event::ServerTakesUtf8]);
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
 }
 
 #[test]
@@ -219,7 +212,7 @@ fn goes_on_in_latin1_with_a_server_that_does_not_take_text_provided() {
         session.receive(&caps).unwrap();
 
         assert_eq!(transmit(&mut session), own_caps());
-        assert_eq!(events(&mut session), []);
+        assert_eq!(drain_events(&mut session), []);
         assert!(session.send_cut_text("안녕").is_err());
         session.send_cut_text("caf\u{e9}").unwrap();
         assert_eq!(
@@ -247,7 +240,7 @@ fn provides_the_latest_text_each_time_it_is_requested() {
             "첫째\r\n둘째\r\n셋째\r\0".as_bytes()
         );
     }
-    assert_eq!(events(&mut session), []);
+    assert_eq!(drain_events(&mut session), []);
 }
 
 #[test]
@@ -363,7 +356,7 @@ fn keeps_its_text_when_the_server_announces_none() {
         .unwrap();
 
     assert_eq!(transmit(&mut session), []);
-    assert_eq!(events(&mut session), []);
+    assert_eq!(drain_events(&mut session), []);
     assert!(holds_text(&mut session));
 }
 
@@ -377,7 +370,7 @@ fn keeps_text_sent_while_a_requested_provide_was_on_its_way() {
 
     session.receive(&provide(b"older\0")).unwrap();
 
-    assert_eq!(events(&mut session), [Event::CutText("older".into())]);
+    assert_eq!(drain_events(&mut session), [Event::CutText("older".into())]);
     assert!(holds_text(&mut session));
     session.receive(&provide(b"unasked\0")).unwrap();
     assert!(!holds_text(&mut session));
@@ -411,7 +404,7 @@ fn refuses_latin1_text_x11vnc_would_disconnect_for() {
 
     assert_eq!(transmit(&mut session), []);
     session.receive(&[BELL]).unwrap();
-    assert_eq!(events(&mut session), [Event::Bell]);
+    assert_eq!(drain_events(&mut session), [Event::Bell]);
 }
 
 #[test]
@@ -495,7 +488,7 @@ fn takes_provides_whether_or_not_their_streams_are_finished() {
         session
             .receive(&message(SERVER, PROVIDE | TEXT, &zlib))
             .unwrap();
-        assert_eq!(events(&mut session), [Event::CutText("가".into())]);
+        assert_eq!(drain_events(&mut session), [Event::CutText("가".into())]);
     }
 }
 
@@ -512,7 +505,7 @@ fn turns_the_wire_form_of_text_into_a_plain_string() {
     ];
     for (wire, text) in cases {
         session.receive(&provide(wire)).unwrap();
-        assert_eq!(events(&mut session), [Event::CutText(text.into())]);
+        assert_eq!(drain_events(&mut session), [Event::CutText(text.into())]);
     }
 }
 
@@ -522,7 +515,10 @@ fn takes_latin1_text_from_a_server_that_takes_utf8() {
 
     session.receive(&latin1_cut_text(b"caf\xe9")).unwrap();
 
-    assert_eq!(events(&mut session), [Event::CutText("caf\u{e9}".into())]);
+    assert_eq!(
+        drain_events(&mut session),
+        [Event::CutText("caf\u{e9}".into())]
+    );
 }
 
 const BELL: u8 = 2;
@@ -538,7 +534,7 @@ fn drops_text_over_the_limit_and_goes_on() {
     session.receive(&[BELL]).unwrap();
 
     assert_eq!(
-        events(&mut session),
+        drain_events(&mut session),
         [
             Event::CutText("1234567".into()),
             Event::CutTextTooLong,
@@ -574,7 +570,7 @@ fn skips_a_message_too_long_on_the_wire_as_its_bytes_come() {
         }
 
         assert_eq!(
-            events(&mut session),
+            drain_events(&mut session),
             [
                 Event::CutTextTooLong,
                 Event::Bell,
@@ -616,7 +612,10 @@ fn takes_text_within_the_limit_however_badly_it_compressed() {
         .receive(&message(SERVER, PROVIDE | TEXT, &zlib))
         .unwrap();
 
-    assert_eq!(events(&mut session), [Event::CutText("x".repeat(4095))]);
+    assert_eq!(
+        drain_events(&mut session),
+        [Event::CutText("x".repeat(4095))]
+    );
 }
 
 #[test]

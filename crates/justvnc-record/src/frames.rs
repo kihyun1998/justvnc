@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use justvnc_client::{Event, Framebuffer};
-use justvnc_proto::{PixelFormat, Rect};
+use justvnc_proto::{PixelFormat, Rect, scale_colour};
 
 use crate::{Replay, ReplayError, Step};
 
@@ -200,7 +200,7 @@ fn clip(rect: Rect, width: u16, height: u16) -> Option<Rect> {
     })
 }
 
-/// One pixel in `format` as red, green and blue, each scaled to 0..=255 and rounded half up.
+/// One pixel in `format` as red, green and blue, 8 bits each.
 fn to_rgb(pixel: &[u8], format: &PixelFormat) -> [u8; 3] {
     let fold = |v: u32, &b: &u8| (v << 8) | u32::from(b);
     let value = if format.big_endian {
@@ -208,14 +208,7 @@ fn to_rgb(pixel: &[u8], format: &PixelFormat) -> [u8; 3] {
     } else {
         pixel.iter().rev().fold(0, fold)
     };
-    let scale = |max: u16, shift: u8| {
-        let max = u32::from(max);
-        if max == 0 {
-            return 0;
-        }
-        let c = (value >> shift) & max;
-        ((c * 255 + max.div_ceil(2)) / max) as u8
-    };
+    let scale = |max: u16, shift: u8| scale_colour(value >> shift, max, 255) as u8;
     [
         scale(format.red_max, format.red_shift),
         scale(format.green_max, format.green_shift),

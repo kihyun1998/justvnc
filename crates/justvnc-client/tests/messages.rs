@@ -1,3 +1,6 @@
+mod common;
+
+use common::{connected, drain_events};
 use justvnc_client::{
     ClientConfig, ClientSession, CutTextError, Error, Event, Limits, MessageError, NotLatin1,
 };
@@ -6,10 +9,6 @@ use justvnc_proto::CutText;
 /// TigerVNC answering an X clipboard change to "from-x\né" (UTF-8) and one `xkbbell`.
 const CUT_TEXT_AND_BELL: &[u8] =
     include_bytes!("fixtures/tigervnc-3.8-none-cut-text-and-bell.server.bin");
-
-fn drain_events(session: &mut ClientSession) -> Vec<Event> {
-    std::iter::from_fn(|| session.poll_event()).collect()
-}
 
 #[test]
 fn reports_tigervncs_clipboard_text_and_bells() {
@@ -33,16 +32,6 @@ fn reports_tigervncs_clipboard_text_and_bells() {
 
 /// Server bytes up to the end of ServerInit in the recording.
 const HANDSHAKE_LEN: usize = 54;
-
-fn connected(config: ClientConfig) -> ClientSession {
-    let mut session = ClientSession::new(config);
-    session
-        .receive(&CUT_TEXT_AND_BELL[..HANDSHAKE_LEN])
-        .unwrap();
-    while session.poll_transmit().is_some() {}
-    drain_events(&mut session);
-    session
-}
 
 fn transmit(session: &mut ClientSession) -> Vec<u8> {
     std::iter::from_fn(|| session.poll_transmit())

@@ -1,3 +1,6 @@
+mod common;
+
+use common::{connected, drain_events};
 use justvnc_client::{
     ClientConfig, ClientSession, Cursor, Error, Event, Framebuffer, Limits, MessageError,
     PixelFormat,
@@ -11,10 +14,6 @@ const TIGERVNC_CURSOR: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none-cursor
 /// The same, offered Cursor With Alpha and no Cursor.
 const TIGERVNC_CURSOR_WITH_ALPHA: &[u8] =
     include_bytes!("fixtures/tigervnc-3.8-none-cursor-with-alpha.server.bin");
-
-/// Server bytes up to the end of ServerInit in the recording: 1024x768, 32 bits per pixel,
-/// little-endian, red, green and blue at shifts 16, 8 and 0.
-const HANDSHAKE_LEN: usize = 54;
 
 const X_CURSOR: [&str; 16] = [
     "oooo........oooo",
@@ -50,17 +49,6 @@ const RGB565: PixelFormat = PixelFormat {
     green_shift: 5,
     blue_shift: 0,
 };
-
-fn drain_events(session: &mut ClientSession) -> Vec<Event> {
-    std::iter::from_fn(|| session.poll_event()).collect()
-}
-
-fn connected(config: ClientConfig) -> ClientSession {
-    let mut session = ClientSession::new(config);
-    session.receive(&TIGERVNC_CURSOR[..HANDSHAKE_LEN]).unwrap();
-    drain_events(&mut session);
-    session
-}
 
 fn update([x, y, width, height]: [u16; 4], encoding: i32, data: &[u8]) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 1];
@@ -174,6 +162,63 @@ fn takes_a_masked_cursor_in_the_sessions_pixel_format() {
             ],
             "{format}"
         );
+    }
+}
+
+#[test]
+fn rounds_a_masked_cursors_colours_as_the_server_role_does() {
+    let format = |bits_per_pixel, depth, [red_max, green_max, blue_max]: [u16; 3], shifts| {
+        let [red_shift, green_shift, blue_shift] = shifts;
+        PixelFormat {
+            bits_per_pixel,
+            depth,
+            red_max,
+            green_max,
+            blue_max,
+            red_shift,
+            green_shift,
+            blue_shift,
+            ..RGB565
+        }
+    };
+    let cases: [(PixelFormat, Vec<u8>, [u8; 3]); 5] = [
+        // Red 11 and blue 20 of 31: 90.48 and 164.52.
+        (
+            RGB565,
+            (11u16 << 11 | 20).to_le_bytes().to_vec(),
+            [91, 0, 165],
+        ),
+        // Red 1 and green 6 of 7, blue 1 of 3: 36.43, 218.57 and 85.
+        (
+            format(8, 8, [7, 7, 3], [0, 3, 6]),
+            vec![1 << 6 | 6 << 3 | 1],
+            [37, 219, 85],
+        ),
+        (format(8, 3, [1, 1, 1], [2, 1, 0]), vec![0b111], [255; 3]),
+        (format(8, 3, [1, 1, 1], [2, 1, 0]), vec![0b000], [0; 3]),
+        // No blue at all.
+        (
+            format(8, 2, [1, 1, 0], [1, 0, 0]),
+            vec![0b11],
+            [255, 255, 0],
+        ),
+    ];
+    for (format, pixel, [red, green, blue]) in cases {
+        let mut session = connected(ClientConfig {
+            pixel_format: Some(format),
+            ..ClientConfig::default()
+        });
+
+        let data = [pixel, vec![0b1000_0000]].concat();
+        session
+            .receive(&update([0, 0, 1, 1], CURSOR, &data))
+            .unwrap();
+
+        let cursors = cursors(drain_events(&mut session));
+        let [Some(cursor)] = &cursors[..] else {
+            panic!("expected one cursor, got {cursors:?}");
+        };
+        assert_eq!(cursor.rgba, [red, green, blue, 255], "{format}");
     }
 }
 

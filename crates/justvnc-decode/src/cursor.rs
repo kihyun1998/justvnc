@@ -1,6 +1,6 @@
 //! Cursor shapes, decoded to RGBA with straight alpha.
 
-use justvnc_proto::{PixelFormat, Rect, encoding};
+use justvnc_proto::{PixelFormat, Rect, encoding, scale_colour};
 
 use crate::{DecodeError, check_length, pixel_value};
 
@@ -50,7 +50,8 @@ fn masked(width: usize, pixels: &[u8], mask: &[u8], format: &PixelFormat) -> Vec
                 return [0; 4];
             }
             let value = pixel_value(pixel, format);
-            let [red, green, blue] = components.map(|(max, shift)| to_8_bits(value >> shift, max));
+            let [red, green, blue] =
+                components.map(|(max, shift)| scale_colour(value >> shift, max, 255) as u8);
             [red, green, blue, 255]
         })
         .collect()
@@ -71,10 +72,4 @@ fn with_alpha(data: &[u8]) -> Vec<u8> {
             [red, green, blue, alpha]
         })
         .collect()
-}
-
-fn to_8_bits(value: u32, max: u16) -> u8 {
-    let max = u32::from(max);
-    let value = value & max;
-    ((value * 255 + max / 2) / max.max(1)) as u8
 }
