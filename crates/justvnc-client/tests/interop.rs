@@ -10,14 +10,18 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justvnc_client::tokio::{Connection, connect};
-use justvnc_client::{ClientConfig, Encoding, Event, Framebuffer, Rect};
+use justvnc_client::{ClientConfig, Cursor, Encoding, Event, Framebuffer, Rect};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 async fn connect_to_tigervnc() -> Connection<TcpStream> {
+    connect_to_tigervnc_with(ClientConfig::default()).await
+}
+
+async fn connect_to_tigervnc_with(config: ClientConfig) -> Connection<TcpStream> {
     let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
     let stream = TcpStream::connect(addr).await.unwrap();
-    connect(stream, ClientConfig::default()).await.unwrap()
+    connect(stream, config).await.unwrap()
 }
 
 /// Runs `command` with `sh -c` inside the TigerVNC container, on its X display.
@@ -31,6 +35,15 @@ fn exec_in_container(command: &str) -> Vec<u8> {
         .unwrap();
     assert!(output.status.success(), "{command}: {output:?}");
     output.stdout
+}
+
+fn whole_screen(width: u16, height: u16) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
 }
 
 async fn next_matching<S: AsyncRead + AsyncWrite + Unpin>(
@@ -106,12 +119,7 @@ async fn captures_a_frame_from_tigervnc() {
     let frame = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut connection = connect(stream, ClientConfig::default()).await.unwrap();
         let desktop = connection.desktop().clone();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: desktop.width,
-            height: desktop.height,
-        };
+        let area = whole_screen(desktop.width, desktop.height);
         connection.request_update(false, area).await.unwrap();
         let mut framebuffer =
             Framebuffer::new(desktop.width, desktop.height, connection.pixel_format());
@@ -245,7 +253,7 @@ async fn sends_key_events_x_sees() {
 }
 
 /// Xvnc draws its 16x16 cursor into the framebuffer with its top-left 7 pixels above and left
-/// of the pointer, because Cursor was not requested.
+/// of the pointer, for a client that turned `ClientConfig::cursor` off.
 fn cursor_box(x: usize, y: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
     (x - 7..x + 9, y - 7..y + 9)
 }
@@ -281,12 +289,7 @@ async fn full_frame<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Framebuffer {
     let (width, height) = (connection.desktop().width, connection.desktop().height);
     let mut frame = Framebuffer::new(width, height, connection.pixel_format());
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let area = whole_screen(width, height);
     connection.request_update(false, area).await.unwrap();
     read_update(connection, &mut frame).await;
     frame
@@ -301,12 +304,7 @@ async fn move_pointer_until_drawn(
     (x, y): (u16, u16),
     (away_x, away_y): (u16, u16),
 ) {
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: frame.width(),
-        height: frame.height(),
-    };
+    let area = whole_screen(frame.width(), frame.height());
     let (bx, by) = cursor_box(usize::from(x), usize::from(y));
     let (ax, ay) = cursor_box(usize::from(away_x), usize::from(away_y));
     connection.pointer_event(0, x, y).await.unwrap();
@@ -327,7 +325,11 @@ async fn move_pointer_until_drawn(
 #[tokio::test]
 #[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
 async fn moves_tigervncs_pointer() {
-    let mut connection = connect_to_tigervnc().await;
+    let mut connection = connect_to_tigervnc_with(ClientConfig {
+        cursor: false,
+        ..ClientConfig::default()
+    })
+    .await;
     let mut frame = full_frame(&mut connection).await;
     let centre = (frame.width() / 2, frame.height() / 2);
     move_pointer_until_drawn(&mut connection, &mut frame, centre, (200, 100)).await;
@@ -336,6 +338,49 @@ async fn moves_tigervncs_pointer() {
 
     // Leave the pointer where a fresh Xvnc has it, so other tests see the cursor at the centre.
     move_pointer_until_drawn(&mut connection, &mut frame, centre, (200, 100)).await;
+}
+
+async fn next_cursor(connection: &mut Connection<TcpStream>, area: Rect) -> Option<Cursor> {
+    loop {
+        let event = next_matching(connection, |e| {
+            matches!(e, Event::Cursor(_) | Event::UpdateComplete)
+        })
+        .await;
+        if let Event::Cursor(cursor) = event {
+            return cursor;
+        }
+        connection.request_update(true, area).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn receives_tigervncs_cursor_while_it_moves_the_pointer() {
+    let mut connection = connect_to_tigervnc().await;
+    let area = whole_screen(connection.desktop().width, connection.desktop().height);
+
+    // Xvnc draws the pointer itself until the client has sent a PointerEvent.
+    connection.request_update(false, area).await.unwrap();
+    let first = next_matching(&mut connection, |e| {
+        matches!(e, Event::Cursor(_) | Event::UpdateComplete)
+    })
+    .await;
+    assert_eq!(first, Event::Cursor(None));
+
+    connection.pointer_event(0, 200, 100).await.unwrap();
+    let cursor = next_cursor(&mut connection, area).await.expect("a cursor");
+    assert_eq!((cursor.width, cursor.height), (16, 16));
+    assert_eq!((cursor.hotspot_x, cursor.hotspot_y), (7, 7));
+    let alphas: Vec<u8> = cursor.rgba.iter().skip(3).step_by(4).copied().collect();
+    assert_eq!(alphas.len(), 16 * 16);
+    assert_eq!(alphas.iter().filter(|&&a| a == 255).count(), 176);
+    assert_eq!(alphas.iter().filter(|&&a| a == 0).count(), 80);
+
+    // Xvnc draws it again once something else moves the pointer more than a second after the
+    // client's last PointerEvent. The centre is where a fresh Xvnc has it, for the other tests.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    exec_in_container("xdotool mousemove 512 384");
+    assert_eq!(next_cursor(&mut connection, area).await, None);
 }
 
 struct CountingStream {
@@ -384,6 +429,7 @@ async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
     };
     let config = ClientConfig {
         encodings: vec![Encoding::Zrle],
+        cursor: false,
         ..ClientConfig::default()
     };
     let mut connection = connect(stream, config).await.unwrap();

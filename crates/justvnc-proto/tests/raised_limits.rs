@@ -13,6 +13,7 @@ const RAISED: Limits = Limits {
     max_rectangles_per_update: u32::MAX,
     max_cut_text_length: u32::MAX,
     max_compressed_length: u32::MAX,
+    max_cursor_side: u32::MAX,
 };
 
 const XRGB: PixelFormat = PixelFormat {
@@ -77,6 +78,24 @@ fn waits_for_zrle_data_of_u32_max_bytes() {
     .concat();
 
     assert_eq!(reader.next(&update), Ok(None));
+}
+
+#[test]
+fn waits_for_a_cursor_larger_than_the_address_space() {
+    // 65535 x 65535 pixels of 4 bytes, as Cursor (-239) and as Cursor With Alpha (-314) with Raw
+    // inside.
+    for encoding in [&[0xff, 0xff, 0xff, 0x11][..], &[0xff, 0xff, 0xfe, 0xc6]] {
+        let mut reader = ServerMessageReader::new(&XRGB, 64, 64, RAISED).with_cursor();
+        let update = [
+            &[0, 0, 0, 1][..],
+            &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+            encoding,
+            &[0, 0, 0, 0],
+        ]
+        .concat();
+
+        assert_eq!(reader.next(&update), Ok(None));
+    }
 }
 
 #[test]

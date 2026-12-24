@@ -18,6 +18,8 @@ pub struct Limits {
     pub max_cut_text_length: u32,
     /// Longest compressed data accepted for one rectangle (ZRLE), in bytes.
     pub max_compressed_length: u32,
+    /// Longest side accepted for a cursor's shape, in pixels.
+    pub max_cursor_side: u32,
 }
 
 impl Default for Limits {
@@ -30,6 +32,7 @@ impl Default for Limits {
             max_rectangles_per_update: 16384,
             max_cut_text_length: 1024 * 1024,
             max_compressed_length: 64 * 1024 * 1024,
+            max_cursor_side: 256,
         }
     }
 }
@@ -37,18 +40,21 @@ impl Default for Limits {
 impl Limits {
     /// Checks a framebuffer size a server announced against the size limits.
     pub fn check_framebuffer(&self, width: u16, height: u16) -> Result<(), MessageError> {
-        for (field, length, max) in [
-            ("framebuffer-width", width, self.max_framebuffer_width),
-            ("framebuffer-height", height, self.max_framebuffer_height),
-        ] {
-            if u32::from(length) > max {
-                return Err(MessageError::LimitExceeded {
-                    field,
-                    length: u32::from(length),
-                    max,
-                });
-            }
-        }
-        Ok(())
+        check("framebuffer-width", width, self.max_framebuffer_width)?;
+        check("framebuffer-height", height, self.max_framebuffer_height)
     }
+
+    /// Checks the size of a cursor's shape a server announced against the limit on its sides.
+    pub fn check_cursor(&self, width: u16, height: u16) -> Result<(), MessageError> {
+        check("cursor-width", width, self.max_cursor_side)?;
+        check("cursor-height", height, self.max_cursor_side)
+    }
+}
+
+fn check(field: &'static str, length: u16, max: u32) -> Result<(), MessageError> {
+    let length = u32::from(length);
+    if length > max {
+        return Err(MessageError::LimitExceeded { field, length, max });
+    }
+    Ok(())
 }

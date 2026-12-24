@@ -1,5 +1,5 @@
-//! A minimal VNC viewer: shows a Target's screen in a window and forwards keyboard, mouse and
-//! clipboard.
+//! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse, and
+//! forwards keyboard, mouse and clipboard.
 //!
 //! cargo run -p justvnc-client --features tokio --example viewer -- HOST:PORT
 //!
@@ -9,7 +9,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use justvnc_client::tokio::{SendCutTextError, connect};
-use justvnc_client::{ClientConfig, Event, Framebuffer, Password, PixelFormat, Rect};
+use justvnc_client::{ClientConfig, Cursor, Event, Framebuffer, Password, PixelFormat, Rect};
 use minifb::{InputCallback, Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use tokio::sync::mpsc;
 
@@ -27,9 +27,16 @@ enum Update {
         height: usize,
         pixels: Vec<u32>,
     },
+    Cursor(ServerCursor),
     CutText(String),
     Bell,
     Closed(String),
+}
+
+enum ServerCursor {
+    NotTold,
+    Empty,
+    Shape(Cursor),
 }
 
 /// 32 bits per pixel, little-endian, red in bits 16-23: each pixel read as a little-endian u32
@@ -135,6 +142,10 @@ async fn run_connection(
                             .await
                             .map_err(|e| e.to_string())?;
                     }
+                    Event::Cursor(cursor) => {
+                        let cursor = cursor.map_or(ServerCursor::Empty, ServerCursor::Shape);
+                        let _ = updates.send(Update::Cursor(cursor));
+                    }
                     Event::CutText(text) => {
                         let _ = updates.send(Update::CutText(text));
                     }
@@ -166,6 +177,7 @@ async fn run_connection(
 }
 
 fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Receiver<Update>) {
+    let mut cursor = ServerCursor::NotTold;
     let (mut width, mut height, mut pixels) = loop {
         match updates.recv() {
             Ok(Update::Frame {
@@ -173,6 +185,7 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
                 height,
                 pixels,
             }) => break (width, height, pixels),
+            Ok(Update::Cursor(c)) => cursor = c,
             Ok(Update::Closed(reason)) => return eprintln!("connection ended: {reason}"),
             Ok(_) => continue,
             Err(_) => return,
@@ -190,6 +203,8 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
     let mut last_clipboard = clipboard.as_mut().and_then(|c| c.get_text().ok());
     let mut last_clipboard_check = Instant::now();
     let mut last_pointer = None;
+    let mut system_pointer = true;
+    let mut with_cursor = Vec::new();
 
     while window.is_open() {
         while let Ok(update) = updates.try_recv() {
@@ -199,6 +214,7 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
                     height: h,
                     pixels: p,
                 } => (width, height, pixels) = (w, h, p),
+                Update::Cursor(c) => cursor = c,
                 Update::CutText(text) => {
                     if let Some(c) = clipboard.as_mut() {
                         let _ = c.set_text(text.clone());
@@ -210,7 +226,8 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
             }
         }
 
-        if let Some(pointer) = pointer_state(&window, width, height)
+        let pointer = pointer_state(&window, width, height);
+        if let Some(pointer) = pointer
             && last_pointer != Some(pointer)
         {
             last_pointer = Some(pointer);
@@ -241,7 +258,45 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
             }
         }
 
-        window.update_with_buffer(&pixels, width, height).unwrap();
+        // On Windows each call adds to a count (ShowCursor), so it is made only for a change.
+        let wanted = matches!(cursor, ServerCursor::NotTold) || pointer.is_none();
+        if system_pointer != wanted {
+            system_pointer = wanted;
+            window.set_cursor_visibility(wanted);
+        }
+        let shown = if let (ServerCursor::Shape(cursor), Some((_, x, y))) = (&cursor, pointer) {
+            with_cursor.clone_from(&pixels);
+            draw_cursor(&mut with_cursor, width, cursor, x, y);
+            &with_cursor
+        } else {
+            &pixels
+        };
+        window.update_with_buffer(shown, width, height).unwrap();
+    }
+}
+
+fn draw_cursor(pixels: &mut [u32], width: usize, cursor: &Cursor, x: u16, y: u16) {
+    let left = i32::from(x) - i32::from(cursor.hotspot_x);
+    let top = i32::from(y) - i32::from(cursor.hotspot_y);
+    let (rgba, _) = cursor.rgba.as_chunks::<4>();
+    for (row, line) in (top..).zip(rgba.chunks_exact(usize::from(cursor.width))) {
+        for (column, &[red, green, blue, alpha]) in (left..).zip(line) {
+            let (Ok(column), Ok(row)) = (usize::try_from(column), usize::try_from(row)) else {
+                continue;
+            };
+            if column >= width || row >= pixels.len() / width {
+                continue;
+            }
+            let pixel = &mut pixels[row * width + column];
+            let alpha = u32::from(alpha);
+            *pixel = [(red, 16), (green, 8), (blue, 0)]
+                .iter()
+                .map(|&(over, shift)| {
+                    let under = (*pixel >> shift) & 0xff;
+                    ((u32::from(over) * alpha + under * (255 - alpha) + 127) / 255) << shift
+                })
+                .sum();
+        }
     }
 }
 

@@ -6,13 +6,15 @@ Usage: python record_updates.py HOST PORT OUT_PREFIX --exec "podman exec NAME"
 STEP is one of:
   full         send a full FramebufferUpdateRequest for the whole screen and read the update
   incremental  the same, incremental
+  pointer:X,Y  send a PointerEvent at (X, Y) with no button held, then wait half a second
   run:CMD      run CMD in the container with DISPLAY=:0, then wait half a second
 
 The client side is scripted: an RFB 3.8 handshake with security type None, ClientInit with the
 shared flag set, and SetEncodings: by default (DesktopSize, LastRect, CopyRect, Tight, ZRLE, Raw), the list justvnc's
-client session sends by default less Extended Clipboard, or --encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize and LastRect
-rectangles are read, ZRLE and Tight only by their sizes and lengths (Tight with 3-byte TPIXELs);
-any other encoding stops the script. --pixel-format sends SetPixelFormat before SetEncodings;
+client session sends by default less Extended Clipboard and the two cursor pseudo-encodings, or
+--encodings. Raw, CopyRect, ZRLE, Tight, DesktopSize, LastRect, Cursor and Cursor With Alpha (Raw
+inside) rectangles are read, ZRLE and Tight only by their sizes and lengths (Tight with 3-byte
+TPIXELs); any other encoding stops the script. --pixel-format sends SetPixelFormat before SetEncodings;
 F is bits-per-pixel,depth,big-endian,red-max,green-max,blue-max,red-shift,green-shift,blue-shift
 (true colour), e.g. 16,16,0,31,63,31,11,5,0.
 Server bytes go to OUT_PREFIX.server.bin and client bytes to OUT_PREFIX.client.bin.
@@ -110,6 +112,11 @@ def main():
             )
             time.sleep(0.5)
             continue
+        if step.startswith("pointer:"):
+            x, y = (int(v) for v in step[len("pointer:"):].split(","))
+            send(struct.pack(">BBHH", 5, 0, x, y))
+            time.sleep(0.5)
+            continue
         incremental = {"full": 0, "incremental": 1}[step]
         send(struct.pack(">BBHHHH", 3, incremental, 0, 0, width, height))
         assert read(1) == b"\0", "expected a FramebufferUpdate"
@@ -131,6 +138,11 @@ def main():
                 width, height = w, h
             elif encoding == -224:
                 break
+            elif encoding == -239:
+                read(w * h * bytes_per_pixel + (w + 7) // 8 * h)
+            elif encoding == -314:
+                assert read(4) == b"\0\0\0\0", "expected Raw inside Cursor With Alpha"
+                read(w * h * 4)
             else:
                 raise SystemExit(f"unexpected encoding {encoding}")
         print(f"{step}: {rects} rectangles, encodings {kinds}")

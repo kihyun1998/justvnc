@@ -1,6 +1,7 @@
-//! Pixel decoding for RFB encodings, and the zlib streams of Extended Clipboard.
+//! Pixel decoding for RFB encodings and cursor shapes, and the zlib streams of Extended Clipboard.
 
 pub mod clipboard;
+pub mod cursor;
 mod tight;
 mod zrle;
 
@@ -61,12 +62,7 @@ impl Decoder {
             encoding::RAW => {
                 let expected =
                     usize::from(rect.width) * usize::from(rect.height) * format.bytes_per_pixel();
-                if data.len() != expected {
-                    return Err(DecodeError::WrongLength {
-                        expected,
-                        actual: data.len(),
-                    });
-                }
+                check_length(data, expected)?;
                 Ok(data.to_vec())
             }
             encoding::ZRLE => self.zrle.decode(rect, data, format),
@@ -74,6 +70,29 @@ impl Decoder {
             _ => Err(DecodeError::UnsupportedEncoding { encoding }),
         }
     }
+}
+
+fn check_length(data: &[u8], expected: usize) -> Result<(), DecodeError> {
+    if data.len() != expected {
+        return Err(DecodeError::WrongLength {
+            expected,
+            actual: data.len(),
+        });
+    }
+    Ok(())
+}
+
+/// The pixel value in the wire bytes `unit` of `format`.
+fn pixel_value(unit: &[u8], format: &PixelFormat) -> u32 {
+    let bytes = format.bytes_per_pixel();
+    unit[..bytes].iter().enumerate().fold(0, |acc, (i, &b)| {
+        let shift = if format.big_endian {
+            8 * (bytes - 1 - i)
+        } else {
+            8 * i
+        };
+        acc | u32::from(b) << shift
+    })
 }
 
 impl std::fmt::Display for DecodeError {

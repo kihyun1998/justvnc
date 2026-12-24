@@ -5,7 +5,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use justvnc_proto::tight::{self, FILTER_COPY, FILTER_GRADIENT, FILTER_PALETTE, Method};
 use justvnc_proto::{PixelFormat, Rect};
 
-use crate::DecodeError;
+use crate::{DecodeError, pixel_value};
 
 /// The connection's Tight state: four zlib streams, each continued by every rectangle that uses
 /// it until a compression-control byte resets it.
@@ -282,7 +282,7 @@ impl TPixels {
             if self.rgb() {
                 [unit[0], unit[1], unit[2]].map(u32::from)
             } else {
-                let value = decode(unit, f);
+                let value = pixel_value(unit, f);
                 std::array::from_fn(|c| (value >> shifts[c]) & maxes[c])
             }
         };
@@ -329,17 +329,4 @@ fn encode(value: u32, format: &PixelFormat) -> Vec<u8> {
     } else {
         all[..bytes].to_vec()
     }
-}
-
-/// The pixel value in the wire bytes `unit` of `format`.
-fn decode(unit: &[u8], format: &PixelFormat) -> u32 {
-    let bytes = format.bytes_per_pixel();
-    unit[..bytes].iter().enumerate().fold(0, |acc, (i, &b)| {
-        let shift = if format.big_endian {
-            8 * (bytes - 1 - i)
-        } else {
-            8 * i
-        };
-        acc | u32::from(b) << shift
-    })
 }

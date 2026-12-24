@@ -104,6 +104,11 @@ impl<R: Read> Replay<R> {
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => Event::CutText(text.to_string()),
+                Framed::Cursor { .. } => {
+                    return Err(ReplayError::Message(MessageError::Malformed(
+                        "a Recording holds no cursor shapes",
+                    )));
+                }
                 Framed::ExtendedCutText(_) | Framed::OversizedExtendedCutText { .. } => {
                     return Err(ReplayError::Message(MessageError::Malformed(
                         "a Recording holds no Extended Clipboard messages",

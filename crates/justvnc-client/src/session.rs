@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use justvnc_decode::{DecodeError, Decoder};
+use justvnc_decode::{DecodeError, Decoder, cursor};
 use justvnc_proto::client::ClientHandshake;
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_proto::{
@@ -16,8 +16,13 @@ const PSEUDO_ENCODINGS: [i32; 3] = [
     encoding::EXTENDED_CLIPBOARD,
 ];
 
+const CURSOR_ENCODINGS: [i32; 2] = [encoding::CURSOR_WITH_ALPHA, encoding::CURSOR];
+
 fn encodings(config: &ClientConfig) -> Vec<i32> {
     let mut encodings = PSEUDO_ENCODINGS.to_vec();
+    if config.cursor {
+        encodings.extend(CURSOR_ENCODINGS);
+    }
     encodings.extend(config.encodings.iter().map(|e| e.number()));
     #[cfg(feature = "jpeg")]
     if let Some(level) = config.jpeg_quality
@@ -62,6 +67,11 @@ pub struct ClientConfig {
     /// Encodings to ask the server for, most preferred first. The order is a hint the server may
     /// ignore, and a server may send Raw even when it is not listed.
     pub encodings: Vec<Encoding>,
+    /// Ask the server for the cursor's shape, reported as [`Event::Cursor`] for the host to draw at
+    /// its own mouse position. The server then stops drawing the pointer into the framebuffer, so
+    /// a host that ignores the event shows no pointer: one that does not draw a cursor turns this
+    /// off.
+    pub cursor: bool,
     /// JPEG quality level to ask for, 0 (lowest) to 9 (highest); above 9 is taken as 9. Without
     /// one, servers send no JPEG. Asked for only when `encodings` holds Tight.
     #[cfg(feature = "jpeg")]
@@ -81,6 +91,7 @@ impl Default for ClientConfig {
                 Encoding::Zrle,
                 Encoding::Raw,
             ],
+            cursor: true,
             #[cfg(feature = "jpeg")]
             jpeg_quality: Some(8),
         }
@@ -99,6 +110,11 @@ pub enum Event {
     Copy { rect: Rect, src_x: u16, src_y: u16 },
     /// The framebuffer is now `width` x `height`.
     DesktopResized { width: u16, height: u16 },
+    /// The cursor to draw at the host's own mouse position from now on, or `None` to draw none.
+    /// `None` is not an error: often the server draws the pointer into the framebuffer itself for
+    /// now. A server without this feature never sends the event and always draws the pointer
+    /// itself. Comes only where [`ClientConfig::cursor`] is on.
+    Cursor(Option<Cursor>),
     /// Every rectangle of one FramebufferUpdate has been reported.
     UpdateComplete,
     /// The server has new clipboard text. CRLF line ends become LF in UTF-8 text, and stay in
@@ -119,6 +135,19 @@ pub enum Event {
 pub struct Rectangle {
     pub rect: Rect,
     pub pixels: Vec<u8>,
+}
+
+/// The shape of the server's cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub width: u16,
+    pub height: u16,
+    /// The pixel of the image that lies at the mouse position. Always inside the image.
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    /// Red, green, blue and alpha of each pixel, one byte each, row by row from the top left. The
+    /// colours are not multiplied by alpha (straight alpha).
+    pub rgba: Vec<u8>,
 }
 
 /// Why the session stopped.
@@ -286,10 +315,14 @@ impl ClientSession {
         }
         self.transmit
             .extend(client_message::set_encodings(&self.encodings));
+        let mut reader = ServerMessageReader::new(&format, init.width, init.height, self.limits)
+            .with_last_rect()
+            .with_extended_clipboard();
+        if self.encodings.contains(&encoding::CURSOR) {
+            reader = reader.with_cursor();
+        }
         self.phase = Phase::Messages {
-            reader: ServerMessageReader::new(&format, init.width, init.height, self.limits)
-                .with_last_rect()
-                .with_extended_clipboard(),
+            reader,
             decoder: Decoder::new(),
             format,
             received: Vec::new(),
@@ -335,6 +368,11 @@ impl ClientSession {
                 }),
                 Framed::Copy { rect, src_x, src_y } => Event::Copy { rect, src_x, src_y },
                 Framed::DesktopSize { width, height } => Event::DesktopResized { width, height },
+                Framed::Cursor {
+                    rect,
+                    encoding,
+                    data,
+                } => Event::Cursor(cursor(rect, encoding, &data, format).map_err(Error::Decode)?),
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => self.clipboard.receive_latin1(&text),
@@ -360,6 +398,24 @@ impl ClientSession {
         received.drain(..start);
         Ok(())
     }
+}
+
+fn cursor(
+    rect: Rect,
+    encoding: i32,
+    data: &[u8],
+    format: &PixelFormat,
+) -> Result<Option<Cursor>, DecodeError> {
+    if rect.width == 0 || rect.height == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Cursor {
+        width: rect.width,
+        height: rect.height,
+        hotspot_x: rect.x.min(rect.width - 1),
+        hotspot_y: rect.y.min(rect.height - 1),
+        rgba: cursor::decode(rect, encoding, data, format)?,
+    }))
 }
 
 fn prepend(first: Vec<u8>, rest: &mut VecDeque<u8>) {

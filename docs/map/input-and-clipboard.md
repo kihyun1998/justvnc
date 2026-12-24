@@ -35,7 +35,7 @@ Probed against TigerVNC 1.13.1 in `interop/tigervnc` (see `docs/development.md`)
 - A client's ClientCutText is **not** relayed to other VNC clients, so a test cannot check clipboard sending through a second connection. It has to read the X selection (`xsel`).
 - It normalises CRLF to LF on its own, so the interop test cannot catch a client that forgets to. The session test can.
 - One `xkbbell` arrives as **three** Bell messages.
-- PointerEvent moves the cursor Xvnc draws into the framebuffer (top-left 7 pixels above and left of the pointer), but only after the X server has handled the event. The first update after a PointerEvent can still show the old position, and an incremental update request is never answered when nothing changed. The pointer test therefore asks for full updates until the cursor appears, and puts the pointer back at the centre afterwards: the server outlives a test run, and the frame test expects the centre.
+- To a client that does not ask for the cursor's shape (`framebuffer-updates.md`, "The cursor"), PointerEvent moves the cursor Xvnc draws into the framebuffer (top-left 7 pixels above and left of the pointer), but only after the X server has handled the event. The first update after a PointerEvent can still show the old position, and an incremental update request is never answered when nothing changed. The pointer test therefore asks for full updates until the cursor appears, and puts the pointer back at the centre afterwards: the server outlives a test run, and the frame test expects the centre.
 
 ## Fixture
 

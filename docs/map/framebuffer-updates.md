@@ -1,6 +1,6 @@
 # Framebuffer updates
 
-How a client session turns the server's messages after ServerInit into pixels. Framing: `justvnc_proto::server_message::ServerMessageReader`. Decoding: `justvnc_decode::Decoder`. Events and the full-screen copy: `justvnc_client::{ClientSession, Framebuffer}`. Framing and decoding are separate on purpose (ADR-0004).
+How a client session turns the server's messages after ServerInit into pixels. Framing: `justvnc_proto::server_message::ServerMessageReader`. Decoding: `justvnc_decode::Decoder`, and `justvnc_decode::cursor` for the cursor's shape. Events and the full-screen copy: `justvnc_client::{ClientSession, Framebuffer}`. Framing and decoding are separate on purpose (ADR-0004).
 
 ## What the session sends by itself
 
@@ -9,8 +9,9 @@ Right after ServerInit, before the host can ask for anything: SetPixelFormat, wh
 SetEncodings names, in this order:
 
 1. DesktopSize, LastRect and Extended Clipboard, always. The session handles all three by itself, so they are not a choice, and a desktop resize is reported whatever was chosen.
-2. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
-3. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
+2. Cursor With Alpha and Cursor, when `ClientConfig::cursor` is on, which it is by default (see "The cursor").
+3. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
+4. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
 
 From then on the session also answers the server's Extended Clipboard messages without the host asking (see `input-and-clipboard.md`).
 
@@ -53,6 +54,20 @@ So a host that wants Raw pixels from TigerVNC, to spend bandwidth instead of CPU
 - **Colour-mapped formats** are refused (`UnsupportedPixelFormat`), whether configured or the server's own. They need SetColourMapEntries, which is not handled.
 - **Invalid formats** are refused the same way. `PixelFormat::is_valid` holds rfbproto's rules: 8, 16 or 32 bits per pixel, depth no larger, each max one less than a power of two, and each colour inside the pixel once shifted. The last is not spelled out in rfbproto; it follows from "shift right by red-shift, AND with red-max". A server's ServerInit is untrusted, and the `client_session` fuzz target found that a blue-shift of 38 in a 32-bit pixel made Tight's TPIXEL conversion panic on shift overflow (`fuzz-tight-blue-shift-38.server.bin`). `Decoder::decode` checks the same rule, so a caller who uses the decoder without the session gets `Unsupported` instead of a panic. Depth is not checked against the sum of the max bits, since rfbproto notes servers that send depth equal to bits-per-pixel.
 
+## The cursor
+
+A server draws the pointer into the framebuffer, where it trails behind the mouse by a round trip and an update, until the client says it draws the cursor itself. The session offers two pseudo-encodings for that (rfbproto), and both end in the same `Event::Cursor`: an image with its hotspot, or no cursor. On by default is the maintainer's call (#19). A host that does not draw a cursor, such as one that saves the screen, turns `ClientConfig::cursor` off, or the pointer is missing from its picture.
+
+- **Cursor** (-239) is pixels in the session's format, then a bitmask with rows padded to a byte, most significant bit leftmost. A pixel whose bit is 0 comes out as four zero bytes, whatever its colour.
+- **Cursor With Alpha** (-314) is an S32 encoding, then pixels that are always red, green, blue, alpha in 8 bits each, with alpha multiplied into the colours. The session divides it out, because window systems differ in which of the two they take and straight alpha keeps the colours. A colour above its alpha, which no multiplying gives, ends at 255.
+- **Only Raw is accepted inside Cursor With Alpha.** rfbproto lets a server use any encoding the client offered, sharing the zlib streams of ordinary rectangles. TigerVNC 1.13.1 and QEMU always write Raw. Another encoding ends the session with `UnsupportedEncoding` naming it.
+- **Both are offered** because TigerVNC turns partial alpha into a dithered mask for Cursor (`Cursor::getMask`). It sends Cursor With Alpha to a client that offers both (`SMsgWriter::writePseudoRects`), and so does QEMU (`vnc_cursor_define`). x11vnc 0.9.16 and Xtightvnc 1.3.10 send Cursor.
+- **The rectangle's position is the hotspot**, so it is not checked against the framebuffer. One outside the image is moved to the nearest pixel inside it, so that a host can hand the event to a window system as it is.
+- **Zero width or height means no cursor.** It is not an error, and often the server is drawing the pointer itself for now. TigerVNC does that (`VNCSConnectionST::needRenderedCursor`) while the pointer is somewhere other than where this client last put it and the client's last PointerEvent was in an earlier second (`time(0)`). That holds from the start until the client's first PointerEvent, so its first update brings an empty cursor.
+- **Framing accepts the two only where they were offered** (`ServerMessageReader::with_cursor`), as with LastRect. The Proxy and Recordings do not turn it on (#44).
+
+Not checked: QEMU writes its cursor's 32-bit words as they lie in memory, which on a little-endian host reads as blue, green, red, alpha instead of the order rfbproto gives. That is from its source; no QEMU server was at hand.
+
 ## Untrusted sizes
 
 Everything is checked before the bytes it announces are waited for:
@@ -60,6 +75,7 @@ Everything is checked before the bytes it announces are waited for:
 - the framebuffer size from ServerInit and from DesktopSize, against `max_framebuffer_width` / `max_framebuffer_height`. The default of 8192 is vnc-rs's limit too.
 - the rectangle count, against `max_rectangles_per_update`. The default of 16384 is **not measured**: no real server's rectangle counts have been recorded. Revisit it once Hextile- or tile-based servers are recorded.
 - every Raw and ZRLE rectangle, and both sides of every CopyRect, lies inside the current framebuffer.
+- a cursor's width and height, against `max_cursor_side`. The default of 256 is TigerVNC's `maxCursorSize`. Without it a 65535x65535 cursor would make the reader wait for 17 GB.
 - the ZRLE length, against `max_compressed_length` (default 64 MiB, vnc-rs's figure).
 - what one ZRLE rectangle inflates to. Inflating stops with `Corrupt` past the most a valid rectangle can need: every tile a 127-colour palette, and then every pixel either a raw CPIXEL or a one-pixel run (one CPIXEL and one length byte). A few compressed bytes can otherwise inflate to gigabytes. A run that goes past its tile, or a palette index outside the palette, is also `Corrupt`. Without this check, a single 65535x65535 rectangle would make the reader wait for 17 GB.
 - on a 32-bit target, a limit raised near `u32::MAX` or a 65535x65535 Raw rectangle has an end past `usize::MAX`. Those ends are computed with saturating arithmetic, as in the handshake (`rfb-handshake.md`), so the reader waits instead of panicking or, without overflow checks, framing a wrapped length.
@@ -79,5 +95,7 @@ A session that has returned an error keeps returning it. In the message phase th
 `xtightvnc-3.8-none-tight` comes from Xtightvnc 1.3.10 (Ubuntu `tightvncserver`, `interop/tightvnc`) at `GEOMETRY=512x128`. First comes a full update of `make_zrle_image.py`'s image. Then come three incremental ones, as `make_tight_images.py`'s windows (two colours, a few colours, noise) open beside it at x = 256, 320 and 384. `interop/tight_census.py` finds fill, copy (stream 0), gradient (stream 3), palette with 2 colours (stream 1) and with 5 and 64 colours (stream 2), plus three LastRect updates and one counted one. The expected value is the final screen over a Raw-only connection (`-reference-raw`), compared on colour bits. The windows do not overlap, so every rectangle shows in it. Xtightvnc is used because no other server here emits gradient: TigerVNC 1.13.1 and x11vnc 0.9.16 sent only copy and fill for the same image, and current libvncserver has no gradient code. None of the three servers ever set a reset bit, so resets are tested with hand-built streams in `justvnc-decode`. Xtightvnc offers two security types (None, Tight), which moves ServerInit by a byte compared to the other recordings.
 
 `tigervnc-3.8-none-tight-jpeg` is TigerVNC 1.13.1 at `GEOMETRY=256x128`, showing `make_zrle_image.py`'s image, answering two full Tight updates with quality level 8 offered. Each holds two JPEG rectangles (256x64 and 192x64) and a fill. JPEG is lossy, so the Raw picture cannot be the expected value: against it the JPEG pixels differ by 1.5 to 2.6 on average and up to 28. The expected value is `.libjpeg.bin`, the same JFIF data decoded by Pillow's libjpeg (`interop/tight_jpeg_reference.py`). zune-jpeg was measured against it at max 2, mean 0.02, from IDCT and upsampling rounding. The test allows max 3, mean 0.1: an order of magnitude below the loss itself, so a real decoding error cannot pass.
+
+`tigervnc-3.8-none-cursor` and `tigervnc-3.8-none-cursor-with-alpha` are TigerVNC 1.13.1 with `-retro` at 1024x768, offered Cursor alone and Cursor With Alpha alone, with ZRLE. Each holds three updates: a full one with an empty cursor, one after a PointerEvent with the X cursor (16x16, hotspot (7, 7), 176 opaque pixels), and one after `xdotool` moved the pointer, with an empty cursor again. The expected image in `tests/cursor.rs` was read from the bytes by a script apart from justvnc and is the same in both. Cursor alone is recorded because the session always offers both, so the CI interop test only ever sees TigerVNC's Cursor With Alpha. That cursor has no partly transparent pixels, so partial alpha is tested with hand-built bytes.
 
 The client bytes of these recordings carry the SetEncodings the session sent when they were recorded. `tigervnc-3.8-none-retro-update` was re-recorded when CopyRect joined the list, and its server bytes came out identical. Since ZRLE joined, tests cut SetEncodings out of recordings before comparing (`tests/common`), and `handshake.rs` alone pins the list. A server answers with any encoding the client offered, so a recording made with a shorter list stays a valid answer.

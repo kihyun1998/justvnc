@@ -34,7 +34,8 @@ pub enum HandshakeError {
 pub enum MessageError {
     /// A server message type this session does not handle yet.
     UnsupportedMessage { message_type: u8 },
-    /// A rectangle in an encoding that cannot be framed.
+    /// A rectangle in an encoding that cannot be framed, or an encoding other than Raw inside a
+    /// Cursor With Alpha rectangle.
     UnsupportedEncoding { encoding: i32 },
     /// A rectangle reaching outside the framebuffer.
     RectangleOutOfBounds { rect: Rect },

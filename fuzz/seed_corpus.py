@@ -43,7 +43,7 @@ def main():
         end = init + 24 + struct.unpack(">I", b[init + 20:init + 24])[0]
         if end >= len(b):
             continue
-        for offered in (0, 1, 3):
+        for offered in (0, 1, 3, 7):
             write("server_messages", f"{name}-{offered}", b[init + 4:init + 20] + b[init:init + 4]
                   + bytes([offered]) + b[end:])
         if "extended-clipboard" in name:

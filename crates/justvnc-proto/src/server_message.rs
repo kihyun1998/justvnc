@@ -17,6 +17,14 @@ pub enum Framed {
     Copy { rect: Rect, src_x: u16, src_y: u16 },
     /// The framebuffer is now `width` x `height` (DesktopSize pseudo-encoding).
     DesktopSize { width: u16, height: u16 },
+    /// The cursor's shape (Cursor or Cursor With Alpha pseudo-encoding). `rect` holds its size, and
+    /// its hotspot as the position. `data` is what `encoding` says: pixels and a bitmask, or for
+    /// Cursor With Alpha the Raw pixels inside it.
+    Cursor {
+        rect: Rect,
+        encoding: i32,
+        data: Vec<u8>,
+    },
     /// The last rectangle of a FramebufferUpdate has been framed.
     UpdateEnd,
     /// Bell.
@@ -41,6 +49,7 @@ pub struct ServerMessageReader {
     limits: Limits,
     last_rect: bool,
     extended_clipboard: bool,
+    cursor: bool,
     rectangles: Rectangles,
     /// Bytes per pixel and per TPIXEL, and LastRect, to take from the next message on.
     next_format: Option<(usize, usize)>,
@@ -79,6 +88,7 @@ impl ServerMessageReader {
             limits,
             last_rect: false,
             extended_clipboard: false,
+            cursor: false,
             rectangles: Rectangles::None,
             next_format: None,
             next_last_rect: None,
@@ -96,6 +106,12 @@ impl ServerMessageReader {
     /// this its negative length reads as a length above any limit.
     pub fn with_extended_clipboard(mut self) -> Self {
         self.extended_clipboard = true;
+        self
+    }
+
+    /// Accepts the Cursor and Cursor With Alpha pseudo-encodings, for a client that offered both.
+    pub fn with_cursor(mut self) -> Self {
+        self.cursor = true;
         self
     }
 
@@ -327,6 +343,9 @@ impl ServerMessageReader {
                 };
                 Ok(Some((framed, end)))
             }
+            encoding::CURSOR | encoding::CURSOR_WITH_ALPHA if self.cursor => {
+                self.read_cursor(buf, rect, encoding)
+            }
             encoding::LAST_RECT if self.last_rect => Ok(Some((Framed::UpdateEnd, RECT_HEADER))),
             encoding::TIGHT => {
                 if !rect.fits_in(self.width, self.height) {
@@ -366,6 +385,42 @@ impl ServerMessageReader {
             }
             _ => Err(MessageError::UnsupportedEncoding { encoding }),
         }
+    }
+
+    fn read_cursor(
+        &self,
+        buf: &[u8],
+        rect: Rect,
+        encoding: i32,
+    ) -> Result<Option<(Framed, usize)>, MessageError> {
+        self.limits.check_cursor(rect.width, rect.height)?;
+        let (width, height) = (usize::from(rect.width), usize::from(rect.height));
+        let pixels = width.saturating_mul(height);
+        let (start, length) = if encoding == encoding::CURSOR_WITH_ALPHA {
+            const PIXELS: usize = RECT_HEADER + 4;
+            let Some(inner) = buf.get(RECT_HEADER..PIXELS) else {
+                return Ok(None);
+            };
+            let inner = i32::from_be_bytes([inner[0], inner[1], inner[2], inner[3]]);
+            if inner != encoding::RAW {
+                return Err(MessageError::UnsupportedEncoding { encoding: inner });
+            }
+            (PIXELS, pixels.saturating_mul(4))
+        } else {
+            let mask = width.div_ceil(8).saturating_mul(height);
+            let pixels = pixels.saturating_mul(self.bytes_per_pixel);
+            (RECT_HEADER, pixels.saturating_add(mask))
+        };
+        let end = start.saturating_add(length);
+        let Some(data) = buf.get(start..end) else {
+            return Ok(None);
+        };
+        let framed = Framed::Cursor {
+            rect,
+            encoding,
+            data: data.to_vec(),
+        };
+        Ok(Some((framed, end)))
     }
 }
 
