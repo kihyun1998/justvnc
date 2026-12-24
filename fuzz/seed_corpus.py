@@ -15,9 +15,11 @@ def extended_cut_text(flags, data=b""):
 
 
 # Extended Clipboard messages the recording lacks: a request and a peek, and the caps of
-# libvncserver 0.9.14, which takes no notify and 1 MiB unasked.
+# libvncserver 0.9.14, which takes no notify and 1 MiB unasked, as they are and with a size the
+# host's text is over.
 ASKS = extended_cut_text(0x02000001) + extended_cut_text(0x04000000)
 LIBVNCSERVER_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 1 << 20))
+SMALL_SIZE_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 8))
 
 
 def write(target, name, data):
@@ -35,9 +37,9 @@ def main():
             write("client_handshake", f"{name}-{chunk}", bytes([password, chunk]) + b)
             write("client_session", f"{name}-{chunk}", bytes([password, chunk]) + b)
         # The recordings with messages are RFB 3.8 with one security type, None.
-        if b[:12] != b"RFB 003.008\n" or b[12:14] != b"\x01\x01" or len(b) < 17 + 24:
+        if b[:12] != b"RFB 003.008\n" or b[12:14] != b"\x01\x01" or len(b) < 18 + 24:
             continue
-        init = 17
+        init = 18
         end = init + 24 + struct.unpack(">I", b[init + 20:init + 24])[0]
         if end >= len(b):
             continue
@@ -49,6 +51,8 @@ def main():
                 write("client_session", f"{name}-{chunk}-sends", bytes([16, chunk]) + b + ASKS)
                 write("client_session", f"{name}-{chunk}-libvncserver",
                       bytes([16, chunk]) + b[:end] + LIBVNCSERVER_CAPS + ASKS)
+                write("client_session", f"{name}-{chunk}-small-size",
+                      bytes([16, chunk]) + b[:end] + SMALL_SIZE_CAPS + ASKS)
 
     for fixture in sorted(FIXTURES.glob("*.client.bin")):
         b = fixture.read_bytes()

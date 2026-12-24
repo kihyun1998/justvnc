@@ -5,7 +5,8 @@ use std::io::Write;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
-    ClientConfig, ClientSession, DecodeError, Error, Event, Limits, MessageError, NotLatin1,
+    ClientConfig, ClientSession, CutTextError, DecodeError, Error, Event, Limits, MessageError,
+    NotLatin1,
 };
 
 /// TigerVNC 1.13.1 after an X clipboard change to "첫째 줄\n둘째 줄", and the scripted client of
@@ -194,7 +195,7 @@ fn refuses_text_outside_latin1_until_the_server_takes_utf8() {
 
     assert_eq!(
         session.send_cut_text("안녕"),
-        Err(NotLatin1 { character: '안' })
+        Err(CutTextError::NotLatin1(NotLatin1 { character: '안' }))
     );
     assert_eq!(transmit(&mut session), []);
     session.receive(&tigervnc_caps()).unwrap();
@@ -398,6 +399,22 @@ fn sends_x11vnc_latin1_text_and_then_provides_it() {
 }
 
 #[test]
+fn refuses_latin1_text_x11vnc_would_disconnect_for() {
+    // libvncserver 0.9.14 closes the connection at a ClientCutText of more than 1 MiB
+    // (rfbserver.c, rfbProcessClientNormalMessage).
+    let mut session = after_caps(&x11vnc_caps());
+
+    assert_eq!(
+        session.send_cut_text(&"\u{e9}".repeat((1 << 20) + 1)),
+        Err(CutTextError::TooLong { max: 1 << 20 })
+    );
+
+    assert_eq!(transmit(&mut session), []);
+    session.receive(&[BELL]).unwrap();
+    assert_eq!(events(&mut session), [Event::Bell]);
+}
+
+#[test]
 fn only_provides_x11vnc_text_latin1_cannot_hold() {
     let mut session = after_caps(&x11vnc_caps());
 
@@ -413,8 +430,11 @@ fn provides_unasked_only_up_to_the_size_the_server_gave() {
     let mut takes_7 = after_caps(&caps(7));
     let mut takes_6 = after_caps(&caps(6));
 
-    takes_7.send_cut_text("안녕").unwrap();
-    takes_6.send_cut_text("안녕").unwrap();
+    assert_eq!(takes_7.send_cut_text("안녕"), Ok(()));
+    assert_eq!(
+        takes_6.send_cut_text("안녕"),
+        Err(CutTextError::TooLong { max: 6 })
+    );
 
     assert_eq!(sent_text(&transmit(&mut takes_7)), "안녕\0".as_bytes());
     assert_eq!(transmit(&mut takes_6), []);
@@ -422,6 +442,32 @@ fn provides_unasked_only_up_to_the_size_the_server_gave() {
         .receive(&message(SERVER, REQUEST | TEXT, &[]))
         .unwrap();
     assert_eq!(sent_text(&transmit(&mut takes_6)), "안녕\0".as_bytes());
+}
+
+#[test]
+fn measures_each_form_of_latin1_text_against_the_size_the_server_gave() {
+    // "\u{e9}\r\nb" is 3 bytes in Latin-1 with LF, and 6 in UTF-8 with CRLF and a NUL.
+    let latin1 = [&[CLIENT, 0, 0, 0][..], &sized(b"\xe9\nb")].concat();
+    for size in 2..=6u32 {
+        let mut session = after_caps(&message(SERVER, 0x1700_0001, &size.to_be_bytes()));
+
+        let result = session.send_cut_text("\u{e9}\r\nb");
+
+        let sent = transmit(&mut session);
+        if size < 3 {
+            assert_eq!(result, Err(CutTextError::TooLong { max: size }));
+            assert_eq!(sent, []);
+            continue;
+        }
+        assert_eq!(result, Ok(()), "size {size}");
+        let (message, provide) = sent.split_at(latin1.len());
+        assert_eq!(message, latin1, "size {size}");
+        if size < 6 {
+            assert_eq!(provide, [], "size {size}");
+        } else {
+            assert_eq!(sent_text(provide), "\u{e9}\r\nb\0".as_bytes());
+        }
+    }
 }
 
 #[test]

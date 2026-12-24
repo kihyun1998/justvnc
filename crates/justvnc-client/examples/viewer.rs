@@ -151,7 +151,7 @@ async fn run_connection(
                     Command::Key { down, keysym } => connection.key_event(down, keysym).await,
                     Command::Pointer { buttons, x, y } => connection.pointer_event(buttons, x, y).await,
                     Command::CutText(text) => match connection.send_cut_text(&text).await {
-                        Err(SendCutTextError::NotLatin1(e)) => {
+                        Err(SendCutTextError::NotSent(e)) => {
                             eprintln!("clipboard not sent: {e}");
                             Ok(())
                         }

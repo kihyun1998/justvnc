@@ -2,7 +2,9 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{ClientConfig, ClientSession, Error, Event, NotLatin1, PixelFormat, Rect, ServerInit};
+use crate::{
+    ClientConfig, ClientSession, CutTextError, Error, Event, PixelFormat, Rect, ServerInit,
+};
 
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -27,8 +29,8 @@ pub enum ConnectError {
 /// Why [`Connection::send_cut_text`] failed.
 #[derive(Debug)]
 pub enum SendCutTextError {
-    /// The server takes only Latin-1, and the text does not fit it. The connection goes on.
-    NotLatin1(NotLatin1),
+    /// Nothing was sent, and the connection goes on.
+    NotSent(CutTextError),
     Connection(ConnectError),
 }
 
@@ -84,7 +86,7 @@ where
     pub async fn send_cut_text(&mut self, text: &str) -> Result<(), SendCutTextError> {
         self.session
             .send_cut_text(text)
-            .map_err(SendCutTextError::NotLatin1)?;
+            .map_err(SendCutTextError::NotSent)?;
         flush(&mut self.stream, &mut self.session)
             .await
             .map_err(SendCutTextError::Connection)
@@ -166,7 +168,7 @@ impl std::fmt::Display for ConnectError {
 impl std::fmt::Display for SendCutTextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotLatin1(e) => e.fmt(f),
+            Self::NotSent(e) => e.fmt(f),
             Self::Connection(e) => e.fmt(f),
         }
     }
@@ -175,7 +177,7 @@ impl std::fmt::Display for SendCutTextError {
 impl std::error::Error for SendCutTextError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotLatin1(e) => e.source(),
+            Self::NotSent(e) => e.source(),
             Self::Connection(e) => e.source(),
         }
     }

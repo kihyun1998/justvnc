@@ -4,9 +4,9 @@ use justvnc_decode::{DecodeError, clipboard};
 use justvnc_proto::extended_clipboard::{
     ACTIONS, ExtendedCutText, NOTIFY, PEEK, PROVIDE, REQUEST, TEXT,
 };
-use justvnc_proto::{CutText, NotLatin1, client_message};
+use justvnc_proto::{CutText, client_message};
 
-use crate::Event;
+use crate::{CutTextError, Event};
 
 #[derive(Debug, Default)]
 pub(crate) struct Clipboard {
@@ -31,27 +31,23 @@ impl Clipboard {
         &mut self,
         text: &str,
         transmit: &mut VecDeque<u8>,
-    ) -> Result<(), NotLatin1> {
-        let latin1 = CutText::from_text(text);
-        match &self.utf8 {
-            None => transmit.extend(client_message::client_cut_text(&latin1?)),
+    ) -> Result<(), CutTextError> {
+        let sent = match &self.utf8 {
+            None => {
+                let latin1 = CutText::from_text(text).map_err(CutTextError::NotLatin1)?;
+                transmit.extend(client_message::client_cut_text(&latin1));
+                Ok(())
+            }
             Some(Utf8 {
                 takes_notify: true, ..
             }) => {
                 send(&ExtendedCutText::Notify { formats: TEXT }, transmit);
+                Ok(())
             }
-            Some(Utf8 { max_unasked, .. }) => {
-                if let Ok(latin1) = latin1 {
-                    transmit.extend(client_message::client_cut_text(&latin1));
-                }
-                let wire = to_wire(text);
-                if wire.len() <= *max_unasked as usize {
-                    send(&provide(&wire), transmit);
-                }
-            }
-        }
+            Some(Utf8 { max_unasked, .. }) => send_unasked(text, *max_unasked, transmit),
+        };
         self.text = Some(text.to_owned());
-        Ok(())
+        sent
     }
 
     pub(crate) fn receive_latin1(&mut self, text: &CutText) -> Event {
@@ -136,6 +132,22 @@ impl Clipboard {
 
 fn send(message: &ExtendedCutText, transmit: &mut VecDeque<u8>) {
     transmit.extend(client_message::extended_client_cut_text(message));
+}
+
+fn send_unasked(text: &str, max: u32, transmit: &mut VecDeque<u8>) -> Result<(), CutTextError> {
+    let fits = |bytes: &[u8]| bytes.len() <= max as usize;
+    let latin1 = CutText::from_text(text).ok().filter(|t| fits(t.as_bytes()));
+    let wire = to_wire(text);
+    if latin1.is_none() && !fits(&wire) {
+        return Err(CutTextError::TooLong { max });
+    }
+    if let Some(latin1) = latin1 {
+        transmit.extend(client_message::client_cut_text(&latin1));
+    }
+    if fits(&wire) {
+        send(&provide(&wire), transmit);
+    }
+    Ok(())
 }
 
 fn provide(wire: &[u8]) -> ExtendedCutText {

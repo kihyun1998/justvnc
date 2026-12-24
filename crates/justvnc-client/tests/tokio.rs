@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use justvnc_client::tokio::{Connection, connect};
-use justvnc_client::{ClientConfig, Event};
+use justvnc_client::tokio::{Connection, SendCutTextError, connect};
+use justvnc_client::{ClientConfig, CutTextError, Event};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const TIGERVNC: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
@@ -19,8 +19,8 @@ const CLIENT_CAPS: [u8; 16] = [
 
 const IN_FLIGHT: usize = CLIENT_CAPS.len() - 6;
 
-async fn cut_short_while_answering() -> (Connection<DuplexStream>, DuplexStream) {
-    let (client, mut server) = duplex(IN_FLIGHT);
+async fn connected(capacity: usize) -> (Connection<DuplexStream>, DuplexStream) {
+    let (client, mut server) = duplex(capacity);
     let handshake = async {
         let (mut from_client, mut to_client) = tokio::io::split(&mut server);
         let write = async { to_client.write_all(TIGERVNC).await.unwrap() };
@@ -37,7 +37,11 @@ async fn cut_short_while_answering() -> (Connection<DuplexStream>, DuplexStream)
         tokio::join!(write, read);
     };
     let (connection, ()) = tokio::join!(connect(client, ClientConfig::default()), handshake);
-    let mut connection = connection.unwrap();
+    (connection.unwrap(), server)
+}
+
+async fn cut_short_while_answering() -> (Connection<DuplexStream>, DuplexStream) {
+    let (mut connection, mut server) = connected(IN_FLIGHT).await;
     let caps_sent = async {
         server.write_all(&SERVER_CAPS).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -88,4 +92,31 @@ async fn the_parts_of_a_connection_keep_the_rest_of_a_cut_answer() {
     let written: [u8; IN_FLIGHT] = read(&mut server).await;
     let rest = session.poll_transmit().unwrap();
     assert_eq!([&written[..], &rest].concat(), CLIENT_CAPS);
+}
+
+#[tokio::test]
+async fn text_too_long_for_the_server_is_not_sent_and_the_connection_goes_on() {
+    let (mut connection, mut server) = connected(1024).await;
+    // The caps of libvncserver 0.9.14, with a size of 4 instead of 1 MiB.
+    let caps = [
+        3, 0, 0, 0, 0xff, 0xff, 0xff, 0xf8, 0x17, 0, 0, 1, 0, 0, 0, 4,
+    ];
+    server.write_all(&caps).await.unwrap();
+    assert_eq!(
+        connection.next_event().await.unwrap(),
+        Event::ServerTakesUtf8
+    );
+    assert_eq!(read(&mut server).await, CLIENT_CAPS);
+
+    let refused = connection.send_cut_text("12345").await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SendCutTextError::NotSent(CutTextError::TooLong { max: 4 }))
+        ),
+        "{refused:?}"
+    );
+    connection.key_event(true, 0x61).await.unwrap();
+    assert_eq!(read(&mut server).await, [4, 1, 0, 0, 0, 0, 0, 0x61]);
 }

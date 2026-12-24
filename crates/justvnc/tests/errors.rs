@@ -9,6 +9,7 @@
 
 use std::error::Error;
 
+use justvnc::client::CutTextError;
 use justvnc::client::tokio::{ConnectError, SendCutTextError};
 use justvnc::decode::DecodeError;
 use justvnc::proto::{CutText, HandshakeError, MessageError, PixelFormat, ProtocolVersion, Rect};
@@ -25,6 +26,7 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<DecodeError>();
     is_error::<justvnc::client::Error>();
     is_error::<ConnectError>();
+    is_error::<CutTextError>();
     is_error::<SendCutTextError>();
     is_error::<justvnc::server::Error>();
     is_error::<ServeError>();
@@ -118,6 +120,10 @@ fn says_what_happened() {
             "'\u{20ac}' cannot be sent as Latin-1 clipboard text",
         ),
         (
+            Box::new(CutTextError::TooLong { max: 1 << 20 }),
+            "the clipboard text is longer than the 1048576 bytes the server takes",
+        ),
+        (
             Box::new(DecodeError::UnsupportedEncoding { encoding: 2 }),
             "no decoder for encoding 2",
         ),
@@ -196,7 +202,7 @@ fn a_wrapper_that_adds_nothing_shows_the_error_it_wraps() {
     assert!(wrapped.source().is_none(), "the message is already there");
 
     let refused = CutText::from_text("\u{20ac}").unwrap_err();
-    let sent = SendCutTextError::NotLatin1(refused);
+    let sent = SendCutTextError::NotSent(CutTextError::NotLatin1(refused));
     assert_eq!(sent.to_string(), refused.to_string());
     assert_eq!(
         SendCutTextError::Connection(ConnectError::Closed).to_string(),

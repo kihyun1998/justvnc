@@ -105,8 +105,8 @@ pub enum Event {
     /// Latin-1 text, where RFB allows only LF.
     CutText(String),
     /// The server says it takes clipboard text in UTF-8: from now on
-    /// [`ClientSession::send_cut_text`] returns no error. It comes some time after `Connected`,
-    /// and not at all from a server that takes only Latin-1.
+    /// [`ClientSession::send_cut_text`] does not fail with [`CutTextError::NotLatin1`]. It comes
+    /// some time after `Connected`, and not at all from a server that takes only Latin-1.
     ServerTakesUtf8,
     /// The server's clipboard text was longer than `Limits::max_cut_text_length` and was dropped.
     CutTextTooLong,
@@ -130,6 +130,16 @@ pub enum Error {
     /// The pixel format in use is one this session cannot decode: colour-mapped, or not 8, 16
     /// or 32 bits per pixel.
     UnsupportedPixelFormat(PixelFormat),
+}
+
+/// Why [`ClientSession::send_cut_text`] sent nothing. The session goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutTextError {
+    /// The text does not fit Latin-1, and the server has not said it takes UTF-8.
+    NotLatin1(NotLatin1),
+    /// The text is longer than the `max` bytes the server takes unasked, and the server cannot be
+    /// told that there is text to ask for. It still gets the text if it asks.
+    TooLong { max: u32 },
 }
 
 /// The client role as a state machine: bytes in, events and bytes to send out.
@@ -211,12 +221,12 @@ impl ClientSession {
     }
 
     /// Gives the server new clipboard text. Fails, sending nothing, where the text does not fit
-    /// Latin-1 and the server has not said it takes UTF-8 ([`Event::ServerTakesUtf8`]).
+    /// Latin-1 and the server has not said it takes UTF-8 ([`Event::ServerTakesUtf8`]), or where
+    /// the text is longer than the server takes.
     ///
     /// `Ok` does not mean the text arrived. Some servers, x11vnc among them, say they take UTF-8
-    /// and then ignore it, and give a size over which text is not sent to them unless they ask
-    /// for it: text outside Latin-1 can be lost there without an error.
-    pub fn send_cut_text(&mut self, text: &str) -> Result<(), NotLatin1> {
+    /// and then ignore it: text outside Latin-1 can be lost there without an error.
+    pub fn send_cut_text(&mut self, text: &str) -> Result<(), CutTextError> {
         self.clipboard.send(text, &mut self.transmit)
     }
 
@@ -378,6 +388,27 @@ impl std::error::Error for Error {
             Self::Message(e) => e.source(),
             Self::Decode(e) => e.source(),
             Self::UnsupportedPixelFormat(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CutTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLatin1(e) => e.fmt(f),
+            Self::TooLong { max } => write!(
+                f,
+                "the clipboard text is longer than the {max} bytes the server takes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CutTextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotLatin1(e) => e.source(),
+            Self::TooLong { .. } => None,
         }
     }
 }

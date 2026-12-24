@@ -1,4 +1,6 @@
-use justvnc_client::{ClientConfig, ClientSession, Error, Event, Limits, MessageError, NotLatin1};
+use justvnc_client::{
+    ClientConfig, ClientSession, CutTextError, Error, Event, Limits, MessageError, NotLatin1,
+};
 use justvnc_proto::CutText;
 
 /// TigerVNC answering an X clipboard change to "from-x\né" (UTF-8) and one `xkbbell`.
@@ -114,7 +116,7 @@ fn refuses_clipboard_text_latin1_cannot_hold() {
 
     assert_eq!(
         session.send_cut_text("안녕"),
-        Err(NotLatin1 { character: '안' })
+        Err(CutTextError::NotLatin1(NotLatin1 { character: '안' }))
     );
     assert_eq!(transmit(&mut session), []);
 }
