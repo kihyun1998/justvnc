@@ -73,12 +73,7 @@ impl ClientMessageReader {
                 })
             }
             FRAMEBUFFER_UPDATE_REQUEST if fixed(10) => {
-                let rect = Rect {
-                    x: u16_at(2),
-                    y: u16_at(4),
-                    width: u16_at(6),
-                    height: u16_at(8),
-                };
+                let rect = Rect::from_bytes(buf[2..10].try_into().unwrap());
                 let incremental = buf[1] != 0;
                 Some((
                     ClientMessage::FramebufferUpdateRequest { incremental, rect },
@@ -152,10 +147,7 @@ pub fn set_encodings(encodings: &[i32]) -> Vec<u8> {
 /// FramebufferUpdateRequest (message type 3).
 pub fn framebuffer_update_request(incremental: bool, area: Rect) -> [u8; 10] {
     let mut out = [3, u8::from(incremental), 0, 0, 0, 0, 0, 0, 0, 0];
-    out[2..4].copy_from_slice(&area.x.to_be_bytes());
-    out[4..6].copy_from_slice(&area.y.to_be_bytes());
-    out[6..8].copy_from_slice(&area.width.to_be_bytes());
-    out[8..10].copy_from_slice(&area.height.to_be_bytes());
+    out[2..].copy_from_slice(&area.to_bytes());
     out
 }
 

@@ -17,18 +17,19 @@ pub enum Framed {
     Copy { rect: Rect, src_x: u16, src_y: u16 },
     /// The framebuffer is now `width` x `height` (DesktopSize pseudo-encoding).
     DesktopSize { width: u16, height: u16 },
-    /// The framebuffer is `width` x `height`, which may be what it was, and shows `screens`
-    /// (ExtendedDesktopSize pseudo-encoding). `requested` says that this answers the client's own
-    /// SetDesktopSize, which was done.
+    /// The framebuffer is `width` x `height`, and shows `screens` (ExtendedDesktopSize
+    /// pseudo-encoding). `resized` says that this is not the size it had. `requested` says that
+    /// the server names the client's own SetDesktopSize as the reason, and that it was done.
     ExtendedDesktopSize {
         width: u16,
         height: u16,
+        resized: bool,
         screens: Vec<Screen>,
         requested: bool,
     },
-    /// The client's own SetDesktopSize was not done, or not yet, for the reason `status` gives in
-    /// rfbproto's codes (ExtendedDesktopSize pseudo-encoding). The framebuffer stays as it is: the
-    /// size and the screens the rectangle holds are undefined, and left out.
+    /// The server says that the client's own SetDesktopSize was not done, or not yet, for the reason
+    /// `status` gives in rfbproto's codes (ExtendedDesktopSize pseudo-encoding). The framebuffer
+    /// stays as it is: the size and the screens the rectangle holds are undefined, and left out.
     DesktopSizeNotSet { status: u16 },
     /// The cursor's shape (Cursor or Cursor With Alpha pseudo-encoding). `rect` holds its size, and
     /// its hotspot as the position. `data` is what `encoding` says: pixels and a bitmask, or for
@@ -147,11 +148,6 @@ impl ServerMessageReader {
     /// latest SetEncodings says.
     pub fn set_last_rect(&mut self, last_rect: bool) {
         self.next_last_rect = Some(last_rect);
-    }
-
-    /// The framebuffer's width and height, as the pieces framed so far left them.
-    pub fn framebuffer_size(&self) -> (u16, u16) {
-        (self.width, self.height)
     }
 
     /// Frames the next piece at the start of `buf`. Returns it and how many bytes of `buf` it
@@ -304,13 +300,7 @@ impl ServerMessageReader {
         let Some(header) = buf.first_chunk::<RECT_HEADER>() else {
             return Ok(None);
         };
-        let field = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
-        let rect = Rect {
-            x: field(0),
-            y: field(2),
-            width: field(4),
-            height: field(6),
-        };
+        let rect = Rect::from_bytes(header[..8].try_into().unwrap());
         let encoding = i32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         match encoding {
             encoding::DESKTOP_SIZE => {
@@ -445,11 +435,13 @@ impl ServerMessageReader {
         if not_set {
             return Ok(Some((Framed::DesktopSizeNotSet { status }, end)));
         }
+        let resized = (width, height) != (self.width, self.height);
         (self.width, self.height) = (width, height);
         let (screens, _) = screens.as_chunks();
         let framed = Framed::ExtendedDesktopSize {
             width,
             height,
+            resized,
             screens: screens.iter().map(Screen::from_bytes).collect(),
             requested,
         };
@@ -502,10 +494,7 @@ pub fn framebuffer_update(count: u16) -> [u8; UPDATE_HEADER] {
 /// The header of one rectangle of a FramebufferUpdate. Its data follows.
 pub fn rectangle(rect: Rect, encoding: i32) -> [u8; RECT_HEADER] {
     let mut out = [0; RECT_HEADER];
-    out[0..2].copy_from_slice(&rect.x.to_be_bytes());
-    out[2..4].copy_from_slice(&rect.y.to_be_bytes());
-    out[4..6].copy_from_slice(&rect.width.to_be_bytes());
-    out[6..8].copy_from_slice(&rect.height.to_be_bytes());
+    out[..8].copy_from_slice(&rect.to_bytes());
     out[8..12].copy_from_slice(&encoding.to_be_bytes());
     out
 }

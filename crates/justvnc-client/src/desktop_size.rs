@@ -54,20 +54,49 @@ impl DesktopSizeAnswer {
 pub(crate) struct DesktopSize {
     server_takes: bool,
     first_screen: Option<Screen>,
+    unanswered_requests: u32,
 }
 
 impl DesktopSize {
-    pub(crate) fn event_for_first_rectangle(&mut self) -> Option<Event> {
-        let known = std::mem::replace(&mut self.server_takes, true);
-        (!known).then_some(Event::ServerTakesDesktopSize)
+    pub(crate) fn receive(
+        &mut self,
+        (width, height): (u16, u16),
+        resized: bool,
+        screens: &[Screen],
+        requested: bool,
+        events: &mut VecDeque<Event>,
+    ) {
+        self.note_rectangle(events);
+        self.first_screen = screens.first().copied();
+        if resized {
+            events.push_back(Event::DesktopResized { width, height });
+        }
+        if requested {
+            self.answer(DesktopSizeAnswer::Done, events);
+        }
     }
 
-    pub(crate) fn keep_first_of(&mut self, screens: &[Screen]) {
-        self.first_screen = screens.first().copied();
+    pub(crate) fn receive_not_set(&mut self, status: u16, events: &mut VecDeque<Event>) {
+        self.note_rectangle(events);
+        self.answer(DesktopSizeAnswer::not_set(status), events);
+    }
+
+    fn note_rectangle(&mut self, events: &mut VecDeque<Event>) {
+        if !self.server_takes {
+            self.server_takes = true;
+            events.push_back(Event::ServerTakesDesktopSize);
+        }
+    }
+
+    fn answer(&mut self, answer: DesktopSizeAnswer, events: &mut VecDeque<Event>) {
+        if self.unanswered_requests > 0 {
+            self.unanswered_requests -= 1;
+            events.push_back(Event::DesktopSizeAnswered(answer));
+        }
     }
 
     pub(crate) fn request(
-        &self,
+        &mut self,
         width: u16,
         height: u16,
         limits: &Limits,
@@ -94,6 +123,7 @@ impl DesktopSize {
         };
         let screens = [Screen { id, rect, flags }];
         transmit.extend(client_message::set_desktop_size(width, height, &screens));
+        self.unanswered_requests = self.unanswered_requests.saturating_add(1);
         Ok(())
     }
 }

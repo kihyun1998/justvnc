@@ -472,7 +472,6 @@ async fn gives_tigervncs_desktop_another_size() {
 #[ignore = "needs a running TigerVNC; set JUSTVNC_TIGERVNC_ADDR"]
 async fn is_told_that_tigervnc_prohibits_a_size() {
     with_the_size_put_back(async {
-        let before = connect_to_tigervnc().await.desktop().clone();
         let mut connection = connect_to_tigervnc_with(ClientConfig {
             limits: Limits {
                 max_framebuffer_width: 20000,
@@ -481,6 +480,7 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
             ..desktop_size_config()
         })
         .await;
+        let before = connection.desktop().clone();
         wait_until_it_takes_a_size(&mut connection).await;
 
         let (sizes, answer) = ask_for_size(&mut connection, 20000, 600).await;

@@ -47,9 +47,7 @@ fn decodes_x11vncs_zrle_as_its_raw_picture_across_one_zlib_stream() {
     session.request_update(false, WHOLE);
     session.request_update(false, WHOLE);
 
-    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect();
+    let transmit = common::drain_transmit(&mut session);
     // Version, security type and ClientInit take 14 bytes; SetEncodings follows.
     assert_eq!(
         common::without_set_encodings(&transmit, 14),

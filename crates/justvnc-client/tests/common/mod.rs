@@ -13,13 +13,19 @@ const HANDSHAKE: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-none-retro-upd
 pub fn connected(config: ClientConfig) -> ClientSession {
     let mut session = ClientSession::new(config);
     session.receive(HANDSHAKE).unwrap();
-    while session.poll_transmit().is_some() {}
+    drain_transmit(&mut session);
     drain_events(&mut session);
     session
 }
 
 pub fn drain_events(session: &mut ClientSession) -> Vec<Event> {
     std::iter::from_fn(|| session.poll_event()).collect()
+}
+
+pub fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
+    std::iter::from_fn(|| session.poll_transmit())
+        .flatten()
+        .collect()
 }
 
 /// `client` (bytes a client sent) with the SetEncodings message that starts at `at` cut out.

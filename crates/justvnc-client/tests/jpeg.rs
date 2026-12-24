@@ -63,9 +63,7 @@ fn decodes_tigervncs_jpeg_as_libjpeg_does() {
     session.request_update(false, whole);
     session.request_update(false, whole);
 
-    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect();
+    let transmit = common::drain_transmit(&mut session);
     assert_eq!(
         common::without_set_encodings(&transmit, 14),
         common::without_set_encodings(CLIENT, 14)
@@ -104,9 +102,7 @@ fn set_encodings(config: ClientConfig) -> Vec<i32> {
     let start = 12 + 1 + usize::from(SERVER[12]) + 4;
     let name = u32::from_be_bytes(SERVER[start + 20..start + 24].try_into().unwrap()) as usize;
     session.receive(&SERVER[..start + 24 + name]).unwrap();
-    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect();
+    let transmit = common::drain_transmit(&mut session);
     transmit[14 + 4..]
         .as_chunks::<4>()
         .0

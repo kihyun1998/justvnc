@@ -1,6 +1,6 @@
 mod common;
 
-use common::{connected, drain_events};
+use common::{connected, drain_events, drain_transmit};
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Error, Event, Framebuffer, Limits, MessageError,
     PixelFormat, Rect,
@@ -8,14 +8,6 @@ use justvnc_client::{
 
 const RETRO_SERVER: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none-retro-update.server.bin");
 const RETRO_CLIENT: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none-retro-update.client.bin");
-
-fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(bytes) = session.poll_transmit() {
-        out.extend_from_slice(&bytes);
-    }
-    out
-}
 
 /// Xvnc's `-retro` root window: a 4-pixel diagonal stipple, white where this holds.
 fn retro_is_white(x: usize, y: usize) -> bool {

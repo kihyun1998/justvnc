@@ -1,6 +1,6 @@
 mod common;
 
-use common::{connected, drain_events, without_set_encodings};
+use common::{connected, drain_events, drain_transmit, without_set_encodings};
 use justvnc_client::{
     ClientConfig, ClientSession, DesktopSizeAnswer, DesktopSizeError, Error, Event, Limits,
     MessageError, Rect,
@@ -12,12 +12,6 @@ const TIGERVNC_SERVER: &[u8] =
     include_bytes!("fixtures/tigervnc-3.8-none-extended-desktop-size.server.bin");
 const TIGERVNC_CLIENT: &[u8] =
     include_bytes!("fixtures/tigervnc-3.8-none-extended-desktop-size.client.bin");
-
-fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
-    std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect()
-}
 
 fn whole(width: u16, height: u16) -> Rect {
     Rect {
@@ -171,7 +165,7 @@ fn told_of(screens: &[[u8; 16]]) -> ClientSession {
 }
 
 #[test]
-fn reports_the_feature_then_the_size_then_the_answer() {
+fn takes_a_size_set_for_a_request_it_never_made_as_a_change_by_the_server() {
     let mut session = connected(desktop_size_config());
 
     session
@@ -186,7 +180,44 @@ fn reports_the_feature_then_the_size_then_the_answer() {
                 width: 64,
                 height: 32
             },
+            Event::UpdateComplete
+        ]
+    );
+    session.request_desktop_size(800, 600).unwrap();
+    assert_eq!(
+        drain_transmit(&mut session)[8..12],
+        SCREEN[..4],
+        "the screen's id"
+    );
+}
+
+#[test]
+fn reports_one_answer_for_each_request_it_sent() {
+    let mut session = told_of(&[SCREEN]);
+    let resized = |width, height| Event::DesktopResized { width, height };
+
+    session.request_desktop_size(64, 32).unwrap();
+    session.request_desktop_size(0, 32).unwrap_err();
+    session.request_desktop_size(20, 10).unwrap();
+    session
+        .receive(&update(&[
+            rectangle([0, 0], [48, 24], &[SCREEN]),
+            rectangle([1, 0], [64, 32], &[SCREEN]),
+            rectangle([2, 0], [32, 16], &[SCREEN]),
+            rectangle([1, 3], [0, 0], &[]),
+            rectangle([1, 0], [48, 24], &[SCREEN]),
+            rectangle([1, 1], [0, 0], &[]),
+        ]))
+        .unwrap();
+
+    assert_eq!(
+        drain_events(&mut session),
+        [
+            resized(64, 32),
             Event::DesktopSizeAnswered(DesktopSizeAnswer::Done),
+            resized(32, 16),
+            Event::DesktopSizeAnswered(DesktopSizeAnswer::InvalidLayout),
+            resized(48, 24),
             Event::UpdateComplete
         ]
     );
@@ -204,6 +235,8 @@ fn reports_why_a_size_was_not_set_and_keeps_nothing_from_the_rectangle() {
     ];
     for (status, answer) in cases {
         let mut session = told_of(&[SCREEN]);
+        session.request_desktop_size(800, 600).unwrap();
+        drain_transmit(&mut session);
 
         // rfbproto: all fields but the reason and the status are undefined. This size is over the
         // limits.
@@ -251,11 +284,7 @@ fn says_that_the_server_takes_a_size_even_where_the_first_rectangle_is_a_refusal
 
     assert_eq!(
         drain_events(&mut session),
-        [
-            Event::ServerTakesDesktopSize,
-            Event::DesktopSizeAnswered(DesktopSizeAnswer::Prohibited),
-            Event::UpdateComplete
-        ]
+        [Event::ServerTakesDesktopSize, Event::UpdateComplete]
     );
 }
 
@@ -295,6 +324,8 @@ fn reports_a_size_only_when_it_differs_from_the_current_one() {
     let desktop_size =
         |width, height| vec![0, 0, 0, 0, 0, width, 0, height, 0xff, 0xff, 0xff, 0x21];
 
+    session.request_desktop_size(48, 24).unwrap();
+    session.request_desktop_size(64, 32).unwrap();
     session
         .receive(&update(&[
             rectangle([0, 0], [48, 24], &[SCREEN]),
@@ -456,24 +487,31 @@ fn refuses_the_rectangle_when_the_host_did_not_ask_for_it() {
 
 #[test]
 fn gives_the_same_events_wherever_the_bytes_are_split() {
+    let first = rectangle([0, 0], [64, 32], &[SCREEN, OTHER_SCREEN]);
+    let first_end = 4 + first.len();
     let bytes = [
-        update(&[
-            rectangle([0, 0], [64, 32], &[SCREEN, OTHER_SCREEN]),
-            rectangle([1, 0], [64, 32], &[SCREEN]),
-        ]),
+        update(&[first, rectangle([1, 0], [64, 32], &[SCREEN])]),
         update(&[rectangle([1, 3], [0, 0], &[OTHER_SCREEN])]),
         update(&[rectangle([2, 0], [48, 24], &[])]),
     ]
     .concat();
-    let mut in_one = connected(desktop_size_config());
-    in_one.receive(&bytes).unwrap();
-    let expected = drain_events(&mut in_one);
+    let (first, rest) = bytes.split_at(first_end);
+    let events_split_at = |at: usize| {
+        let mut session = connected(desktop_size_config());
+        let (a, b) = first.split_at(at.min(first.len()));
+        session.receive(a).unwrap();
+        session.receive(b).unwrap();
+        session.request_desktop_size(64, 32).unwrap();
+        session.request_desktop_size(20, 10).unwrap();
+        let (a, b) = rest.split_at(at.saturating_sub(first.len()));
+        session.receive(a).unwrap();
+        session.receive(b).unwrap();
+        drain_events(&mut session)
+    };
+    let expected = events_split_at(0);
     assert_eq!(expected.len(), 8);
 
     for at in 0..bytes.len() {
-        let mut session = connected(desktop_size_config());
-        session.receive(&bytes[..at]).unwrap();
-        session.receive(&bytes[at..]).unwrap();
-        assert_eq!(drain_events(&mut session), expected, "split at {at}");
+        assert_eq!(events_split_at(at), expected, "split at {at}");
     }
 }

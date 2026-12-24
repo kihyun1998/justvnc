@@ -1,6 +1,6 @@
 mod common;
 
-use common::{connected, drain_events};
+use common::{connected, drain_events, drain_transmit};
 use justvnc_client::{
     ClientConfig, ClientSession, CutTextError, Error, Event, Limits, MessageError, NotLatin1,
 };
@@ -32,12 +32,6 @@ fn reports_tigervncs_clipboard_text_and_bells() {
 
 /// Server bytes up to the end of ServerInit in the recording.
 const HANDSHAKE_LEN: usize = 54;
-
-fn transmit(session: &mut ClientSession) -> Vec<u8> {
-    std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect()
-}
 
 #[test]
 fn rejects_clipboard_text_longer_than_the_limit_before_it_arrives() {
@@ -72,7 +66,7 @@ fn sends_key_events() {
 
     // RFC 6143 7.5.4: type 4, down-flag, 2 bytes padding, keysym as U32.
     assert_eq!(
-        transmit(&mut session),
+        drain_transmit(&mut session),
         [4, 1, 0, 0, 0, 0, 0, 0x61, 4, 0, 0, 0, 0, 0, 0xff, 0x0d]
     );
 }
@@ -84,7 +78,10 @@ fn sends_pointer_events() {
     session.pointer_event(0b0000_0101, 300, 2);
 
     // RFC 6143 7.5.5: type 5, button-mask, then x and y as U16.
-    assert_eq!(transmit(&mut session), [5, 0b0000_0101, 0x01, 0x2c, 0, 2]);
+    assert_eq!(
+        drain_transmit(&mut session),
+        [5, 0b0000_0101, 0x01, 0x2c, 0, 2]
+    );
 }
 
 #[test]
@@ -96,7 +93,7 @@ fn sends_clipboard_text_as_latin1() {
     // RFC 6143 7.5.6: type 6, 3 bytes padding, length as U32, Latin-1 text with LF line ends.
     let mut expected = vec![6, 0, 0, 0, 0, 0, 0, 10];
     expected.extend_from_slice(b"caf\xe9\nline2");
-    assert_eq!(transmit(&mut session), expected);
+    assert_eq!(drain_transmit(&mut session), expected);
 }
 
 #[test]
@@ -107,7 +104,7 @@ fn refuses_clipboard_text_latin1_cannot_hold() {
         session.send_cut_text("안녕"),
         Err(CutTextError::NotLatin1(NotLatin1 { character: '안' }))
     );
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
 }
 
 #[test]

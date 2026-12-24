@@ -104,7 +104,7 @@ where
     /// Asks the server to make its desktop `width` x `height`, as
     /// [`ClientSession::request_desktop_size`] does. `Ok` means that the request was sent: the
     /// answer comes as [`Event::DesktopSizeAnswered`], and only in an update, so keep an
-    /// incremental update request outstanding.
+    /// incremental update request outstanding. A server may never answer.
     pub async fn request_desktop_size(
         &mut self,
         width: u16,

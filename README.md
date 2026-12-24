@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The server's cursor comes as `Event::Cursor`, an RGBA image to draw at the user's own mouse position, so that the pointer does not wait for the network. The server then leaves the pointer out of the screen: a program that does not draw the cursor sets `cursor: false`.
 
-With `desktop_size_requests: true` a program can ask the server for another desktop size, such as its window's. `Event::ServerTakesDesktopSize` says that the server knows the request, `request_desktop_size(width, height)` makes it, and `Event::DesktopSizeAnswered` says what came of it. It is off by default because servers then answer a full update request with the size, and TigerVNC with no pixels until the next incremental request.
+With `desktop_size_requests: true` a program can ask the server for another desktop size, such as its window's. `Event::ServerTakesDesktopSize` says that the server knows the request, `request_desktop_size(width, height)` makes it, and `Event::DesktopSizeAnswered` says what came of it, though a server may never answer. It is off by default because servers then answer a full update request with the size, and TigerVNC with no pixels until the next incremental request.
 
 ## Server
 

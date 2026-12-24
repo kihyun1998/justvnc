@@ -1,3 +1,6 @@
+mod common;
+
+use common::drain_transmit;
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Error, Event, HandshakeError, Limits, PixelFormat,
 };
@@ -28,14 +31,6 @@ fn receive(session: &mut ClientSession, data: &[u8]) -> Result<(), HandshakeErro
         Error::Handshake(e) => e,
         other => panic!("expected a handshake error, got {other:?}"),
     })
-}
-
-fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(bytes) = session.poll_transmit() {
-        out.extend_from_slice(&bytes);
-    }
-    out
 }
 
 #[test]

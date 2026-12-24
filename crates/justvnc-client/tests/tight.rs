@@ -60,9 +60,7 @@ fn decodes_xtightvncs_tight_as_its_raw_picture() {
         session.request_update(true, WHOLE);
     }
 
-    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect();
+    let transmit = common::drain_transmit(&mut session);
     // Version, security type and ClientInit take 14 bytes; SetEncodings follows.
     assert_eq!(
         common::without_set_encodings(&transmit, 14),

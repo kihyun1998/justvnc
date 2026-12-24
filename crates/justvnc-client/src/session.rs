@@ -129,8 +129,9 @@ pub enum Event {
     /// with [`DesktopSizeError::Unsupported`]. It may still refuse every size. Comes once, with an
     /// update, and only where [`ClientConfig::desktop_size_requests`] is on.
     ServerTakesDesktopSize,
-    /// The server's answer to one [`ClientSession::request_desktop_size`]. Where it changed the
-    /// size, [`Event::DesktopResized`] comes first.
+    /// The server's answer to one [`ClientSession::request_desktop_size`], in the order of the
+    /// requests. Where it changed the size, [`Event::DesktopResized`] comes first. A server may
+    /// never answer.
     DesktopSizeAnswered(DesktopSizeAnswer),
     /// The cursor to draw at the host's own mouse position from now on, or `None` to draw none.
     /// `None` is not an error: often the server draws the pointer into the framebuffer itself for
@@ -288,7 +289,8 @@ impl ClientSession {
     /// ([`Event::ServerTakesDesktopSize`]), or where the size is 0 or over the session's limits.
     ///
     /// The answer comes as [`Event::DesktopSizeAnswered`], and only in an update, so keep an
-    /// incremental update request outstanding.
+    /// incremental update request outstanding. Do not wait for it: a server may never answer, even
+    /// where it takes the size, which [`Event::DesktopResized`] then reports alone.
     pub fn request_desktop_size(
         &mut self,
         width: u16,
@@ -392,7 +394,6 @@ impl ClientSession {
             let dropped = (*dropping).min(received.len() - start);
             *dropping -= dropped;
             start += dropped;
-            let size = reader.framebuffer_size();
             let Some((framed, used)) = reader.next(&received[start..]).map_err(Error::Message)?
             else {
                 break;
@@ -414,25 +415,22 @@ impl ClientSession {
                 Framed::ExtendedDesktopSize {
                     width,
                     height,
+                    resized,
                     screens,
                     requested,
                 } => {
-                    self.desktop_size.keep_first_of(&screens);
-                    self.events
-                        .extend(self.desktop_size.event_for_first_rectangle());
-                    if (width, height) != size {
-                        self.events
-                            .push_back(Event::DesktopResized { width, height });
-                    }
-                    if !requested {
-                        continue;
-                    }
-                    Event::DesktopSizeAnswered(DesktopSizeAnswer::Done)
+                    self.desktop_size.receive(
+                        (width, height),
+                        resized,
+                        &screens,
+                        requested,
+                        &mut self.events,
+                    );
+                    continue;
                 }
                 Framed::DesktopSizeNotSet { status } => {
-                    self.events
-                        .extend(self.desktop_size.event_for_first_rectangle());
-                    Event::DesktopSizeAnswered(DesktopSizeAnswer::not_set(status))
+                    self.desktop_size.receive_not_set(status, &mut self.events);
+                    continue;
                 }
                 Framed::Cursor {
                     rect,

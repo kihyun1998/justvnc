@@ -47,9 +47,7 @@ fn rebuilds_a_moved_window_from_copyrect_as_a_full_update_shows_it() {
     session.request_update(true, whole);
     session.request_update(false, whole);
 
-    let transmit: Vec<u8> = std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect();
+    let transmit = common::drain_transmit(&mut session);
     // Version, security type and ClientInit take 14 bytes; SetEncodings follows.
     assert_eq!(
         common::without_set_encodings(&transmit, 14),

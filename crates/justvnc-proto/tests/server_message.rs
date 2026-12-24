@@ -154,12 +154,12 @@ fn frames_extended_desktop_size_only_when_it_was_offered() {
         ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_extended_desktop_size();
     let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default());
 
-    assert_eq!(
-        with.next(&update),
+    let framed = |resized| {
         Ok(Some((
             Framed::ExtendedDesktopSize {
                 width: 800,
                 height: 600,
+                resized,
                 screens: vec![Screen {
                     id: 0x6b8b_4567,
                     rect: Rect {
@@ -172,9 +172,12 @@ fn frames_extended_desktop_size_only_when_it_was_offered() {
                 }],
                 requested: false,
             },
-            36
+            36,
         )))
-    );
+    };
+    assert_eq!(with.next(&update), framed(true));
+    assert_eq!(with.next(&[]), Ok(Some((Framed::UpdateEnd, 0))));
+    assert_eq!(with.next(&update), framed(false), "the same size again");
     assert_eq!(
         without.next(&update),
         Err(MessageError::UnsupportedEncoding { encoding: -308 })

@@ -4,7 +4,7 @@ mod common;
 
 use std::io::Write;
 
-use common::{connected, drain_events};
+use common::{connected, drain_events, drain_transmit};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
@@ -96,12 +96,6 @@ fn sent_text(provide: &[u8]) -> Vec<u8> {
     text.to_vec()
 }
 
-fn transmit(session: &mut ClientSession) -> Vec<u8> {
-    std::iter::from_fn(|| session.poll_transmit())
-        .flatten()
-        .collect()
-}
-
 fn connected_with(max_cut_text_length: u32) -> ClientSession {
     connected(ClientConfig {
         limits: Limits {
@@ -115,7 +109,7 @@ fn connected_with(max_cut_text_length: u32) -> ClientSession {
 fn after_caps(caps: &[u8]) -> ClientSession {
     let mut session = connected_with(Limits::default().max_cut_text_length);
     session.receive(caps).unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
     drain_events(&mut session);
     session
 }
@@ -126,7 +120,7 @@ fn takes_korean_text_tigervnc_offers() {
     session
         .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
         .unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
 
     session
         .receive(&TIGERVNC[RECORDED_THROUGH_SERVER_INIT..])
@@ -140,7 +134,7 @@ fn takes_korean_text_tigervnc_offers() {
         ]
     );
     assert_eq!(
-        transmit(&mut session),
+        drain_transmit(&mut session),
         TIGERVNC_CLIENT[RECORDED_THROUGH_SET_ENCODINGS..]
     );
 }
@@ -163,7 +157,7 @@ fn takes_extended_messages_split_at_every_point() {
             "split at {at}"
         );
         assert_eq!(
-            transmit(&mut session),
+            drain_transmit(&mut session),
             TIGERVNC_CLIENT[RECORDED_THROUGH_SET_ENCODINGS..],
             "split at {at}"
         );
@@ -178,7 +172,10 @@ fn answers_every_caps_and_reports_utf8_once() {
         .receive(&[tigervnc_caps(), tigervnc_caps()].concat())
         .unwrap();
 
-    assert_eq!(transmit(&mut session), [own_caps(), own_caps()].concat());
+    assert_eq!(
+        drain_transmit(&mut session),
+        [own_caps(), own_caps()].concat()
+    );
     assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
 }
 
@@ -190,12 +187,15 @@ fn refuses_text_outside_latin1_until_the_server_takes_utf8() {
         session.send_cut_text("안녕"),
         Err(CutTextError::NotLatin1(NotLatin1 { character: '안' }))
     );
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
     session.receive(&tigervnc_caps()).unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
 
     assert_eq!(session.send_cut_text("안녕"), Ok(()));
-    assert_eq!(transmit(&mut session), message(CLIENT, NOTIFY | TEXT, &[]));
+    assert_eq!(
+        drain_transmit(&mut session),
+        message(CLIENT, NOTIFY | TEXT, &[])
+    );
 }
 
 #[test]
@@ -211,12 +211,12 @@ fn goes_on_in_latin1_with_a_server_that_does_not_take_text_provided() {
 
         session.receive(&caps).unwrap();
 
-        assert_eq!(transmit(&mut session), own_caps());
+        assert_eq!(drain_transmit(&mut session), own_caps());
         assert_eq!(drain_events(&mut session), []);
         assert!(session.send_cut_text("안녕").is_err());
         session.send_cut_text("caf\u{e9}").unwrap();
         assert_eq!(
-            transmit(&mut session),
+            drain_transmit(&mut session),
             [&[CLIENT, 0, 0, 0][..], &sized(b"caf\xe9")].concat()
         );
     }
@@ -227,7 +227,7 @@ fn provides_the_latest_text_each_time_it_is_requested() {
     let mut session = after_caps(&tigervnc_caps());
     session.send_cut_text("old").unwrap();
     session.send_cut_text("첫째\n둘째\r\n셋째\r").unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
 
     for _ in 0..2 {
         session
@@ -236,7 +236,7 @@ fn provides_the_latest_text_each_time_it_is_requested() {
 
         // rfbproto: lines end with CRLF, and a NUL follows the text. A lone CR ends no line.
         assert_eq!(
-            sent_text(&transmit(&mut session)),
+            sent_text(&drain_transmit(&mut session)),
             "첫째\r\n둘째\r\n셋째\r\0".as_bytes()
         );
     }
@@ -256,14 +256,14 @@ fn provides_text_that_does_not_compress() {
         let text = String::from_iter(&noise[..length]);
         let mut session = after_caps(&tigervnc_caps());
         session.send_cut_text(&text).unwrap();
-        transmit(&mut session);
+        drain_transmit(&mut session);
 
         session
             .receive(&message(SERVER, REQUEST | TEXT, &[]))
             .unwrap();
 
         assert_eq!(
-            sent_text(&transmit(&mut session)),
+            sent_text(&drain_transmit(&mut session)),
             format!("{text}\0").as_bytes()
         );
     }
@@ -273,14 +273,14 @@ fn provides_text_that_does_not_compress() {
 fn answers_requests_that_arrive_together_with_one_provide() {
     let mut session = after_caps(&tigervnc_caps());
     session.send_cut_text("text").unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
     let request = message(SERVER, REQUEST | TEXT, &[]);
 
     session.receive(&request.repeat(3)).unwrap();
 
-    assert_eq!(sent_text(&transmit(&mut session)), b"text\0");
+    assert_eq!(sent_text(&drain_transmit(&mut session)), b"text\0");
     session.receive(&request).unwrap();
-    assert_eq!(sent_text(&transmit(&mut session)), b"text\0");
+    assert_eq!(sent_text(&drain_transmit(&mut session)), b"text\0");
 }
 
 #[test]
@@ -290,20 +290,20 @@ fn does_not_answer_a_request_it_has_nothing_for() {
     session
         .receive(&message(SERVER, REQUEST | TEXT, &[]))
         .unwrap();
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
 
     session.send_cut_text("text").unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
     session
         .receive(&message(SERVER, REQUEST | HTML, &[]))
         .unwrap();
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
 }
 
 fn holds_text(session: &mut ClientSession) -> bool {
-    transmit(session);
+    drain_transmit(session);
     session.receive(&message(SERVER, PEEK, &[])).unwrap();
-    let answer = transmit(session);
+    let answer = drain_transmit(session);
     let holds = answer == message(CLIENT, NOTIFY | TEXT, &[]);
     assert!(
         holds || answer == message(CLIENT, NOTIFY, &[]),
@@ -342,7 +342,7 @@ fn drops_its_text_once_the_server_has_its_own() {
 fn keeps_its_text_when_the_server_announces_none() {
     let mut session = after_caps(&tigervnc_caps());
     session.send_cut_text("ours").unwrap();
-    transmit(&mut session);
+    drain_transmit(&mut session);
 
     session
         .receive(&message(SERVER, NOTIFY | HTML, &[]))
@@ -355,7 +355,7 @@ fn keeps_its_text_when_the_server_announces_none() {
         ))
         .unwrap();
 
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
     assert_eq!(drain_events(&mut session), []);
     assert!(holds_text(&mut session));
 }
@@ -382,7 +382,7 @@ fn sends_x11vnc_latin1_text_and_then_provides_it() {
 
     session.send_cut_text("caf\u{e9}\nline2").unwrap();
 
-    let sent = transmit(&mut session);
+    let sent = drain_transmit(&mut session);
     let latin1 = [&[CLIENT, 0, 0, 0][..], &sized(b"caf\xe9\nline2")].concat();
     assert_eq!(sent[..latin1.len()], latin1);
     assert_eq!(
@@ -402,7 +402,7 @@ fn refuses_latin1_text_x11vnc_would_disconnect_for() {
         Err(CutTextError::TooLong { max: 1 << 20 })
     );
 
-    assert_eq!(transmit(&mut session), []);
+    assert_eq!(drain_transmit(&mut session), []);
     session.receive(&[BELL]).unwrap();
     assert_eq!(drain_events(&mut session), [Event::Bell]);
 }
@@ -413,7 +413,10 @@ fn only_provides_x11vnc_text_latin1_cannot_hold() {
 
     session.send_cut_text("안녕").unwrap();
 
-    assert_eq!(sent_text(&transmit(&mut session)), "안녕\0".as_bytes());
+    assert_eq!(
+        sent_text(&drain_transmit(&mut session)),
+        "안녕\0".as_bytes()
+    );
 }
 
 #[test]
@@ -429,12 +432,18 @@ fn provides_unasked_only_up_to_the_size_the_server_gave() {
         Err(CutTextError::TooLong { max: 6 })
     );
 
-    assert_eq!(sent_text(&transmit(&mut takes_7)), "안녕\0".as_bytes());
-    assert_eq!(transmit(&mut takes_6), []);
+    assert_eq!(
+        sent_text(&drain_transmit(&mut takes_7)),
+        "안녕\0".as_bytes()
+    );
+    assert_eq!(drain_transmit(&mut takes_6), []);
     takes_6
         .receive(&message(SERVER, REQUEST | TEXT, &[]))
         .unwrap();
-    assert_eq!(sent_text(&transmit(&mut takes_6)), "안녕\0".as_bytes());
+    assert_eq!(
+        sent_text(&drain_transmit(&mut takes_6)),
+        "안녕\0".as_bytes()
+    );
 }
 
 #[test]
@@ -446,7 +455,7 @@ fn measures_each_form_of_latin1_text_against_the_size_the_server_gave() {
 
         let result = session.send_cut_text("\u{e9}\r\nb");
 
-        let sent = transmit(&mut session);
+        let sent = drain_transmit(&mut session);
         if size < 3 {
             assert_eq!(result, Err(CutTextError::TooLong { max: size }));
             assert_eq!(sent, []);
@@ -471,7 +480,10 @@ fn reads_the_text_size_whatever_other_formats_the_caps_list() {
 
     session.send_cut_text("안녕").unwrap();
 
-    assert_eq!(sent_text(&transmit(&mut session)), "안녕\0".as_bytes());
+    assert_eq!(
+        sent_text(&drain_transmit(&mut session)),
+        "안녕\0".as_bytes()
+    );
 }
 
 #[test]
