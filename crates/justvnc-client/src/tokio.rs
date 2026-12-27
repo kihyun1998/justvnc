@@ -31,16 +31,14 @@ pub enum ConnectError {
     Io(std::io::Error),
     /// The server closed the connection.
     Closed,
-    /// The server's name given to [`connect_tls`] is neither a DNS name nor an IP address. Nothing
-    /// was sent.
-    #[cfg(feature = "tls")]
+    /// The server's name is neither a DNS name nor an IP address. Nothing was sent. Only
+    /// `connect_tls` (feature `tls`) gives this.
     InvalidServerName,
-    /// The TLS handshake failed. No credential was sent.
-    #[cfg(feature = "tls")]
+    /// The TLS handshake failed. No credential was sent. Only `connect_tls` (feature `tls`) gives
+    /// this.
     Tls(std::io::Error),
     /// The server's certificate is not trusted, and the caller did not accept it. No credential was
-    /// sent.
-    #[cfg(feature = "tls")]
+    /// sent. Only `connect_tls` (feature `tls`) gives this.
     CertificateRefused,
 }
 
@@ -222,13 +220,10 @@ impl std::fmt::Display for ConnectError {
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
             Self::Closed => f.write_str("the server closed the connection"),
-            #[cfg(feature = "tls")]
             Self::InvalidServerName => {
                 f.write_str("the server's name is neither a DNS name nor an IP address")
             }
-            #[cfg(feature = "tls")]
             Self::Tls(_) => f.write_str("the TLS handshake failed"),
-            #[cfg(feature = "tls")]
             Self::CertificateRefused => {
                 f.write_str("the server's certificate is not trusted and was not accepted")
             }
@@ -278,9 +273,7 @@ impl std::error::Error for ConnectError {
             Self::Protocol(e) => e.source(),
             Self::Io(e) => e.source(),
             Self::Closed => None,
-            #[cfg(feature = "tls")]
             Self::Tls(e) => Some(e),
-            #[cfg(feature = "tls")]
             Self::InvalidServerName | Self::CertificateRefused => None,
         }
     }

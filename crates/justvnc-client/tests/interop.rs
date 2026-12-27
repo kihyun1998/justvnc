@@ -17,13 +17,17 @@ use justvnc_client::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+async fn server_at(variable: &str) -> TcpStream {
+    let addr = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
+    TcpStream::connect(addr).await.unwrap()
+}
+
 async fn connect_to_tigervnc() -> Connection<TcpStream> {
     connect_to_tigervnc_with(ClientConfig::default()).await
 }
 
 async fn connect_to_tigervnc_with(config: ClientConfig) -> Connection<TcpStream> {
-    let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
-    let stream = TcpStream::connect(addr).await.unwrap();
+    let stream = server_at("JUSTVNC_TIGERVNC_ADDR").await;
     connect(stream, config).await.unwrap()
 }
 
@@ -68,8 +72,7 @@ async fn next_matching<S: AsyncRead + AsyncWrite + Unpin>(
 #[tokio::test]
 #[ignore = "needs a running TigerVNC; set JUSTVNC_TIGERVNC_ADDR"]
 async fn connects_to_tigervnc_and_reports_its_desktop() {
-    let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let stream = server_at("JUSTVNC_TIGERVNC_ADDR").await;
 
     let connection = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -91,9 +94,7 @@ const TIGERVNC_PASSWORD: &str = "justvnc-secret";
 #[tokio::test]
 #[ignore = "needs a running TigerVNC with VNC_PASSWORD; set JUSTVNC_TIGERVNC_AUTH_ADDR"]
 async fn authenticates_to_tigervnc_with_a_password() {
-    let addr =
-        std::env::var("JUSTVNC_TIGERVNC_AUTH_ADDR").expect("JUSTVNC_TIGERVNC_AUTH_ADDR is not set");
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let stream = server_at("JUSTVNC_TIGERVNC_AUTH_ADDR").await;
     let config = ClientConfig {
         password: Some(TIGERVNC_PASSWORD.into()),
         ..ClientConfig::default()
@@ -116,8 +117,7 @@ fn retro_is_white(x: usize, y: usize) -> bool {
 #[tokio::test]
 #[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
 async fn captures_a_frame_from_tigervnc() {
-    let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let stream = server_at("JUSTVNC_TIGERVNC_ADDR").await;
 
     let frame = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut connection = connect(stream, ClientConfig::default()).await.unwrap();
@@ -495,24 +495,24 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
 }
 
 #[derive(Debug)]
-struct CountingStream {
+struct ObservedStream {
     stream: TcpStream,
     received: usize,
     /// What the client sent, readable also after the stream is gone.
     sent: Arc<Mutex<Vec<u8>>>,
 }
 
-impl CountingStream {
-    async fn connect(addr: String) -> Self {
+impl ObservedStream {
+    fn new(stream: TcpStream) -> Self {
         Self {
-            stream: TcpStream::connect(addr).await.unwrap(),
+            stream,
             received: 0,
             sent: Arc::default(),
         }
     }
 }
 
-impl AsyncRead for CountingStream {
+impl AsyncRead for ObservedStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -525,7 +525,7 @@ impl AsyncRead for CountingStream {
     }
 }
 
-impl AsyncWrite for CountingStream {
+impl AsyncWrite for ObservedStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -550,8 +550,7 @@ impl AsyncWrite for CountingStream {
 #[tokio::test]
 #[ignore = "needs a running TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR"]
 async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
-    let addr = std::env::var("JUSTVNC_TIGERVNC_ADDR").expect("JUSTVNC_TIGERVNC_ADDR is not set");
-    let stream = CountingStream::connect(addr).await;
+    let stream = ObservedStream::new(server_at("JUSTVNC_TIGERVNC_ADDR").await);
     let config = ClientConfig {
         encodings: vec![Encoding::Zrle],
         cursor: false,
@@ -599,19 +598,14 @@ mod tls {
         }
     }
 
-    async fn server_at(variable: &str) -> CountingStream {
-        let addr = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
-        CountingStream::connect(addr).await
-    }
-
     struct Attempt {
-        result: Result<Connection<MaybeTls<CountingStream>>, ConnectError>,
+        result: Result<Connection<MaybeTls<ObservedStream>>, ConnectError>,
         sent: Vec<u8>,
     }
 
     /// Connects to the server `variable` names, taking its certificate or not.
     async fn attempt(variable: &str, config: ClientConfig, accept: bool) -> Attempt {
-        let stream = server_at(variable).await;
+        let stream = ObservedStream::new(server_at(variable).await);
         let sent = stream.sent.clone();
         let answer = |_: UntrustedCertificate| async move { accept };
         let attempt = connect_tls(stream, "127.0.0.1", config, answer);
@@ -678,7 +672,7 @@ mod tls {
     #[ignore = "needs a running TigerVNC with TLS_USER; set JUSTVNC_TIGERVNC_TLS_ADDR"]
     async fn sends_no_credential_where_the_question_gets_no_answer() {
         let config = config(Some(TIGERVNC_USER), Some(TIGERVNC_PASSWORD));
-        let stream = server_at("JUSTVNC_TIGERVNC_TLS_ADDR").await;
+        let stream = ObservedStream::new(server_at("JUSTVNC_TIGERVNC_TLS_ADDR").await);
         let sent = stream.sent.clone();
         let (asked_tx, asked) = tokio::sync::oneshot::channel();
         let ask = |_| async move {

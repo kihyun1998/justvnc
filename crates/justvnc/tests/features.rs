@@ -56,13 +56,13 @@ fn frames_turns_on_the_exporter() {
 }
 
 #[cfg(all(feature = "client", feature = "tls"))]
-#[test]
-fn tls_reaches_the_client_roles_tokio_driver() {
-    use justvnc::client::tokio::ConnectError;
+#[tokio::test]
+async fn tls_reaches_the_client_roles_tokio_driver() {
+    use justvnc::client::ClientConfig;
+    use justvnc::client::tokio::{ConnectError, connect_tls};
 
-    assert!(
-        ConnectError::CertificateRefused
-            .to_string()
-            .contains("certificate")
-    );
+    let refuse = |_| async { false };
+    let result = connect_tls(tokio::io::empty(), "", ClientConfig::default(), refuse).await;
+
+    assert!(matches!(result, Err(ConnectError::InvalidServerName)));
 }

@@ -90,6 +90,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Your function does not see every certificate. One that the operating system trusts for the server's name is accepted without it, so a stored fingerprint is not compared there. One of X.509 version 1 ends the connection with an error, because the TLS library takes only version 3.
+
 No credential is sent before the certificate is accepted. By default (`Encryption::Prefer`) a server without a certificate is still logged in to, unencrypted, and `is_encrypted` says so. TigerVNC's default settings are such a server: its encryption is anonymous, which this crate does not support. `Encryption::Require` makes that an error instead.
 
 ## Server

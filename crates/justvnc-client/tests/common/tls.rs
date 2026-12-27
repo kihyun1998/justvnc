@@ -75,13 +75,11 @@ pub fn certificate_authority() -> CertifiedIssuer<'static, KeyPair> {
 /// X509None.
 const UP_TO_TLS: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-vencrypt-x509vnc.server.bin");
 
-/// Plays TigerVNC up to its go-ahead for TLS. Returns the subtype the client chose.
-pub async fn up_to_tls(server: &mut DuplexStream) -> u32 {
+/// Plays TigerVNC up to its go-ahead for TLS.
+pub async fn up_to_tls(server: &mut DuplexStream) {
     server.write_all(UP_TO_TLS).await.unwrap();
     // The version, security type 19 and VeNCrypt's version 0.2, and then the subtype.
-    let mut sent = [0; 12 + 1 + 2 + 4];
-    server.read_exact(&mut sent).await.unwrap();
-    u32::from_be_bytes(*sent.last_chunk().unwrap())
+    server.read_exact(&mut [0; 12 + 1 + 2 + 4]).await.unwrap();
 }
 
 /// Plays TigerVNC up to and through the TLS handshake.

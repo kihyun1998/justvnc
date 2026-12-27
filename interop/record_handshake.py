@@ -88,9 +88,10 @@ def main():
                 read(u32())
                 return
             offered = read(count)
-            usable = [t for t in offered if t == 1 or (t == 2 and a.password is not None)]
             if a.vencrypt is not None:
                 usable = [t for t in offered if t == VENCRYPT]
+            else:
+                usable = [t for t in offered if t == 1 or (t == 2 and a.password is not None)]
             if not usable:
                 return
             chosen = usable[0]

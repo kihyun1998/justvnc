@@ -343,7 +343,6 @@ fn goes_into_a_boxed_error_with_the_question_mark() {
     );
 }
 
-#[cfg(feature = "tls")]
 #[test]
 fn says_what_went_wrong_with_tls() {
     let why = std::io::Error::other("received fatal alert: HandshakeFailure");

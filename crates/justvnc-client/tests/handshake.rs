@@ -1,8 +1,8 @@
 mod common;
 
-use common::drain_transmit;
+use common::{VERSION_3_8, drain_transmit, receive};
 use justvnc_client::{
-    ClientConfig, ClientSession, Encoding, Error, Event, HandshakeError, Limits, PixelFormat,
+    ClientConfig, ClientSession, Encoding, Event, HandshakeError, Limits, PixelFormat,
 };
 
 const TIGERVNC_NONE: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
@@ -24,14 +24,6 @@ const SET_ENCODINGS: &[u8] = &[
     0xff, 0xfe, 0xc6, 0xff, 0xff, 0xff, 0x11, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 16, 0, 0, 0, 0,
     0xff, 0xff, 0xff, 0xe8,
 ];
-
-/// Feeds `data`, expecting any error to come from the handshake.
-fn receive(session: &mut ClientSession, data: &[u8]) -> Result<(), HandshakeError> {
-    session.receive(data).map_err(|e| match e {
-        Error::Handshake(e) => e,
-        other => panic!("expected a handshake error, got {other:?}"),
-    })
-}
 
 #[test]
 fn completes_a_3_8_none_handshake_with_tigervnc() {
@@ -196,13 +188,11 @@ fn reports_the_reason_when_tightvnc_refuses_the_connection() {
     assert!(session.poll_event().is_none());
 }
 
-const SERVER_VERSION_3_8: &[u8] = b"RFB 003.008\n";
-
 #[test]
 fn asks_for_a_password_when_the_server_offers_only_vnc_authentication() {
     let mut session = ClientSession::new(ClientConfig::default());
 
-    let result = receive(&mut session, &[SERVER_VERSION_3_8, &[1, 2]].concat());
+    let result = receive(&mut session, &[VERSION_3_8, &[1, 2]].concat());
 
     assert_eq!(result, Err(HandshakeError::PasswordRequired));
     assert_eq!(
@@ -217,7 +207,7 @@ fn refuses_when_the_server_offers_no_security_type_it_accepts() {
     let mut session = ClientSession::new(with_password("justvnc-secret"));
 
     // Two security types offered: 16 (Tight) and 19 (VeNCrypt).
-    let result = receive(&mut session, &[SERVER_VERSION_3_8, &[2, 16, 19]].concat());
+    let result = receive(&mut session, &[VERSION_3_8, &[2, 16, 19]].concat());
 
     assert_eq!(
         result,
@@ -236,7 +226,7 @@ fn refuses_when_the_server_offers_no_security_type_it_accepts() {
 fn reports_the_reason_when_security_fails() {
     let mut session = ClientSession::new(ClientConfig::default());
 
-    let mut bytes = [SERVER_VERSION_3_8, &[1, 1], &[0, 0, 0, 1], &[0, 0, 0, 6]].concat();
+    let mut bytes = [VERSION_3_8, &[1, 1], &[0, 0, 0, 1], &[0, 0, 0, 6]].concat();
     bytes.extend_from_slice(b"denied");
     let result = receive(&mut session, &bytes);
 
@@ -289,7 +279,7 @@ fn rejects_a_failure_reason_longer_than_the_limit_before_it_arrives() {
 
     let result = receive(
         &mut session,
-        &[SERVER_VERSION_3_8, &[0], &u32::MAX.to_be_bytes()].concat(),
+        &[VERSION_3_8, &[0], &u32::MAX.to_be_bytes()].concat(),
     );
 
     assert_eq!(
@@ -479,7 +469,7 @@ fn picks_the_first_usable_security_type_in_the_servers_order() {
         let mut session = ClientSession::new(with_password("justvnc-secret"));
 
         session
-            .receive(&[SERVER_VERSION_3_8, &[2], &offered].concat())
+            .receive(&[VERSION_3_8, &[2], &offered].concat())
             .unwrap();
 
         assert_eq!(

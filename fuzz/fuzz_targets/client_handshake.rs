@@ -33,16 +33,13 @@ fn run(flags: u8, before_tls: &[u8], rest: &[u8], size: usize) -> Outcome {
     }
     let mut transmit = Vec::new();
     let mut result = Ok(None);
-    for part in [before_tls, rest] {
+    'server_bytes: for part in [before_tls, rest] {
         for chunk in part.chunks(size) {
             result = handshake.receive(chunk);
             transmit.extend(handshake.take_transmit());
             if !matches!(result, Ok(None)) {
-                break;
+                break 'server_bytes;
             }
-        }
-        if !matches!(result, Ok(None)) {
-            break;
         }
         handshake.tls_started();
         transmit.extend(handshake.take_transmit());

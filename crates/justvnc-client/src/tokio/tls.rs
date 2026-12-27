@@ -49,6 +49,11 @@ enum Transport<S> {
 /// credential is sent before that, and there is no time limit on the answer: dropping the future
 /// ends the connection.
 ///
+/// `accept_untrusted` is not asked about every certificate. One that the operating system trusts
+/// for `server_name` is accepted without it, so a stored fingerprint is not compared there. One of
+/// X.509 version 1 fails with [`ConnectError::Tls`], no credential sent, because rustls-webpki,
+/// which checks that the server holds the certificate's key, takes only version 3.
+///
 /// Nothing is remembered between connections. A program that accepts a certificate should keep its
 /// fingerprint with the server's name, compare it the next time, and treat a changed one as a
 /// warning: somebody may be sitting between it and the server.
@@ -78,7 +83,7 @@ where
     async move {
         let server_name = server_name.map_err(|_| ConnectError::InvalidServerName)?;
         let mut stream = stream;
-        let mut session = ClientSession::new(config).with_tls();
+        let mut session = ClientSession::with_tls(config);
         let mut buf = vec![0; READ_BUFFER];
         let stream = match next_event(&mut stream, &mut session, &mut buf).await? {
             Event::StartTls => {

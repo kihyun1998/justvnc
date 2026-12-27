@@ -132,9 +132,9 @@ impl Default for ClientConfig {
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The server waits for TLS. Comes only in a session made `with_tls`, before
-    /// [`Event::Connected`]. The host sends what [`ClientSession::poll_transmit`] still has, does
-    /// the TLS handshake over the same stream, judges the server's certificate, and calls
+    /// The server waits for TLS. Comes only in a session made by [`ClientSession::with_tls`],
+    /// before [`Event::Connected`]. The host sends what [`ClientSession::poll_transmit`] still
+    /// has, does the TLS handshake over the same stream, judges the server's certificate, and calls
     /// [`ClientSession::tls_started`]. No credential has been sent yet: a host that does not trust
     /// the certificate closes the connection instead.
     StartTls,
@@ -249,6 +249,16 @@ enum Phase {
 
 impl ClientSession {
     pub fn new(config: ClientConfig) -> Self {
+        Self::start(config, false)
+    }
+
+    /// A session that may choose VeNCrypt with a certificate, for a host that can do TLS: one that
+    /// answers [`Event::StartTls`].
+    pub fn with_tls(config: ClientConfig) -> Self {
+        Self::start(config, true)
+    }
+
+    fn start(config: ClientConfig, tls: bool) -> Self {
         let encodings = encodings(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
         if let Some(username) = config.username {
@@ -256,6 +266,9 @@ impl ClientSession {
         }
         if config.encryption == Encryption::Require {
             handshake = handshake.requiring_encryption();
+        }
+        if tls {
+            handshake = handshake.with_tls();
         }
         Self {
             phase: Phase::Handshake(handshake),
@@ -269,16 +282,6 @@ impl ClientSession {
             encrypted: false,
             failed: None,
         }
-    }
-
-    /// Lets the session choose VeNCrypt with a certificate, for a host that can do TLS: one that
-    /// answers [`Event::StartTls`]. Call it before the first `receive`: it comes too
-    /// late once the security type is chosen, and does nothing after the handshake.
-    pub fn with_tls(mut self) -> Self {
-        if let Phase::Handshake(handshake) = self.phase {
-            self.phase = Phase::Handshake(handshake.with_tls());
-        }
-        self
     }
 
     /// The host has TLS up and trusts the server's certificate: from now on the session takes

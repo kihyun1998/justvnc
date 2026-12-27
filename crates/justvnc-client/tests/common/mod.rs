@@ -4,7 +4,9 @@
 #[cfg(feature = "tls")]
 pub mod tls;
 
-use justvnc_client::{ClientConfig, ClientSession, Event};
+use justvnc_client::{ClientConfig, ClientSession, Error, Event, HandshakeError};
+
+pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 
 /// What TigerVNC sent up to the end of ServerInit: a 48x24 desktop, 32 bits per pixel,
 /// little-endian, red, green and blue at shifts 16, 8 and 0.
@@ -19,6 +21,14 @@ pub fn connected(config: ClientConfig) -> ClientSession {
     drain_transmit(&mut session);
     drain_events(&mut session);
     session
+}
+
+/// Feeds `data`, expecting any error to come from the handshake.
+pub fn receive(session: &mut ClientSession, data: &[u8]) -> Result<(), HandshakeError> {
+    session.receive(data).map_err(|e| match e {
+        Error::Handshake(e) => e,
+        other => panic!("expected a handshake error, got {other:?}"),
+    })
 }
 
 pub fn drain_events(session: &mut ClientSession) -> Vec<Event> {
