@@ -35,6 +35,13 @@ const RGB565: PixelFormat = PixelFormat {
     blue_shift: 0,
 };
 
+fn big_endian(format: PixelFormat) -> PixelFormat {
+    PixelFormat {
+        big_endian: true,
+        ..format
+    }
+}
+
 fn rect(width: u16, height: u16) -> Rect {
     Rect {
         x: 0,
@@ -165,6 +172,67 @@ fn undoes_the_gradient_filter_on_16_bit_pixels() {
 }
 
 #[test]
+fn undoes_the_gradient_filter_on_big_endian_16_bit_pixels() {
+    // The rectangle of the little-endian test, each pixel's two bytes swapped.
+    let data = [0x40, 2, 0x52, 0x85, 0xf0, 0xa2];
+
+    let pixels = decode(&mut Decoder::new(), rect(2, 1), &data, &big_endian(RGB565)).unwrap();
+
+    assert_eq!(pixels, [0x52, 0x85, 0x43, 0x27]);
+}
+
+#[test]
+fn undoes_the_gradient_filter_on_32_bit_pixels() {
+    // A 2x2 rectangle: 0a14fa 080504 / 0c0aff 091000. Differences, modulo 256:
+    // top left from 0; top right from its left; bottom left from above; bottom right from
+    // left + above - above-left = (0a, -5 clamped to 0, 09).
+    let differences = [
+        0x0a, 0x14, 0xfa, 0xfe, 0xf1, 0x0a, 0x02, 0xf6, 0x05, 0xff, 0x10, 0xf7,
+    ];
+    let data = [&[0x40, 2][..], &Stream::new().next(&differences)].concat();
+
+    let little = decode(&mut Decoder::new(), rect(2, 2), &data, &xrgb(false)).unwrap();
+    let big = decode(&mut Decoder::new(), rect(2, 2), &data, &xrgb(true)).unwrap();
+
+    assert_eq!(
+        little,
+        [
+            0xfa, 0x14, 0x0a, 0, 0x04, 0x05, 0x08, 0, 0xff, 0x0a, 0x0c, 0, 0x00, 0x10, 0x09, 0
+        ]
+    );
+    assert_eq!(
+        big,
+        [
+            0, 0x0a, 0x14, 0xfa, 0, 0x08, 0x05, 0x04, 0, 0x0c, 0x0a, 0xff, 0, 0x09, 0x10, 0x00
+        ]
+    );
+}
+
+#[test]
+fn copies_16_bit_pixels_as_they_were_sent() {
+    // Basic, stream 0, copy filter; 4 bytes, so not compressed.
+    let data = [0x00, 0x85, 0x52, 0x27, 0x43];
+
+    for format in [RGB565, big_endian(RGB565)] {
+        let pixels = decode(&mut Decoder::new(), rect(2, 1), &data, &format).unwrap();
+
+        assert_eq!(pixels, [0x85, 0x52, 0x27, 0x43], "{format:?}");
+    }
+}
+
+#[test]
+fn copies_tpixels_into_32_bit_pixels() {
+    // Basic, stream 0, copy filter; 6 bytes, so not compressed.
+    let data = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+    let little = decode(&mut Decoder::new(), rect(2, 1), &data, &xrgb(false)).unwrap();
+    let big = decode(&mut Decoder::new(), rect(2, 1), &data, &xrgb(true)).unwrap();
+
+    assert_eq!(little, [0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0]);
+    assert_eq!(big, [0, 0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66]);
+}
+
+#[test]
 fn reads_a_two_colour_palette_one_bit_per_pixel_with_padded_rows() {
     // Basic with filter-id (0x40), palette (1), 2 colours (1), A = 0a0a0a, B = 0b0b0b, then
     // 3x2 pixels as bits: row 0 = A B B -> 011_00000, row 1 = B A A -> 100_00000 (2 bytes, raw).
@@ -278,6 +346,33 @@ fn decodes_a_recorded_jpeg_the_size_of_its_rectangle() {
     );
 
     assert_eq!(pixels.map(|p| p.len()), Ok(256 * 64 * 4));
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn converts_jpeg_pixels_to_the_sessions_format() {
+    // Red, green and blue as libjpeg decodes them (tigervnc-3.8-none-tight-jpeg.libjpeg.bin),
+    // at four places where zune-jpeg's rounding gives the same: (1, 0) 10 2f 2a,
+    // (100, 1) 92 03 9b, (130, 40) 63 4f c8, (254, 63) f8 01 00. In rgb565 each is rounded to
+    // the nearest: 92 * 31 / 255 = 17.7 -> 18, 03 * 63 / 255 = 0.7 -> 1, 9b * 31 / 255 = 18.8
+    // -> 19, so 0x9033.
+    let places = [1, 256 + 100, 40 * 256 + 130, 63 * 256 + 254];
+    let wide = [0x0010_2f2a_u32, 0x0092_039b, 0x0063_4fc8, 0x00f8_0100];
+    let narrow = [0x1185_u16, 0x9033, 0x6298, 0xf000];
+    let data = jpeg_rect(&recorded_jpeg());
+    let at_places = |format: PixelFormat| {
+        let pixels = decode(&mut Decoder::new(), rect(256, 64), &data, &format).unwrap();
+        let bytes = format.bytes_per_pixel();
+        places.map(|i| pixels[i * bytes..][..bytes].to_vec())
+    };
+
+    assert_eq!(at_places(xrgb(false)), wide.map(|p| p.to_le_bytes()));
+    assert_eq!(at_places(xrgb(true)), wide.map(|p| p.to_be_bytes()));
+    assert_eq!(at_places(RGB565), narrow.map(|p| p.to_le_bytes()));
+    assert_eq!(
+        at_places(big_endian(RGB565)),
+        narrow.map(|p| p.to_be_bytes())
+    );
 }
 
 #[test]

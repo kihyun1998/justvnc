@@ -55,6 +55,19 @@ So a host that wants Raw pixels from TigerVNC, to spend bandwidth instead of CPU
 - **Colour-mapped formats** are refused (`UnsupportedPixelFormat`), whether configured or the server's own. They need SetColourMapEntries, which is not handled.
 - **Invalid formats** are refused the same way. `PixelFormat::is_valid` holds rfbproto's rules: 8, 16 or 32 bits per pixel, depth no larger, each max one less than a power of two, and each colour inside the pixel once shifted. The last is not spelled out in rfbproto; it follows from "shift right by red-shift, AND with red-max". A server's ServerInit is untrusted, and the `client_session` fuzz target found that a blue-shift of 38 in a 32-bit pixel made Tight's TPIXEL conversion panic on shift overflow (`fuzz-tight-blue-shift-38.server.bin`). `Decoder::decode` checks the same rule, so a caller who uses the decoder without the session gets `Unsupported` instead of a panic. Depth is not checked against the sum of the max bits, since rfbproto notes servers that send depth equal to bits-per-pixel.
 
+## Converting Tight's pixels
+
+The JPEG path and the copy and gradient filters write their pixels into one buffer, reserved for the pixels already decoded. With a `Vec` for each pixel, as before #48, converting took longer than inflating the data or decoding the JPEG. Milliseconds for 1024x768 pixels, before and after, zlib included. Copy and gradient read a synthetic smooth ramp with two bits of noise, and the palette 64 colours taken from it, all compressed at level 1. Other content inflates in another time, so it gives other figures:
+
+| | 32 bpp little-endian | 32 bpp big-endian | 16 bpp little-endian | 16 bpp big-endian |
+|---|---|---|---|---|
+| JPEG (48 times a recorded 256x64) | 87.0, 21.5 | 93.6, 21.5 | 79.8, 21.1 | 75.0, 19.0 |
+| copy | 85.0, 20.2 | 90.6, 18.1 | 62.5, 11.9 | 73.8, 10.9 |
+| gradient | 98.6, 32.2 | 100.2, 31.0 | 83.9, 31.4 | 91.3, 30.0 |
+| 64-colour palette, not changed | 11.0, 11.2 | 9.7, 10.7 | 11.5, 9.2 | 10.3, 8.9 |
+
+Release build, Windows 11, 2026-12-28. The two builds ran in turn, five times each; a figure is the median of the five runs, each itself a median of 11. Other work was on the machine, and a path's slowest run took up to a little over twice its fastest, so the figures compare only with each other. The palette filter and ZRLE's raw tiles make no allocation for each pixel. The pixels were equal by hash in all four formats.
+
 ## The cursor
 
 A server draws the pointer into the framebuffer, where it trails behind the mouse by a round trip and an update, until the client says it draws the cursor itself. The session offers two pseudo-encodings for that (rfbproto), and both end in the same `Event::Cursor`: an image with its hotspot, or no cursor. On by default is the maintainer's call (#19). A host that does not draw a cursor, such as one that saves the screen, turns `ClientConfig::cursor` off, or the pointer is missing from its picture.

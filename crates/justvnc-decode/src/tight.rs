@@ -63,10 +63,7 @@ impl TightDecoder {
         match filter {
             FILTER_COPY => {
                 let raw = self.filtered(&mut reader, stream, count * pixels.len)?;
-                Ok(raw
-                    .chunks_exact(pixels.len)
-                    .flat_map(|p| pixels.read(p))
-                    .collect())
+                Ok(pixels.read(&raw))
             }
             FILTER_PALETTE => {
                 let colours = usize::from(reader.byte()?) + 1;
@@ -200,12 +197,7 @@ fn jpeg(reader: &mut Reader, rect: Rect, format: &PixelFormat) -> Result<Vec<u8>
         len: 3,
         format: *format,
     };
-    Ok(rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .flat_map(|p| pixels.rgb_to_pixel(p))
-        .collect())
+    Ok(pixels.rgb_to_pixels(&rgb))
 }
 
 struct Reader<'a> {
@@ -247,28 +239,32 @@ impl TPixels {
         self.len == 3
     }
 
-    /// The pixel, in the session's format, for the TPIXEL at the start of `bytes`.
+    /// The pixels, in the session's format, for the TPIXELs in `bytes`.
     fn read(&self, bytes: &[u8]) -> Vec<u8> {
         if !self.rgb() {
-            return bytes[..self.len].to_vec();
+            return bytes.to_vec();
         }
         let f = &self.format;
-        let value = u32::from(bytes[0]) << f.red_shift
-            | u32::from(bytes[1]) << f.green_shift
-            | u32::from(bytes[2]) << f.blue_shift;
-        encode(value, f)
+        let values = bytes.as_chunks::<3>().0.iter().map(|rgb| {
+            u32::from(rgb[0]) << f.red_shift
+                | u32::from(rgb[1]) << f.green_shift
+                | u32::from(rgb[2]) << f.blue_shift
+        });
+        encode(values, f)
     }
 
-    /// The pixel, in the session's format, for 8-bit red, green and blue, each scaled to the
+    /// The pixels, in the session's format, for 8-bit red, green and blue, each scaled to the
     /// format's range.
     #[cfg(feature = "jpeg")]
-    fn rgb_to_pixel(&self, rgb: &[u8; 3]) -> Vec<u8> {
+    fn rgb_to_pixels(&self, bytes: &[u8]) -> Vec<u8> {
         let f = &self.format;
         let scale = |v: u8, max: u16| (u32::from(v) * u32::from(max) + 127) / 255;
-        let value = scale(rgb[0], f.red_max) << f.red_shift
-            | scale(rgb[1], f.green_max) << f.green_shift
-            | scale(rgb[2], f.blue_max) << f.blue_shift;
-        encode(value, f)
+        let values = bytes.as_chunks::<3>().0.iter().map(|rgb| {
+            scale(rgb[0], f.red_max) << f.red_shift
+                | scale(rgb[1], f.green_max) << f.green_shift
+                | scale(rgb[2], f.blue_max) << f.blue_shift
+        });
+        encode(values, f)
     }
 
     /// Undoes the gradient filter on `raw` (one TPIXEL per pixel, `width` pixels per row): each
@@ -306,27 +302,23 @@ impl TPixels {
                 });
             }
         }
-        values
+        let values = values
             .iter()
-            .flat_map(|v| {
-                let value = (0..3).fold(0, |acc, c| acc | v[c] << shifts[c]);
-                encode(value, f)
-            })
-            .collect()
+            .map(|v| (0..3).fold(0, |acc, c| acc | v[c] << shifts[c]));
+        encode(values, f)
     }
 }
 
-/// A pixel value as its wire bytes in `format`.
-fn encode(value: u32, format: &PixelFormat) -> Vec<u8> {
+/// Pixel values as their wire bytes in `format`.
+fn encode(values: impl ExactSizeIterator<Item = u32>, format: &PixelFormat) -> Vec<u8> {
     let bytes = format.bytes_per_pixel();
-    let all = if format.big_endian {
-        value.to_be_bytes()
-    } else {
-        value.to_le_bytes()
-    };
-    if format.big_endian {
-        all[4 - bytes..].to_vec()
-    } else {
-        all[..bytes].to_vec()
+    let mut out = Vec::with_capacity(values.len() * bytes);
+    for value in values {
+        if format.big_endian {
+            out.extend_from_slice(&value.to_be_bytes()[4 - bytes..]);
+        } else {
+            out.extend_from_slice(&value.to_le_bytes()[..bytes]);
+        }
     }
+    out
 }
