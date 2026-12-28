@@ -42,7 +42,29 @@ def write_vencrypt_handshake(fixture, name):
     for chunk in (0, 7):
         for encryption in (0, 8):
             write("client_handshake", f"{name}-{chunk}-{encryption}",
-                  bytes([credentials | 4 | encryption, chunk, len(before_tls)]) + before_tls + rest)
+                  struct.pack(">BBH", credentials | 4 | encryption, chunk, len(before_tls))
+                  + before_tls + rest)
+
+
+def write_rsa_aes_handshakes():
+    """RSA-AES logins to a server that the target plays from its key on, and raw bytes there."""
+    init = (FIXTURES / "tigervnc-3.8-none-retro-update.server.bin").read_bytes()[18:54]
+    # Any odd number of 1024 bits is taken for a modulus.
+    key = struct.pack(">I", 1024) + b"\xc1" * 128 + (65537).to_bytes(128, "big")
+    refused = b"\0\0\0\1\0\0\0\2no"
+    for security_type in (5, 129, 6, 130):
+        clear = b"RFB 003.008\n\x02\x02" + bytes([security_type]) + key
+        for asks in (1, 2):
+            for end, result in (("init", b"\0\0\0\0" + init), ("refused", refused)):
+                contents = bytes([1, asks, len(result)]) + result
+                for chunk in (0, 7):
+                    for encryption in (0, 8):
+                        write("client_handshake",
+                              f"rsa-aes-{security_type}-{asks}-{end}-{chunk}-{encryption}",
+                              struct.pack(">BBH", 1 | 2 | 16 | 32 | encryption, chunk, len(clear))
+                              + clear + contents)
+        write("client_handshake", f"rsa-aes-{security_type}-raw",
+              struct.pack(">BBH", 1 | 16, 0, len(clear)) + clear + b"\1\0" + b"\x5a" * 400)
 
 
 def main():
@@ -76,6 +98,8 @@ def main():
                       bytes([16, chunk]) + b[:end] + LIBVNCSERVER_CAPS + ASKS)
                 write("client_session", f"{name}-{chunk}-small-size",
                       bytes([16, chunk]) + b[:end] + SMALL_SIZE_CAPS + ASKS)
+
+    write_rsa_aes_handshakes()
 
     for fixture in sorted(FIXTURES.glob("*.client.bin")):
         b = fixture.read_bytes()

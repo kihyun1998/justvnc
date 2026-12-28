@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use common::in_time;
 use common::tls::{Identity, serve_tls, serve_tls_version, up_to_tls};
-use justvnc_client::tokio::{ConnectError, UntrustedCertificate, connect, connect_tls};
+use justvnc_client::tokio::{ConnectError, UntrustedIdentity, connect, connect_tls};
 use justvnc_client::{ClientConfig, Encryption, Error, HandshakeError, Rect};
 use rustls::version::{TLS12, TLS13};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -36,15 +37,8 @@ fn with_user() -> ClientConfig {
     }
 }
 
-/// Gives up where client and server wait for each other, so that a mistake fails instead of hanging.
-async fn in_time<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), work)
-        .await
-        .expect("client and server wait for each other")
-}
-
-async fn never_asked(certificate: UntrustedCertificate) -> bool {
-    panic!("asked about {certificate:?}");
+async fn never_asked(identity: UntrustedIdentity) -> bool {
+    panic!("asked about {identity:?}");
 }
 
 #[tokio::test]
@@ -71,9 +65,12 @@ async fn logs_in_over_tls_once_the_caller_accepts_the_certificate() {
         assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 8, 0, 4]);
     };
     let client = async {
-        let accept = |untrusted: UntrustedCertificate| {
+        let accept = |identity: UntrustedIdentity| {
             asked.fetch_add(1, Ordering::Relaxed);
             async move {
+                let UntrustedIdentity::Certificate(untrusted) = identity else {
+                    panic!("asked about {identity:?}");
+                };
                 assert_eq!(untrusted.der, certificate.as_ref());
                 assert_eq!(untrusted.sha256, digest.as_ref());
                 assert_ne!(untrusted.reason, "");

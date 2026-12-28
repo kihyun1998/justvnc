@@ -1,9 +1,18 @@
 //! The client role's side of the handshake.
 
+#[cfg(feature = "rsa-aes")]
+mod rsa_aes;
+
+#[cfg(feature = "rsa-aes")]
+pub use rsa::rand_core;
+#[cfg(feature = "rsa-aes")]
+pub use rsa_aes::ClientKey;
+
 use crate::vencrypt::{self, X509};
 use crate::vnc_auth::{self, CHALLENGE_LEN};
 use crate::{
-    DesktopName, HandshakeError, Limits, Password, PixelFormat, ProtocolVersion, ServerInit,
+    Channel, DesktopName, HandshakeError, Limits, Password, PixelFormat, ProtocolVersion,
+    ServerInit,
 };
 
 const SECURITY_INVALID: u8 = 0;
@@ -18,16 +27,19 @@ pub struct ClientHandshake {
     password: Option<Password>,
     username: Option<String>,
     tls: bool,
+    #[cfg(feature = "rsa-aes")]
+    server_keys: bool,
     encryption_required: bool,
     encrypted: bool,
     limits: Limits,
     version: ProtocolVersion,
     state: State,
+    channel: Channel,
     received: Vec<u8>,
     transmit: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum State {
     Version,
     SecurityTypes,
@@ -36,6 +48,8 @@ enum State {
     VeNCryptSubtypes,
     VeNCryptSubtypeAnswer(X509),
     StartTls(X509),
+    #[cfg(feature = "rsa-aes")]
+    RsaAes(Box<rsa_aes::Login>),
     VncAuthChallenge,
     SecurityResult,
     ServerInit,
@@ -49,11 +63,14 @@ impl ClientHandshake {
             password,
             username: None,
             tls: false,
+            #[cfg(feature = "rsa-aes")]
+            server_keys: false,
             encryption_required: false,
             encrypted: false,
             limits,
             version: ProtocolVersion::V3_8,
             state: State::Version,
+            channel: Channel::default(),
             received: Vec::new(),
             transmit: Vec::new(),
         }
@@ -66,7 +83,8 @@ impl ClientHandshake {
         self
     }
 
-    /// The user name for the logins that take one (VeNCrypt's X509Plain).
+    /// The user name for the logins that take one (VeNCrypt's X509Plain, and RSA-AES where the server
+    /// asks for one).
     pub fn with_username(mut self, username: impl Into<String>) -> Self {
         self.username = Some(username.into());
         self
@@ -81,7 +99,7 @@ impl ClientHandshake {
 
     /// Feeds bytes from the server. Returns the ServerInit once the handshake completes.
     pub fn receive(&mut self, data: &[u8]) -> Result<Option<ServerInit>, HandshakeError> {
-        self.received.extend_from_slice(data);
+        self.channel.receive(data);
         loop {
             let step = match self.state {
                 State::Version => self.read_version()?,
@@ -92,21 +110,26 @@ impl ClientHandshake {
                 State::VeNCryptSubtypeAnswer(subtype) => {
                     self.read_vencrypt_subtype_answer(subtype)?
                 }
-                State::StartTls(_) if self.received.is_empty() => return Ok(None),
+                State::StartTls(_) if self.received.is_empty() => None,
                 State::StartTls(_) => return Err(HandshakeError::DataBeforeTls),
+                #[cfg(feature = "rsa-aes")]
+                State::RsaAes(_) => self.read_rsa_aes()?,
                 State::VncAuthChallenge => self.read_vnc_auth_challenge(),
                 State::SecurityResult => self.read_security_result()?,
                 State::ServerInit => match self.read_server_init()? {
                     Some(init) => return Ok(Some(init)),
                     None => None,
                 },
-                State::Done => return Ok(None),
+                State::Done => None,
             };
             match step {
                 Some(consumed) => {
                     self.received.drain(..consumed);
                 }
-                None => return Ok(None),
+                None => match self.channel.read()? {
+                    Some(bytes) => self.received.extend(bytes),
+                    None => return Ok(None),
+                },
             }
         }
     }
@@ -144,7 +167,8 @@ impl ClientHandshake {
         };
     }
 
-    /// Whether the session runs inside TLS.
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. A login that RSA-AES protected
+    /// alone (security types 6 and 130) leaves it `false`.
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
     }
@@ -154,12 +178,22 @@ impl ClientHandshake {
         std::mem::take(&mut self.transmit)
     }
 
-    /// Bytes received after ServerInit, which belong to the messages that follow it.
+    /// Bytes received after ServerInit, which belong to the messages that follow it. Where RSA-AES
+    /// encrypts the session, more can wait in [`ClientHandshake::take_channel`].
     pub fn take_remaining(&mut self) -> Vec<u8> {
-        if self.state != State::Done {
+        if !matches!(self.state, State::Done) {
             return Vec::new();
         }
         std::mem::take(&mut self.received)
+    }
+
+    /// The layer the messages after ServerInit go through, in both directions, once the handshake
+    /// has completed.
+    pub fn take_channel(&mut self) -> Channel {
+        if !matches!(self.state, State::Done) {
+            return Channel::default();
+        }
+        std::mem::take(&mut self.channel)
     }
 
     fn read_version(&mut self) -> Result<Option<usize>, HandshakeError> {
@@ -192,10 +226,23 @@ impl ClientHandshake {
         let Some(offered) = self.received.get(1..1 + count as usize) else {
             return Ok(None);
         };
+        let used = 1 + count as usize;
+        #[cfg(feature = "rsa-aes")]
+        if let Some(kind) = self.choose_rsa_aes(true, offered) {
+            self.start_rsa_aes(kind);
+            return Ok(Some(used));
+        }
         if self.tls && offered.contains(&SECURITY_VENCRYPT) {
             self.transmit.push(SECURITY_VENCRYPT);
             self.state = State::VeNCryptVersion;
-            return Ok(Some(1 + count as usize));
+            return Ok(Some(used));
+        }
+        #[cfg(feature = "rsa-aes")]
+        if !self.encryption_required
+            && let Some(kind) = self.choose_rsa_aes(false, offered)
+        {
+            self.start_rsa_aes(kind);
+            return Ok(Some(used));
         }
         let types: Vec<u32> = offered.iter().map(|&t| u32::from(t)).collect();
         let Some(chosen) = self.choose_unencrypted(&types)? else {
@@ -205,7 +252,7 @@ impl ClientHandshake {
         };
         self.transmit.push(chosen);
         self.after_security_type(chosen);
-        Ok(Some(1 + count as usize))
+        Ok(Some(used))
     }
 
     fn choose_unencrypted(&self, offered: &[u32]) -> Result<Option<u8>, HandshakeError> {
@@ -361,7 +408,8 @@ impl ClientHandshake {
     }
 
     fn send_client_init(&mut self) {
-        self.transmit.push(u8::from(self.shared));
+        self.transmit
+            .extend(self.channel.seal(&[u8::from(self.shared)]));
     }
 
     fn read_server_init(&mut self) -> Result<Option<ServerInit>, HandshakeError> {

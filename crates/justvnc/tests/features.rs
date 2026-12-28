@@ -55,6 +55,22 @@ fn frames_turns_on_the_exporter() {
     assert_eq!(config.keyframe_interval, std::time::Duration::from_secs(60));
 }
 
+#[cfg(all(feature = "client", feature = "rsa-aes"))]
+#[test]
+fn rsa_aes_reaches_the_client_role() {
+    use justvnc::client::{ClientConfig, ClientSession, Host};
+
+    let host = Host {
+        server_keys: true,
+        ..Host::default()
+    };
+    let mut session = ClientSession::with_host(ClientConfig::default(), host);
+    // A server that offers security types 1 (None) and 129.
+    session.receive(b"RFB 003.008\n\x02\x01\x81").unwrap();
+
+    assert_eq!(session.poll_transmit().unwrap(), b"RFB 003.008\n\x81");
+}
+
 #[cfg(all(feature = "client", feature = "tls"))]
 #[tokio::test]
 async fn tls_reaches_the_client_roles_tokio_driver() {

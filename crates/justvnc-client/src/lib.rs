@@ -8,12 +8,14 @@ mod session;
 pub use desktop_size::{DesktopSizeAnswer, DesktopSizeError};
 pub use framebuffer::Framebuffer;
 pub use justvnc_decode::DecodeError;
+#[cfg(feature = "rsa-aes")]
+pub use justvnc_proto::client::{ClientKey, rand_core};
 pub use justvnc_proto::{
     DesktopName, HandshakeError, Limits, MessageError, NotLatin1, Password, PixelFormat,
-    ProtocolVersion, Rect, ServerInit,
+    ProtocolVersion, Rect, ServerInit, ServerKey,
 };
 pub use session::{
-    ClientConfig, ClientSession, Cursor, CutTextError, Encoding, Encryption, Error, Event,
+    ClientConfig, ClientSession, Cursor, CutTextError, Encoding, Encryption, Error, Event, Host,
     Rectangle,
 };
 

@@ -8,6 +8,10 @@ EXPOSE 5900
 # VNC_PASSWORD set: security type VncAuth with that password. Unset: security type None.
 # TLS_USER set too: X509Plain for that user with that password, X509Vnc and X509None, with a
 # self-signed certificate made at the start.
+# RSA_USER set instead of TLS_USER: RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256) for that user with that
+# password, with an RSA key made at the start. Xvnc refuses an address after 5 connections without
+# a login (BlacklistThreshold), which the tests go past. XVNC_ARGS=-RequireUsername=0 makes it ask
+# for the password alone, of which vncpasswd keeps 8 bytes.
 # x11-utils (xev), x11-xkb-utils (xkbbell), xsel, x11-apps (xlogo) and xdotool let interop
 # tests and fixture recordings act on the X side.
 CMD ["sh", "/start.sh"]

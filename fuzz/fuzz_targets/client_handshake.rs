@@ -2,11 +2,23 @@
 //!
 //! Input: a flags byte, a chunk size (0: all at once), then the server's bytes. Flags: bit 0, a
 //! password is set; bit 1, a user name is set; bit 2, the host can do TLS; bit 3, encryption is
-//! required. With bit 2, a length comes before the server's bytes: how many of them arrive before
-//! the host starts TLS, where the handshake asks for it.
+//! required; bit 4, the host can judge a server's key, and accepts every one. With bit 2 or 4, a
+//! U16 length comes before the server's bytes: how many of them arrive before the host starts TLS
+//! or accepts the key, where the handshake asks for it.
+//!
+//! With bit 5 the target plays the RSA-AES server after the key is accepted. It sends a random
+//! number and the right hash, and then the rest of the input as that server's messages, each a U8
+//! length and its content. The first is encrypted, and the ones after it only where the security
+//! type encrypts the session.
 #![no_main]
 
-use justvnc_proto::client::ClientHandshake;
+#[path = "../../crates/justvnc-client/tests/common/rsa_aes/crypto.rs"]
+mod crypto;
+
+use std::sync::LazyLock;
+
+use crypto::{CLIENT_KEY_LEN, FixedRng};
+use justvnc_proto::client::{ClientHandshake, ClientKey};
 use justvnc_proto::{HandshakeError, Limits, Password, ServerInit};
 use libfuzzer_sys::fuzz_target;
 
@@ -17,9 +29,41 @@ const PASSWORD: u8 = 1;
 const USERNAME: u8 = 2;
 const TLS: u8 = 4;
 const ENCRYPTION_REQUIRED: u8 = 8;
+const SERVER_KEYS: u8 = 16;
+const PLAYS_SERVER: u8 = 32;
 
-/// Feeds `before_tls` and then `rest`, each in chunks of `size`.
-fn run(flags: u8, before_tls: &[u8], rest: &[u8], size: usize) -> Outcome {
+const CLIENT_RANDOM: [u8; 32] = [0xa5; 32];
+const SERVER_RANDOM: [u8; 32] = [0x5a; 32];
+
+static CLIENT_KEY: LazyLock<ClientKey> =
+    LazyLock::new(|| ClientKey::generate(&mut FixedRng::starting_with(&[])));
+
+/// What an RSA-AES server sends once it has the client's key message, which `sent` starts with.
+fn play_server(security_type: u8, server_key: &[u8], sent: &[u8], contents: &[u8]) -> Vec<u8> {
+    let client_key = &sent[..CLIENT_KEY_LEN];
+    let size = crypto::random_len(security_type);
+    let (client_random, server_random) = (&CLIENT_RANDOM[..size], &SERVER_RANDOM[..size]);
+    let key = crypto::aes_key(security_type, client_random, server_random);
+    let mut stream = crypto::encrypt_random(client_key, server_random);
+    let hash = crypto::hash(security_type, server_key, client_key);
+    stream.extend(crypto::seal(&key, 0, &hash));
+    let mut rest = contents;
+    let mut index = 1;
+    while let Some((&length, after)) = rest.split_first() {
+        let (content, after) = after.split_at(usize::from(length).min(after.len()));
+        if index == 1 || crypto::encrypts_session(security_type) {
+            stream.extend(crypto::seal(&key, index, content));
+        } else {
+            stream.extend(content);
+        }
+        index += 1;
+        rest = after;
+    }
+    stream
+}
+
+/// Feeds `before_answer` and then `rest`, each in chunks of `size`.
+fn run(flags: u8, before_answer: &[u8], rest: &[u8], size: usize) -> Outcome {
     let password = (flags & PASSWORD != 0).then(|| Password::new("justvnc-secret"));
     let mut handshake = ClientHandshake::new(false, password, Limits::default());
     if flags & USERNAME != 0 {
@@ -31,17 +75,37 @@ fn run(flags: u8, before_tls: &[u8], rest: &[u8], size: usize) -> Outcome {
     if flags & ENCRYPTION_REQUIRED != 0 {
         handshake = handshake.requiring_encryption();
     }
+    if flags & SERVER_KEYS != 0 {
+        handshake = handshake.with_server_keys();
+    }
     let mut transmit = Vec::new();
     let mut result = Ok(None);
-    'server_bytes: for part in [before_tls, rest] {
+    let mut rest = rest.to_vec();
+    for answered in [false, true] {
+        let part = if answered { &rest } else { before_answer };
         for chunk in part.chunks(size) {
             result = handshake.receive(chunk);
             transmit.extend(handshake.take_transmit());
             if !matches!(result, Ok(None)) {
-                break 'server_bytes;
+                break;
             }
         }
+        if answered || !matches!(result, Ok(None)) {
+            break;
+        }
         handshake.tls_started();
+        if let Some(key) = handshake.server_key().map(|key| key.encoded.clone()) {
+            let security_type = *transmit.last().unwrap();
+            handshake.accept_server_key(
+                CLIENT_KEY.clone(),
+                &mut FixedRng::starting_with(&CLIENT_RANDOM),
+            );
+            let sent = handshake.take_transmit();
+            if flags & PLAYS_SERVER != 0 {
+                rest = play_server(security_type, &key, &sent, &rest);
+            }
+            transmit.extend(sent);
+        }
         transmit.extend(handshake.take_transmit());
     }
     if flags & ENCRYPTION_REQUIRED != 0 && matches!(result, Ok(Some(_))) {
@@ -54,15 +118,15 @@ fuzz_target!(|data: &[u8]| {
     let Some((&[flags, chunk], server)) = data.split_first_chunk::<2>() else {
         return;
     };
-    let (before_tls, rest) = match server.split_first() {
-        Some((&length, server)) if flags & TLS != 0 => {
-            server.split_at(usize::from(length).min(server.len()))
+    let (before_answer, rest) = match server.split_first_chunk::<2>() {
+        Some((&length, server)) if flags & (TLS | SERVER_KEYS) != 0 => {
+            server.split_at(usize::from(u16::from_be_bytes(length)).min(server.len()))
         }
         _ => (server, &[][..]),
     };
-    let at_once = run(flags, before_tls, rest, usize::MAX);
+    let at_once = run(flags, before_answer, rest, usize::MAX);
     if chunk != 0 {
-        let (result, transmit, remaining) = run(flags, before_tls, rest, usize::from(chunk));
+        let (result, transmit, remaining) = run(flags, before_answer, rest, usize::from(chunk));
         assert_eq!(
             (result, transmit),
             (at_once.0, at_once.1),

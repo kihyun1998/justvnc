@@ -1,4 +1,4 @@
-//! Connects to a real VNC server. Run with `--features tls -- --ignored --test-threads=1`,
+//! Connects to a real VNC server. Run with `--features tls,rsa-aes -- --ignored --test-threads=1`,
 //! JUSTVNC_TIGERVNC_ADDR pointing at the container in `interop/tigervnc` and
 //! JUSTVNC_TIGERVNC_EXEC the command that runs a program inside it (e.g. `docker exec tigervnc`).
 //! The tests share the server's clipboard and pointer, so they must not run in parallel.
@@ -90,6 +90,9 @@ async fn connects_to_tigervnc_and_reports_its_desktop() {
 
 /// The password the `interop/tigervnc` container is started with (VNC_PASSWORD) in CI.
 const TIGERVNC_PASSWORD: &str = "justvnc-secret";
+/// The user of the containers that have one (TLS_USER, RSA_USER) in CI.
+#[cfg(any(feature = "tls", feature = "rsa-aes"))]
+const TIGERVNC_USER: &str = "justvnc";
 
 #[tokio::test]
 #[ignore = "needs a running TigerVNC with VNC_PASSWORD; set JUSTVNC_TIGERVNC_AUTH_ADDR"]
@@ -495,15 +498,15 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
 }
 
 #[derive(Debug)]
-struct ObservedStream {
-    stream: TcpStream,
+struct ObservedStream<S = TcpStream> {
+    stream: S,
     received: usize,
     /// What the client sent, readable also after the stream is gone.
     sent: Arc<Mutex<Vec<u8>>>,
 }
 
-impl ObservedStream {
-    fn new(stream: TcpStream) -> Self {
+impl<S> ObservedStream<S> {
+    fn new(stream: S) -> Self {
         Self {
             stream,
             received: 0,
@@ -512,7 +515,7 @@ impl ObservedStream {
     }
 }
 
-impl AsyncRead for ObservedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for ObservedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -525,7 +528,7 @@ impl AsyncRead for ObservedStream {
     }
 }
 
-impl AsyncWrite for ObservedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -545,6 +548,15 @@ impl AsyncWrite for ObservedStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
+}
+
+/// What `login` ended with, and what the client had sent over its [`ObservedStream`] by then.
+#[cfg(any(feature = "tls", feature = "rsa-aes"))]
+async fn result_and_sent<T>(login: impl Future<Output = T>, sent: &Mutex<Vec<u8>>) -> (T, Vec<u8>) {
+    let result = tokio::time::timeout(Duration::from_secs(20), login)
+        .await
+        .expect("handshake timed out");
+    (result, sent.lock().unwrap().clone())
 }
 
 #[tokio::test]
@@ -581,13 +593,10 @@ async fn receives_a_zrle_frame_from_tigervnc_when_only_zrle_is_chosen() {
 /// JUSTVNC_TIGERVNC_AUTH_ADDR is one with TigerVNC's default SecurityTypes, `TLSVnc,VncAuth`.
 #[cfg(feature = "tls")]
 mod tls {
-    use justvnc_client::tokio::{ConnectError, MaybeTls, UntrustedCertificate, connect_tls};
+    use justvnc_client::tokio::{ConnectError, MaybeTls, UntrustedIdentity, connect_tls};
     use justvnc_client::{Encryption, Error, HandshakeError};
 
     use super::*;
-
-    /// The user the container is started with (TLS_USER) in CI.
-    const TIGERVNC_USER: &str = "justvnc";
 
     fn config(username: Option<&str>, password: Option<&str>) -> ClientConfig {
         ClientConfig {
@@ -607,12 +616,9 @@ mod tls {
     async fn attempt(variable: &str, config: ClientConfig, accept: bool) -> Attempt {
         let stream = ObservedStream::new(server_at(variable).await);
         let sent = stream.sent.clone();
-        let answer = |_: UntrustedCertificate| async move { accept };
+        let answer = |_: UntrustedIdentity| async move { accept };
         let attempt = connect_tls(stream, "127.0.0.1", config, answer);
-        let result = tokio::time::timeout(Duration::from_secs(20), attempt)
-            .await
-            .expect("handshake timed out");
-        let sent = sent.lock().unwrap().clone();
+        let (result, sent) = result_and_sent(attempt, &sent).await;
         Attempt { result, sent }
     }
 
@@ -742,5 +748,176 @@ mod tls {
             }
         );
         assert_eq!(sent, took_vncauth_in_vencrypt[..15]);
+    }
+}
+
+/// RSA-AES. JUSTVNC_TIGERVNC_RSA_ADDR is a container started with VNC_PASSWORD, RSA_USER and
+/// XVNC_ARGS=-retro; its Xvnc offers types 6, 130, 5 and 129.
+#[cfg(feature = "rsa-aes")]
+mod rsa_aes {
+    use justvnc_client::tokio::{ConnectError, connect_rsa_aes};
+    use justvnc_client::{Encryption, Error, HandshakeError, ServerKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, copy_bidirectional, duplex};
+
+    use super::*;
+
+    fn config(password: &str, encryption: Encryption) -> ClientConfig {
+        ClientConfig {
+            username: Some(TIGERVNC_USER.into()),
+            password: Some(password.into()),
+            encryption,
+            cursor: false,
+            ..ClientConfig::default()
+        }
+    }
+
+    /// TigerVNC as if it offered `security_types` alone, since the client's preference would
+    /// otherwise choose 129 every time.
+    async fn offering_only(security_types: &'static [u8]) -> DuplexStream {
+        let mut server = server_at("JUSTVNC_TIGERVNC_RSA_ADDR").await;
+        let (client, mut relay) = duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut version = [0; 12];
+            server.read_exact(&mut version).await.unwrap();
+            relay.write_all(&version).await.unwrap();
+            relay.read_exact(&mut version).await.unwrap();
+            server.write_all(&version).await.unwrap();
+            let mut offered = vec![0; usize::from(server.read_u8().await.unwrap())];
+            server.read_exact(&mut offered).await.unwrap();
+            assert!(
+                security_types.iter().all(|t| offered.contains(t)),
+                "{offered:?}"
+            );
+            let count = u8::try_from(security_types.len()).unwrap();
+            let list = [&[count], security_types].concat();
+            relay.write_all(&list).await.unwrap();
+            // Fails where either side closes while the other still sends.
+            let _ = copy_bidirectional(&mut relay, &mut server).await;
+        });
+        client
+    }
+
+    struct Attempt<S> {
+        result: Result<Connection<ObservedStream<S>>, ConnectError>,
+        sent: Vec<u8>,
+        asked: bool,
+    }
+
+    async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        config: ClientConfig,
+        accept: bool,
+    ) -> Attempt<S> {
+        let stream = ObservedStream::new(stream);
+        let sent = stream.sent.clone();
+        let mut asked = false;
+        let answer = |key: ServerKey| {
+            asked = true;
+            async move {
+                assert_eq!(key.encoded[..4], 2048u32.to_be_bytes());
+                accept
+            }
+        };
+        let attempt = connect_rsa_aes(stream, config, answer);
+        let (result, sent) = result_and_sent(attempt, &sent).await;
+        Attempt {
+            result,
+            sent,
+            asked,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TigerVNC with RSA_USER and XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_RSA_ADDR"]
+    async fn receives_a_picture_with_each_type() {
+        for (security_type, encryption, encrypted) in [
+            (&[5], Encryption::Require, true),
+            (&[129], Encryption::Require, true),
+            (&[6], Encryption::Prefer, false),
+            (&[130], Encryption::Prefer, false),
+        ] {
+            let stream = offering_only(security_type).await;
+            let config = config(TIGERVNC_PASSWORD, encryption);
+
+            let Attempt { result, sent, .. } = attempt(stream, config, true).await;
+
+            let mut connection = result.unwrap();
+            assert_eq!(connection.is_encrypted(), encrypted, "{security_type:?}");
+            assert_eq!(sent[12..13], *security_type);
+            assert_eq!(connection.desktop().name.to_string_lossy(), "justvnc-test");
+            let frame = full_frame(&mut connection).await;
+            assert!(
+                matches_stipple(&frame, 0..1024, 0..300),
+                "{security_type:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with RSA_USER; set JUSTVNC_TIGERVNC_RSA_ADDR"]
+    async fn chooses_the_strongest_type_that_encrypts_the_session() {
+        let stream = server_at("JUSTVNC_TIGERVNC_RSA_ADDR").await;
+        let config = config(TIGERVNC_PASSWORD, Encryption::Prefer);
+
+        let Attempt { result, sent, .. } = attempt(stream, config, true).await;
+
+        assert!(result.unwrap().is_encrypted());
+        assert_eq!(sent[12], 129);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with RSA_USER; set JUSTVNC_TIGERVNC_RSA_ADDR"]
+    async fn sends_nothing_after_a_refused_key() {
+        let stream = server_at("JUSTVNC_TIGERVNC_RSA_ADDR").await;
+        let config = config(TIGERVNC_PASSWORD, Encryption::Prefer);
+
+        let attempt = attempt(stream, config, false).await;
+
+        assert!(
+            matches!(attempt.result, Err(ConnectError::ServerKeyRefused)),
+            "{:?}",
+            attempt.result
+        );
+        assert!(attempt.asked);
+        assert_eq!(attempt.sent, b"RFB 003.008\n\x81");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with RSA_USER; set JUSTVNC_TIGERVNC_RSA_ADDR"]
+    async fn reports_that_tigervnc_rejected_the_password() {
+        for security_type in [&[5], &[129], &[6], &[130]] {
+            let stream = offering_only(security_type).await;
+            let config = config("wrong-pw", Encryption::Prefer);
+
+            let Attempt { result, .. } = attempt(stream, config, true).await;
+
+            let Err(ConnectError::Protocol(Error::Handshake(error))) = result else {
+                panic!("expected a handshake error, got {result:?}");
+            };
+            let HandshakeError::SecurityFailed {
+                reason: Some(reason),
+            } = error
+            else {
+                panic!("{error:?}");
+            };
+            assert!(reason.starts_with("Authentication failure"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running TigerVNC with RSA_USER; set JUSTVNC_TIGERVNC_RSA_ADDR"]
+    async fn refuses_a_server_that_would_not_encrypt_the_session() {
+        let stream = offering_only(&[130, 6]).await;
+        let config = config(TIGERVNC_PASSWORD, Encryption::Require);
+
+        let attempt = attempt(stream, config, true).await;
+
+        let Err(ConnectError::Protocol(Error::Handshake(error))) = attempt.result else {
+            panic!("expected a handshake error, got {:?}", attempt.result);
+        };
+        let offered = vec![130, 6];
+        assert_eq!(error, HandshakeError::EncryptionUnavailable { offered });
+        assert!(!attempt.asked);
+        assert_eq!(attempt.sent, b"RFB 003.008\n");
     }
 }

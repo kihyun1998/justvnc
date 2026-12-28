@@ -23,6 +23,7 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<HandshakeError>();
     is_error::<MessageError>();
     is_error::<justvnc::proto::NotLatin1>();
+    is_error::<justvnc::proto::AlteredMessage>();
     is_error::<DecodeError>();
     is_error::<justvnc::client::Error>();
     is_error::<ConnectError>();
@@ -70,7 +71,7 @@ fn says_what_happened() {
         ),
         (
             Box::new(HandshakeError::PasswordRequired),
-            "the server requires VNC authentication and no password is set",
+            "the server requires a password and none is set",
         ),
         (
             Box::new(HandshakeError::UnexpectedSecurityType { value: 9 }),
@@ -135,6 +136,55 @@ fn says_what_happened() {
         (
             Box::new(HandshakeError::DataBeforeTls),
             "the server sent data before TLS was started",
+        ),
+        (
+            Box::new(HandshakeError::CredentialsTooLong {
+                username: true,
+                password: false,
+            }),
+            "the user name is longer than the 255 bytes the login takes",
+        ),
+        (
+            Box::new(HandshakeError::CredentialsTooLong {
+                username: false,
+                password: true,
+            }),
+            "the password is longer than the 255 bytes the login takes",
+        ),
+        (
+            Box::new(HandshakeError::CredentialsTooLong {
+                username: true,
+                password: true,
+            }),
+            "the user name and the password are longer than the 255 bytes the login takes",
+        ),
+        (
+            Box::new(HandshakeError::UnsupportedServerKeySize { bits: 512 }),
+            "the server's RSA key has 512 bits, and only 1024 to 8192 are supported",
+        ),
+        (
+            Box::new(HandshakeError::InvalidServerKey),
+            "the server's RSA key is not valid",
+        ),
+        (
+            Box::new(HandshakeError::DataBeforeClientKey),
+            "the server sent data before it had the client's RSA key",
+        ),
+        (
+            Box::new(HandshakeError::AlteredMessage),
+            "an encrypted message from the server was changed on its way",
+        ),
+        (
+            Box::new(HandshakeError::ServerHashMismatch),
+            "the server saw other RSA keys than the ones exchanged here",
+        ),
+        (
+            Box::new(HandshakeError::UnexpectedCredentialsAsked { value: 3 }),
+            "the server asked for unknown credentials (3)",
+        ),
+        (
+            Box::new(MessageError::AlteredMessage),
+            "an encrypted message from the server was changed on its way",
         ),
         (
             Box::new(HandshakeError::SecurityFailed { reason: None }),
@@ -225,6 +275,10 @@ fn says_what_happened() {
         (
             Box::new(ConnectError::Closed),
             "the server closed the connection",
+        ),
+        (
+            Box::new(ConnectError::ServerKeyRefused),
+            "the server's RSA key was not accepted",
         ),
         (
             Box::new(ServeError::Closed),

@@ -3,8 +3,16 @@
 
 mod common;
 
-use common::{VERSION_3_8, drain_events, drain_transmit, receive, without_set_encodings};
-use justvnc_client::{ClientConfig, ClientSession, Encryption, Event, HandshakeError};
+use common::{
+    VERSION_3_8, config, drain_events, drain_transmit, receive, requiring_encryption,
+    without_set_encodings,
+};
+use justvnc_client::{ClientSession, Event, HandshakeError, Host};
+
+const TLS: Host = Host {
+    tls: true,
+    server_keys: false,
+};
 
 /// What the server sent and what the recording client, whose login the server took, sent back, both
 /// before TLS and inside it.
@@ -33,21 +41,6 @@ macro_rules! recording {
     };
 }
 
-fn config(username: Option<&str>, password: Option<&str>) -> ClientConfig {
-    ClientConfig {
-        username: username.map(Into::into),
-        password: password.map(Into::into),
-        ..ClientConfig::default()
-    }
-}
-
-fn requiring_encryption(config: ClientConfig) -> ClientConfig {
-    ClientConfig {
-        encryption: Encryption::Require,
-        ..config
-    }
-}
-
 fn assert_connected(session: &mut ClientSession) {
     let events = drain_events(session);
     let [Event::Connected(desktop)] = &events[..] else {
@@ -66,7 +59,7 @@ fn logs_in_unencrypted_with_a_type_from_vencrypts_own_list() {
         ),
         (recording!("tigervnc-3.8-vencrypt-none"), config(None, None)),
     ] {
-        let mut session = ClientSession::with_tls(config);
+        let mut session = ClientSession::with_host(config, TLS);
 
         receive(&mut session, rec.server).unwrap();
 
@@ -96,7 +89,7 @@ fn logs_in_over_tls_with_a_certificate_subtype() {
         ),
     ] {
         for config in [config.clone(), requiring_encryption(config)] {
-            let mut session = ClientSession::with_tls(config);
+            let mut session = ClientSession::with_host(config, TLS);
 
             receive(&mut session, rec.server).unwrap();
 
@@ -138,7 +131,7 @@ fn from_a_3_7_server(rec: &Recording) -> Vec<u8> {
 #[test]
 fn reads_no_security_result_after_none_from_vencrypts_list_under_3_7() {
     let rec = recording!("tigervnc-3.7-vencrypt-none");
-    let mut session = ClientSession::with_tls(config(None, None));
+    let mut session = ClientSession::with_host(config(None, None), TLS);
 
     receive(&mut session, &from_a_3_7_server(&rec)).unwrap();
 
@@ -150,7 +143,7 @@ fn reads_no_security_result_after_none_from_vencrypts_list_under_3_7() {
 #[test]
 fn reads_a_security_result_after_x509none_under_3_7() {
     let rec = recording!("tigervnc-3.7-vencrypt-x509none", tls);
-    let mut session = ClientSession::with_tls(config(None, None));
+    let mut session = ClientSession::with_host(config(None, None), TLS);
 
     receive(&mut session, &from_a_3_7_server(&rec)).unwrap();
     assert_eq!(drain_transmit(&mut session), rec.client);
@@ -169,7 +162,7 @@ fn reads_a_security_result_after_x509none_under_3_7() {
 #[test]
 fn reports_tigervnc_rejecting_a_user_with_its_reason() {
     let rec = recording!("tigervnc-3.8-vencrypt-x509plain-wrong-password", tls);
-    let mut session = ClientSession::with_tls(config(Some("justvnc"), Some("wrong-pw")));
+    let mut session = ClientSession::with_host(config(Some("justvnc"), Some("wrong-pw")), TLS);
     receive(&mut session, rec.server).unwrap();
     drain_transmit(&mut session);
     session.tls_started();
@@ -190,7 +183,7 @@ fn gives_the_same_result_wherever_the_input_is_split() {
     let rec = recording!("tigervnc-3.8-vencrypt-x509vnc", tls);
     let run = |plain_split: usize, tls_split: usize| {
         let config = config(None, Some("justvnc-secret"));
-        let mut session = ClientSession::with_tls(config);
+        let mut session = ClientSession::with_host(config, TLS);
         let (first, second) = rec.server.split_at(plain_split);
         receive(&mut session, first).unwrap();
         receive(&mut session, second).unwrap();
@@ -220,7 +213,7 @@ fn gives_the_same_result_wherever_the_input_is_split() {
 fn takes_vencrypt_wherever_the_server_lists_it() {
     for offered in [[19, 1, 2], [1, 19, 2], [2, 1, 19]] {
         let config = config(None, Some("justvnc-secret"));
-        let mut session = ClientSession::with_tls(config);
+        let mut session = ClientSession::with_host(config, TLS);
 
         receive(&mut session, &[VERSION_3_8, &[3], &offered].concat()).unwrap();
 
@@ -263,7 +256,7 @@ fn takes_the_first_certificate_subtype_the_credentials_allow_before_any_other() 
         (&[256, 257, 259, 1], user, password, 1),
     ];
     for (offered, username, password, expected) in cases {
-        let mut session = ClientSession::with_tls(config(username, password));
+        let mut session = ClientSession::with_host(config(username, password), TLS);
 
         receive(&mut session, &offering(offered)).unwrap();
 
@@ -291,7 +284,7 @@ fn says_which_credential_is_missing_instead_of_logging_in_unencrypted() {
         (&[258, 2], None, None, HandshakeError::PasswordRequired),
     ];
     for (offered, username, password, expected) in cases {
-        let mut session = ClientSession::with_tls(config(username, password));
+        let mut session = ClientSession::with_host(config(username, password), TLS);
 
         let result = receive(&mut session, &offering(offered));
 
@@ -312,7 +305,7 @@ fn refuses_a_list_with_nothing_it_can_use() {
         (vec![], HandshakeError::NoVeNCryptSubtypes),
     ] {
         let config = config(Some("justvnc"), Some("justvnc-secret"));
-        let mut session = ClientSession::with_tls(config);
+        let mut session = ClientSession::with_host(config, TLS);
 
         let result = receive(&mut session, &offering(&offered));
 
@@ -324,7 +317,7 @@ fn refuses_a_list_with_nothing_it_can_use() {
 #[test]
 fn speaks_only_vencrypt_0_2() {
     for (major, minor) in [(0, 1), (0, 3), (1, 2)] {
-        let mut session = ClientSession::with_tls(config(None, None));
+        let mut session = ClientSession::with_host(config(None, None), TLS);
 
         let result = receive(
             &mut session,
@@ -341,13 +334,13 @@ fn speaks_only_vencrypt_0_2() {
 
 #[test]
 fn reports_a_server_that_refuses_the_version_or_the_subtype() {
-    let mut session = ClientSession::with_tls(config(None, None));
+    let mut session = ClientSession::with_host(config(None, None), TLS);
     let result = receive(&mut session, &[VERSION_3_8, &[1, 19, 0, 2, 1]].concat());
     assert_eq!(result, Err(HandshakeError::VeNCryptVersionRefused));
 
     // rfbproto: any value but 1 refuses the subtype.
     for answer in [0, 2] {
-        let mut session = ClientSession::with_tls(config(None, None));
+        let mut session = ClientSession::with_host(config(None, None), TLS);
         let result = receive(&mut session, &[offering(&[260]), vec![answer]].concat());
         assert_eq!(
             result,
@@ -365,7 +358,7 @@ fn refuses_bytes_that_arrive_before_tls() {
         vec![[&go_ahead[..], &[0]].concat()],
         vec![go_ahead.clone(), vec![0]],
     ] {
-        let mut session = ClientSession::with_tls(config.clone());
+        let mut session = ClientSession::with_host(config.clone(), TLS);
         let (last, before) = chunks.split_last().unwrap();
         for chunk in before {
             receive(&mut session, chunk).unwrap();
@@ -408,7 +401,7 @@ fn an_unencrypted_login_fails_where_encryption_is_required() {
     for password in [None, Some("justvnc-secret")] {
         for (server, sent, expected) in &cases {
             let config = requiring_encryption(config(None, password));
-            let mut session = ClientSession::with_tls(config);
+            let mut session = ClientSession::with_host(config, TLS);
 
             let result = receive(&mut session, server);
 
@@ -437,7 +430,7 @@ fn encryption_cannot_be_had_from_a_host_that_cannot_do_tls() {
 #[test]
 fn ignores_tls_started_where_the_server_does_not_wait_for_it() {
     let config = config(Some("justvnc"), Some("justvnc-secret"));
-    let mut session = ClientSession::with_tls(config);
+    let mut session = ClientSession::with_host(config, TLS);
 
     session.tls_started();
     receive(&mut session, &offering(&[262])).unwrap();
@@ -453,7 +446,7 @@ fn ignores_tls_started_where_the_server_does_not_wait_for_it() {
 #[test]
 fn keeps_a_password_waiting_to_be_sent_out_of_debug_output() {
     let config = config(Some("justvnc"), Some("justvnc-secret"));
-    let mut session = ClientSession::with_tls(config);
+    let mut session = ClientSession::with_host(config, TLS);
     receive(&mut session, &[offering(&[262]), vec![1]].concat()).unwrap();
     session.tls_started();
 

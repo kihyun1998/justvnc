@@ -1,4 +1,4 @@
-use crate::{ProtocolVersion, Rect};
+use crate::{AlteredMessage, ProtocolVersion, Rect};
 
 /// Why a handshake could not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,16 +11,20 @@ pub enum HandshakeError {
     UnsupportedClientVersion { client: ProtocolVersion },
     /// The server refused the connection before authentication, with its reason.
     ConnectionRefused { reason: String },
-    /// The server requires VNC authentication and no password was configured.
+    /// The server requires a password (VNC authentication, or RSA-AES that asks for no user name),
+    /// and none was configured.
     PasswordRequired,
     /// A 3.3 server chose a security type other than 0, 1 or 2, or a client chose one the
     /// server did not offer.
     UnexpectedSecurityType { value: u32 },
     /// None of the security types the server offered is one this session accepts.
     NoSupportedSecurityType { offered: Vec<u8> },
-    /// The server requires a user name and a password (VeNCrypt's X509Plain). The fields say which
-    /// of them no value was configured for.
+    /// The server requires a user name and a password (VeNCrypt's X509Plain, or RSA-AES that asks
+    /// for both). The fields say which of them no value was configured for.
     CredentialsRequired { username: bool, password: bool },
+    /// RSA-AES takes at most 255 bytes of a user name and of a password. The fields say which of
+    /// them is longer. No credential was sent. Only the feature `rsa-aes` gives this.
+    CredentialsTooLong { username: bool, password: bool },
     /// Encryption is required, and the server offered no encrypted login this session can do.
     /// `offered` holds the server's security types, or its VeNCrypt subtypes where it was asked for
     /// them. No credential was sent.
@@ -40,6 +44,24 @@ pub enum HandshakeError {
     /// Bytes arrived after the server's go-ahead for TLS and before TLS. An honest server waits for
     /// the client there, so somebody on the network may have put them in.
     DataBeforeTls,
+    /// The server's RSA key has fewer than 1024 bits or more than 8192. Only the feature `rsa-aes`
+    /// gives this.
+    UnsupportedServerKeySize { bits: u32 },
+    /// The server's RSA key is not one that can be encrypted to. Only the feature `rsa-aes` gives
+    /// this.
+    InvalidServerKey,
+    /// Bytes arrived after the server's RSA key and before this client answered with its own. An
+    /// honest server waits for the client there. Only the feature `rsa-aes` gives this.
+    DataBeforeClientKey,
+    /// An encrypted message from the server does not decrypt: it was changed on its way. Only the
+    /// feature `rsa-aes` gives this.
+    AlteredMessage,
+    /// The server saw other RSA keys than this client did, so somebody may be sitting between the
+    /// two. No credential was sent. Only the feature `rsa-aes` gives this.
+    ServerHashMismatch,
+    /// In an RSA-AES login the server asked for something other than a user name and a password (1)
+    /// or a password (2). No credential was sent. Only the feature `rsa-aes` gives this.
+    UnexpectedCredentialsAsked { value: u8 },
     /// Authentication failed: the server reported it, or (server role) the host rejected the
     /// response. Only 3.8 carries a reason.
     SecurityFailed { reason: Option<String> },
@@ -63,6 +85,9 @@ pub enum MessageError {
     RectangleOutOfBounds { rect: Rect },
     /// A message or rectangle that breaks its encoding's rules, as described.
     Malformed(&'static str),
+    /// An encrypted message from the server does not decrypt: it was changed on its way. Only the
+    /// feature `rsa-aes` gives this.
+    AlteredMessage,
     /// The peer announced a value above the configured limit.
     LimitExceeded {
         field: &'static str,
@@ -90,9 +115,7 @@ impl std::fmt::Display for HandshakeError {
             Self::ConnectionRefused { reason } => {
                 write!(f, "the server refused the connection: {reason:?}")
             }
-            Self::PasswordRequired => {
-                f.write_str("the server requires VNC authentication and no password is set")
-            }
+            Self::PasswordRequired => f.write_str("the server requires a password and none is set"),
             Self::UnexpectedSecurityType { value } => {
                 write!(f, "unexpected security type {value}")
             }
@@ -110,6 +133,14 @@ impl std::fmt::Display for HandshakeError {
                     f,
                     "the server requires a user name and a password, and {missing} set"
                 )
+            }
+            Self::CredentialsTooLong { username, password } => {
+                let what = match (username, password) {
+                    (true, true) => "the user name and the password are",
+                    (true, false) => "the user name is",
+                    _ => "the password is",
+                };
+                write!(f, "{what} longer than the 255 bytes the login takes")
             }
             Self::EncryptionUnavailable { offered } => write!(
                 f,
@@ -130,6 +161,21 @@ impl std::fmt::Display for HandshakeError {
                 write!(f, "the server refused its VeNCrypt subtype {subtype}")
             }
             Self::DataBeforeTls => f.write_str("the server sent data before TLS was started"),
+            Self::UnsupportedServerKeySize { bits } => write!(
+                f,
+                "the server's RSA key has {bits} bits, and only 1024 to 8192 are supported"
+            ),
+            Self::InvalidServerKey => f.write_str("the server's RSA key is not valid"),
+            Self::DataBeforeClientKey => {
+                f.write_str("the server sent data before it had the client's RSA key")
+            }
+            Self::AlteredMessage => AlteredMessage.fmt(f),
+            Self::ServerHashMismatch => {
+                f.write_str("the server saw other RSA keys than the ones exchanged here")
+            }
+            Self::UnexpectedCredentialsAsked { value } => {
+                write!(f, "the server asked for unknown credentials ({value})")
+            }
             Self::SecurityFailed { reason: None } => f.write_str("authentication failed"),
             Self::SecurityFailed {
                 reason: Some(reason),
@@ -158,6 +204,7 @@ impl std::fmt::Display for MessageError {
                 rect.width, rect.height, rect.x, rect.y
             ),
             Self::Malformed(what) => write!(f, "malformed message: {what}"),
+            Self::AlteredMessage => AlteredMessage.fmt(f),
             Self::LimitExceeded { field, length, max } => {
                 write!(f, "{field} {length} is above the limit of {max}")
             }

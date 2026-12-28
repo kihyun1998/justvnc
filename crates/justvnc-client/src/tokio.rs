@@ -7,11 +7,15 @@ use crate::{
     ServerInit,
 };
 
+#[cfg(feature = "rsa-aes")]
+mod rsa_aes;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "rsa-aes")]
+pub use rsa_aes::connect_rsa_aes;
 #[cfg(feature = "tls")]
-pub use tls::{MaybeTls, UntrustedCertificate, connect_tls};
+pub use tls::{MaybeTls, UntrustedCertificate, UntrustedIdentity, connect_tls};
 
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -40,6 +44,9 @@ pub enum ConnectError {
     /// The server's certificate is not trusted, and the caller did not accept it. No credential was
     /// sent. Only `connect_tls` (feature `tls`) gives this.
     CertificateRefused,
+    /// The caller did not accept the server's RSA key. No credential was sent. Only
+    /// `connect_rsa_aes` and `connect_tls` give this, with the feature `rsa-aes`.
+    ServerKeyRefused,
 }
 
 /// Why [`Connection::send_cut_text`] failed.
@@ -58,8 +65,9 @@ pub enum RequestDesktopSizeError {
     Connection(ConnectError),
 }
 
-/// Runs the client handshake over `stream`. It cannot do TLS: it logs in unencrypted, and fails
-/// where [`ClientConfig::encryption`] is [`Encryption::Require`](crate::Encryption::Require).
+/// Runs the client handshake over `stream`. It cannot do TLS and cannot ask about a server's key, so
+/// it never chooses RSA-AES: it logs in unencrypted, and fails where [`ClientConfig::encryption`] is
+/// [`Encryption::Require`](crate::Encryption::Require).
 pub async fn connect<S>(stream: S, config: ClientConfig) -> Result<Connection<S>, ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -156,7 +164,8 @@ impl<S> Connection<S> {
         &self.desktop
     }
 
-    /// Whether the session runs inside TLS.
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after an RSA-AES login
+    /// that protected the credentials alone (security types 6 and 130).
     pub fn is_encrypted(&self) -> bool {
         self.session.is_encrypted()
     }
@@ -227,6 +236,7 @@ impl std::fmt::Display for ConnectError {
             Self::CertificateRefused => {
                 f.write_str("the server's certificate is not trusted and was not accepted")
             }
+            Self::ServerKeyRefused => f.write_str("the server's RSA key was not accepted"),
         }
     }
 }
@@ -274,7 +284,7 @@ impl std::error::Error for ConnectError {
             Self::Io(e) => e.source(),
             Self::Closed => None,
             Self::Tls(e) => Some(e),
-            Self::InvalidServerName | Self::CertificateRefused => None,
+            Self::InvalidServerName | Self::CertificateRefused | Self::ServerKeyRefused => None,
         }
     }
 }

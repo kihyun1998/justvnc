@@ -1,10 +1,12 @@
 //! Helpers shared by the session tests.
 #![allow(dead_code)]
 
+#[cfg(feature = "rsa-aes")]
+pub mod rsa_aes;
 #[cfg(feature = "tls")]
 pub mod tls;
 
-use justvnc_client::{ClientConfig, ClientSession, Error, Event, HandshakeError};
+use justvnc_client::{ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError};
 
 pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 
@@ -13,6 +15,34 @@ pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 const HANDSHAKE: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-none-retro-update.server.bin")
     .first_chunk::<54>()
     .unwrap();
+
+/// The ServerInit in `HANDSHAKE`.
+pub fn server_init() -> &'static [u8] {
+    &HANDSHAKE[18..]
+}
+
+pub fn config(username: Option<&str>, password: Option<&str>) -> ClientConfig {
+    ClientConfig {
+        username: username.map(Into::into),
+        password: password.map(Into::into),
+        ..ClientConfig::default()
+    }
+}
+
+pub fn requiring_encryption(config: ClientConfig) -> ClientConfig {
+    ClientConfig {
+        encryption: Encryption::Require,
+        ..config
+    }
+}
+
+/// Gives up where client and server wait for each other, so that a mistake fails instead of hanging.
+#[cfg(feature = "tokio")]
+pub async fn in_time<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), work)
+        .await
+        .expect("client and server wait for each other")
+}
 
 /// A session that has finished `HANDSHAKE`, with nothing left to send or report.
 pub fn connected(config: ClientConfig) -> ClientSession {

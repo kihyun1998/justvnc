@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 
 use justvnc_decode::{DecodeError, Decoder, cursor};
 use justvnc_proto::client::ClientHandshake;
+#[cfg(feature = "rsa-aes")]
+use justvnc_proto::client::{ClientKey, rand_core};
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_proto::{
-    HandshakeError, Limits, MessageError, NotLatin1, Password, PixelFormat, Rect, ServerInit,
-    client_message, encoding,
+    Channel, HandshakeError, Limits, MessageError, NotLatin1, Password, PixelFormat, Rect,
+    ServerInit, ServerKey, client_message, encoding,
 };
 
 use crate::clipboard::Clipboard;
@@ -71,15 +73,27 @@ pub enum Encryption {
     Require,
 }
 
+/// What a host can do for its session ([`ClientSession::with_host`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Host {
+    /// It can do TLS over the session's stream: it answers [`Event::StartTls`]. The session may
+    /// then choose VeNCrypt with a certificate.
+    pub tls: bool,
+    /// It can judge a server's RSA key: it answers [`Event::ServerKey`]. With the feature
+    /// `rsa-aes` the session may then choose RSA-AES; without it, this changes nothing.
+    pub server_keys: bool,
+}
+
 /// How a client session behaves.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// Ask the server to leave other clients connected (ClientInit shared-flag).
     pub shared: bool,
-    /// Password for VNC authentication, which is never chosen without one, and for X509Plain, which
-    /// gives it to the server as it is, inside TLS.
+    /// Password for VNC authentication, which is never chosen without one, and for X509Plain and
+    /// RSA-AES, which give it to the server as it is, encrypted.
     pub password: Option<Password>,
-    /// User name for a server that asks for one with the password, over TLS (VeNCrypt's X509Plain).
+    /// User name for a server that asks for one with the password, over TLS (VeNCrypt's X509Plain)
+    /// or in RSA-AES.
     pub username: Option<String>,
     /// Whether the session has to be encrypted.
     pub encryption: Encryption,
@@ -132,12 +146,18 @@ impl Default for ClientConfig {
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The server waits for TLS. Comes only in a session made by [`ClientSession::with_tls`],
-    /// before [`Event::Connected`]. The host sends what [`ClientSession::poll_transmit`] still
+    /// The server waits for TLS. Comes only in a session whose [`Host::tls`] is on, before
+    /// [`Event::Connected`]. The host sends what [`ClientSession::poll_transmit`] still
     /// has, does the TLS handshake over the same stream, judges the server's certificate, and calls
     /// [`ClientSession::tls_started`]. No credential has been sent yet: a host that does not trust
     /// the certificate closes the connection instead.
     StartTls,
+    /// The server logs its clients in with RSA-AES and showed its key. Comes only with the feature
+    /// `rsa-aes`, in a session whose [`Host::server_keys`] is on, before [`Event::Connected`]. The
+    /// host judges the key, which nothing vouches for, and calls
+    /// [`ClientSession::accept_server_key`]. No credential has been sent yet: a host that does not
+    /// accept the key closes the connection instead.
+    ServerKey(ServerKey),
     /// The handshake completed and the server described its desktop.
     Connected(ServerInit),
     /// Pixels for part of the framebuffer.
@@ -224,6 +244,7 @@ pub enum CutTextError {
 /// leaves out the bytes waiting to be sent, which can hold a password.
 pub struct ClientSession {
     phase: Phase,
+    channel: Channel,
     requested_format: Option<PixelFormat>,
     limits: Limits,
     encodings: Vec<i32>,
@@ -231,6 +252,7 @@ pub struct ClientSession {
     desktop_size: DesktopSize,
     events: VecDeque<Event>,
     transmit: VecDeque<u8>,
+    unsent: VecDeque<u8>,
     encrypted: bool,
     failed: Option<Error>,
 }
@@ -248,17 +270,16 @@ enum Phase {
 }
 
 impl ClientSession {
+    /// A session for a host that can neither do TLS nor judge a server's key. It logs in
+    /// unencrypted, or fails where [`ClientConfig::encryption`] is [`Encryption::Require`].
     pub fn new(config: ClientConfig) -> Self {
-        Self::start(config, false)
+        Self::with_host(config, Host::default())
     }
 
-    /// A session that may choose VeNCrypt with a certificate, for a host that can do TLS: one that
-    /// answers [`Event::StartTls`].
-    pub fn with_tls(config: ClientConfig) -> Self {
-        Self::start(config, true)
-    }
-
-    fn start(config: ClientConfig, tls: bool) -> Self {
+    /// A session that may choose the encrypted logins `host` can take part in. Whatever the
+    /// server's order, it takes RSA-AES that encrypts the session (security types 129 and 5) before
+    /// VeNCrypt, and VeNCrypt before RSA-AES that encrypts the login alone (130 and 6).
+    pub fn with_host(config: ClientConfig, host: Host) -> Self {
         let encodings = encodings(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
         if let Some(username) = config.username {
@@ -267,11 +288,16 @@ impl ClientSession {
         if config.encryption == Encryption::Require {
             handshake = handshake.requiring_encryption();
         }
-        if tls {
+        if host.tls {
             handshake = handshake.with_tls();
+        }
+        #[cfg(feature = "rsa-aes")]
+        if host.server_keys {
+            handshake = handshake.with_server_keys();
         }
         Self {
             phase: Phase::Handshake(handshake),
+            channel: Channel::default(),
             requested_format: config.pixel_format,
             limits: config.limits,
             encodings,
@@ -279,6 +305,7 @@ impl ClientSession {
             desktop_size: DesktopSize::default(),
             events: VecDeque::new(),
             transmit: VecDeque::new(),
+            unsent: VecDeque::new(),
             encrypted: false,
             failed: None,
         }
@@ -294,7 +321,41 @@ impl ClientSession {
         }
     }
 
-    /// Whether the session runs inside TLS.
+    /// The host accepts the server's key: the login goes on, with an RSA key made here for this
+    /// connection alone. That takes long enough to hold up an async runtime, above all in a dev
+    /// build, so an async host calls this on a thread that may block. Does nothing unless the
+    /// session waits for the answer ([`Event::ServerKey`]), which it never does without the feature
+    /// `rsa-aes`.
+    ///
+    /// # Panics
+    ///
+    /// If the system's random number source fails.
+    pub fn accept_server_key(&mut self) {
+        #[cfg(feature = "rsa-aes")]
+        if self.waits_for_server_key_answer() {
+            let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+            let key = ClientKey::generate(&mut rng);
+            self.accept_server_key_with(key, &mut rng);
+        }
+    }
+
+    /// As [`ClientSession::accept_server_key`], with a key the host made and its own random source,
+    /// which gives the client's random number first and then the padding it is encrypted with. Use a
+    /// key for one connection only.
+    #[cfg(feature = "rsa-aes")]
+    pub fn accept_server_key_with(&mut self, key: ClientKey, rng: &mut impl rand_core::CryptoRng) {
+        if let Phase::Handshake(handshake) = &mut self.phase {
+            handshake.accept_server_key(key, rng);
+        }
+    }
+
+    #[cfg(feature = "rsa-aes")]
+    fn waits_for_server_key_answer(&self) -> bool {
+        matches!(&self.phase, Phase::Handshake(handshake) if handshake.server_key().is_some())
+    }
+
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after an RSA-AES login
+    /// that protected the credentials alone (security types 6 and 130).
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
     }
@@ -375,9 +436,14 @@ impl ClientSession {
 
     pub(crate) fn unsent(&mut self) -> &mut VecDeque<u8> {
         if let Phase::Handshake(handshake) = &mut self.phase {
-            prepend(handshake.take_transmit(), &mut self.transmit);
+            self.unsent.extend(handshake.take_transmit());
         }
-        &mut self.transmit
+        if !self.transmit.is_empty() {
+            let sealed = self.channel.seal(self.transmit.make_contiguous());
+            self.transmit.clear();
+            self.unsent.extend(sealed);
+        }
+        &mut self.unsent
     }
 
     /// Next event for the host, if any.
@@ -386,23 +452,28 @@ impl ClientSession {
     }
 
     fn process(&mut self, data: &[u8]) -> Result<(), Error> {
-        let data = match &mut self.phase {
-            Phase::Handshake(handshake) => {
-                let waited = handshake.wants_tls();
-                let Some(init) = handshake.receive(data).map_err(Error::Handshake)? else {
-                    if handshake.wants_tls() && !waited {
-                        self.events.push_back(Event::StartTls);
-                    }
-                    return Ok(());
-                };
-                let remaining = handshake.take_remaining();
-                prepend(handshake.take_transmit(), &mut self.transmit);
-                self.start_messages(init)?;
-                remaining
-            }
-            Phase::Messages { .. } => data.to_vec(),
-        };
-        self.read_messages(&data)
+        self.clipboard.new_input();
+        if let Phase::Handshake(handshake) = &mut self.phase {
+            let waited = awaited_from_host(handshake).is_some();
+            let Some(init) = handshake.receive(data).map_err(Error::Handshake)? else {
+                if !waited {
+                    self.events.extend(awaited_from_host(handshake));
+                }
+                return Ok(());
+            };
+            let remaining = handshake.take_remaining();
+            self.unsent.extend(handshake.take_transmit());
+            self.encrypted = handshake.is_encrypted();
+            self.channel = handshake.take_channel();
+            self.start_messages(init)?;
+            self.read_messages(&remaining)?;
+        } else {
+            self.channel.receive(data);
+        }
+        while let Some(content) = self.channel.read().map_err(|e| Error::Message(e.into()))? {
+            self.read_messages(&content)?;
+        }
+        Ok(())
     }
 
     fn start_messages(&mut self, init: ServerInit) -> Result<(), Error> {
@@ -450,7 +521,6 @@ impl ClientSession {
         else {
             return Ok(());
         };
-        self.clipboard.new_input();
         received.extend_from_slice(data);
         let mut start = 0;
         loop {
@@ -556,10 +626,12 @@ fn cursor(
     }))
 }
 
-fn prepend(first: Vec<u8>, rest: &mut VecDeque<u8>) {
-    let mut bytes = VecDeque::from(first);
-    bytes.append(rest);
-    *rest = bytes;
+fn awaited_from_host(handshake: &ClientHandshake) -> Option<Event> {
+    #[cfg(feature = "rsa-aes")]
+    if let Some(key) = handshake.server_key() {
+        return Some(Event::ServerKey(key.clone()));
+    }
+    handshake.wants_tls().then_some(Event::StartTls)
 }
 
 impl std::fmt::Display for Error {

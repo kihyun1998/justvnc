@@ -6,7 +6,7 @@ How a session gets from TCP connect to ServerInit. Client side: `justvnc_proto::
 
 - **Versions.** Only 3.3, 3.7 and 3.8 exist. Anything else a server reports (Apple's 3.889, RealVNC's 4.x/5.x, the miswritten 3.5) is interpreted as 3.3 (RFC 6143 §7.1.1, Appendix A; vnc-rs does the same). The client answers with the server's version when it is 3.7 or 3.8, and with 3.3 otherwise. It never asks for more than the server offered.
 - **Security type in 3.3.** The server decides and sends a U32: 0 (refused, followed by a reason), 1 (None) or 2 (VNC authentication). The client sends no security-type byte. Any other value is a protocol violation (`UnexpectedSecurityType`).
-- **Security type in 3.7 and 3.8.** The server lists types; the client takes the first one, in the server's order, that it can do. VNC authentication counts only when a password is configured. If VNC authentication was offered and nothing usable was, the error is `PasswordRequired`, not `NoSupportedSecurityType`. A host that can do TLS changes the first rule: "VeNCrypt", below.
+- **Security type in 3.7 and 3.8.** The server lists types; the client takes the first one, in the server's order, that it can do. VNC authentication counts only when a password is configured. If VNC authentication was offered and nothing usable was, the error is `PasswordRequired`, not `NoSupportedSecurityType`. A host that can do TLS or judge a server's key changes the first rule: "VeNCrypt" and "RSA-AES", below.
 - **SecurityResult after None.** In 3.8 the server sends SecurityResult (U32) even for security type None. In 3.3 and 3.7 it does not, and goes straight to ServerInit. Getting this wrong reads the first four bytes of ServerInit as a status and desynchronises silently.
 - **Failed authentication.** Only 3.8 follows a failed SecurityResult with a reason. 3.3 and 3.7 send the status and close, so waiting for a reason there waits forever. `SecurityFailed { reason }` is therefore an `Option`.
 - **Refusal before security.** A zero security-type count (3.7, 3.8) or a zero security type (3.3) is followed by a U32 reason length and the reason; the server then closes.
@@ -22,14 +22,56 @@ Security type 19, taken from rfbproto ("VeNCrypt") and measured against TigerVNC
 The server sends its version (two bytes), the client answers 0.2, and the server sends 0 for yes. The server then sends a U8 count and that many U32 subtypes, and the client sends the U32 it takes. For a subtype with TLS the server sends 1 for yes, and TLS starts; for None (1) and VNC authentication (2) in that list it sends no such byte, and the login goes on as it would outside VeNCrypt. Only version 0.2 is spoken.
 
 - **Which logins are taken.** The certificate subtypes: X509None (260), X509Vnc (261) and X509Plain (262), the first in the server's order that the credentials allow. Only where the server lists none of them does the client take None or VNC authentication from the list, unencrypted. Plain (256) sends the password in clear and is never taken. The anonymous TLS subtypes (257 to 259) prove nothing about who the server is and are not supported.
-- **When VeNCrypt is taken.** Only by a host that said it can do TLS (`with_tls`), and then wherever the server lists it, ahead of the server's order, because a server may list an unencrypted type first. Without `with_tls` the type is passed over, so a host without TLS sends the bytes it sent before VeNCrypt was known.
+- **When VeNCrypt is taken.** Only by a host that said it can do TLS (`with_tls`), and then wherever the server lists it, ahead of the unencrypted types, because a server may list one of those first. Where RSA-AES can be taken too, "Order of preference" below says which goes first. Without `with_tls` the type is passed over, so a host without TLS sends the bytes it sent before VeNCrypt was known.
 - **Missing credentials.** Where the server has a certificate and only the credentials are missing, the handshake fails (`PasswordRequired`, `CredentialsRequired`) instead of taking an unencrypted login. The error is about the first certificate subtype in the list.
 - **SecurityResult.** After None in VeNCrypt's list it follows the rule above: sent under 3.8, not under 3.7. After X509None it is sent under 3.7 too. Both were measured on TigerVNC (`tigervnc-3.7-vencrypt-none`, `tigervnc-3.7-vencrypt-x509none`).
 - **X509Plain.** U32 user name length, U32 password length, then both. A wrong password gives a SecurityResult of 1 with the reason "Authentication failure: invalid password or username".
 - **Bytes before TLS.** After the server's last byte in clear it waits for the client's ClientHello, so anything more is an error (`DataBeforeTls`): read as if it had come inside TLS, bytes put there by somebody on the network would count as the server's.
-- **Requiring encryption.** Every login without TLS is chosen in `choose_unencrypted`, in every version and from either list, and that is where `requiring_encryption` refuses.
+- **Requiring encryption.** Every login without TLS or RSA-AES is chosen in `choose_unencrypted`, in every version and from either list, and that is where `requiring_encryption` refuses. RSA-AES that leaves the session unencrypted (6 and 130) is passed over before that.
 
 TigerVNC's default is `TLSVnc,VncAuth`: it lists security types 19 and 2, and subtypes 258 and 2 inside VeNCrypt. With no certificate subtype in there the session is unencrypted, and `Require` fails with `EncryptionUnavailable { offered: [258, 2] }`.
+
+## RSA-AES
+
+Security types 5 (RA2), 129 (RA2_256), 6 (RA2ne) and 130 (RA2ne_256), behind the feature `rsa-aes`, taken from rfbproto ("RSA-AES Security Type") and measured against TigerVNC 1.13.1. The login is in `justvnc_proto::client` (`client/rsa_aes.rs`), and the encrypted messages in `justvnc_proto::Channel`, which `ClientSession` puts between the wire and the handshake or message reader. All of it is sans-IO, so a host wraps no stream.
+
+The server sends its RSA key. The client answers with its own key and a random number encrypted to the server's, and the server with a random number encrypted to the client's. Both derive one AES key for each direction. From then on every message is a U16 length, the content in AES-EAX, and a 16-byte code. Each side sends a hash over both RSA keys, the server says which credentials it wants, and the client sends them. For 6 and 130 encryption ends there, in both directions, before the SecurityResult.
+
+- **When it is taken.** Only by a host that said it can judge a server's key (`with_server_keys`; `Host::server_keys` in the client role). Without the feature or without that, the client sends the bytes it sent before RSA-AES was known.
+- **Order of preference (maintainer's call, #25).** 129, 5, then VeNCrypt where the host can do TLS, then 130, 6, then the unencrypted types, whatever the server's order. The maintainer was shown what it costs: a server with a certificate the operating system trusts now has its key put to the caller, and RSA-AES has no forward secrecy. The other order costs more: VeNCrypt's list may hold no certificate subtype, which is seen only once VeNCrypt is chosen, and the login is then unencrypted, or fails where encryption is required.
+- **6 and 130 leave the session unencrypted.** `is_encrypted` stays `false`, and `requiring_encryption` passes them over before anything is sent. They still go before VNC authentication, because they keep the password from the network.
+- **The random numbers** are 16 bytes for 5 and 6 and 32 bytes for 129 and 130. rfbproto does not say the latter; with 16 bytes TigerVNC closed the connection.
+- **The server's key is judged before the client sends anything but the security type.** Bytes that arrive before the answer are an error (`DataBeforeClientKey`): a server has nothing to say before it has the client's key.
+- **Key sizes.** 1024 to 8192 bits, as TigerVNC takes. The size is checked before the bytes it announces are waited for. A modulus shorter than its announced size is refused, since the fields after it are sized by the announcement.
+- **The fingerprint** is the first 8 bytes of a SHA-1 over the key message (length, modulus, exponent), in the form TigerVNC shows. The SHA-256 over the same bytes is for storing.
+- **The server's hash is checked before the credentials are sent.** A mismatch (`ServerHashMismatch`) means the server saw other keys than the client did.
+- **Credentials.** The server asks for a password (2) or a user name and a password (1). The answer is the user name, empty where it is not asked for, and the password, each after a U8 length. A missing one, or one over the 255 bytes its length can say, is an error of its own and nothing is sent. RSA-AES is chosen without a password set, too, by the order above, and the login then fails once the server asks. For 129 and 5 that keeps a session from losing its encryption silently. For 130 and 6 there is none to lose, and a server that also offers None would have let the client in with it.
+- **TigerVNC compares the password with the 8 bytes `vncpasswd` stored.** With `-RequireUsername=0` and a longer password in `vncpasswd`, logging in with the whole password fails with "Authentication failure" and with its first 8 bytes succeeds, for all four types. In VNC authentication both sides cut it, so the whole one works there. The client sends what it was given, as TigerVNC's own viewer does.
+- **TigerVNC refuses an address** after 5 connections in a row that did not log in ("Too many security failures"). One the client closed before it chose a security type counts too. The interop container with an RSA key raises `BlacklistThreshold`.
+- **A changed message** fails its code: `AlteredMessage`, in the login and after it. The length is covered by the code but has to be believed until the whole message is there. During the login the client therefore takes no message longer than the one it waits for, so a length that grew fails at once. After the login it waits for up to 65535 bytes.
+- **Messages are decrypted one at a time**, so that a reply to an earlier message is sent whether or not a later one, already received, was changed.
+- **A message to the server** holds at most 8192 bytes, the size TigerVNC keeps to. A message boundary means nothing to RFB in either direction. neatvnc, the library wayvnc uses, takes less: with 0.7.1 and 1.0.4 a message above about 4096 bytes and the input after it never arrived, without an error, and one of 8192 closed the connection.
+- **`Channel::seal` counts messages**, so what it returned has to be sent whole and in order. The session keeps sealed bytes apart from the ones still to be sealed, and a send that was cut short goes on where it stopped.
+
+The client's key has 2048 bits, is made for each connection and is dropped with the login (maintainer's call, #25, with the times below). The `rsa` crate is 0.10.0 or later, because earlier versions leak the private key through timing (RUSTSEC-2023-0071). Its `pkcs1v15_decrypt` is not blinded without the crate's own random source, which `justvnc-proto` leaves out for wasm; each key here decrypts one number and is gone, so there is no series of decryptions to time. Where the padding is wrong it returns made-up bytes instead of an error, so a changed random number is seen as a wrong length or as a hash message that does not decrypt, both `AlteredMessage`.
+
+`justvnc-proto` has no random source. `ClientHandshake::accept_server_key` takes the client's key and random numbers from the caller, and `ClientSession::accept_server_key` gets both from the operating system (`getrandom`). `accept_server_key_with` is for a host that has its own, and for tests.
+
+Measured on an i7-14700K with rsa 0.10.0 (#25):
+
+| | release build | dev build |
+|---|---|---|
+| making a 2048-bit key | median 92 ms, at most 264 ms (n=60) | median 543 ms |
+| 3072 bits | 320 ms | |
+| 4096 bits | 676 ms | |
+| decrypting AES-256-EAX, 8192-byte messages | 437 MB/s | 4 MB/s |
+| decrypting AES-128-EAX, 8192-byte messages | 505 MB/s | |
+
+That is why the tokio driver makes the key on Tokio's blocking threads (`spawn_blocking`).
+
+The expected bytes in `crates/justvnc-client/tests/rsa_aes.rs` come from pycryptodome (`interop/rsa_aes_answers.py`). With both random numbers fixed, every encrypted message is fixed but the two hashes, which depend on the RSA keys; those are made when the tests run.
+
+RealVNC's own server was not tried. It gives its version as 4.x or 5.x, which counts as 3.3 here ("Versions", above), and 3.3 has no list to choose RSA-AES from.
 
 ## TLS in the tokio driver
 
@@ -60,4 +102,4 @@ Recorded with `interop/record_handshake.py` and named `<server>-<version>-<case>
 
 ## Local interop
 
-A TightVNC Server on the developer machine may already own port 5900, and a probe there silently talks to it instead of the container. Publish the containers on other ports (`-p 15900:5900`, `-p 15901:5900`, `-p 15902:5900`) and point `JUSTVNC_TIGERVNC_ADDR`, `JUSTVNC_TIGERVNC_AUTH_ADDR` and `JUSTVNC_TIGERVNC_TLS_ADDR` at them. CI has no such server and uses 5900 to 5902.
+A TightVNC Server on the developer machine may already own port 5900, and a probe there silently talks to it instead of the container. Publish the containers on other ports (`-p 15900:5900` to `-p 15903:5900`) and point `JUSTVNC_TIGERVNC_ADDR`, `JUSTVNC_TIGERVNC_AUTH_ADDR`, `JUSTVNC_TIGERVNC_TLS_ADDR` and `JUSTVNC_TIGERVNC_RSA_ADDR` at them. CI has no such server and uses 5900 to 5903.

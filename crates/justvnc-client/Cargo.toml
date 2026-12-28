@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"], optional = true }
+getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
 justvnc-decode.workspace = true
 justvnc-proto.workspace = true
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
@@ -26,14 +27,21 @@ tls = [
     "dep:rustls-platform-verifier",
     "dep:tokio-rustls",
 ]
+# RSA-AES logins: encryption with nothing but a key the server has, in pure Rust.
+rsa-aes = ["dep:getrandom", "justvnc-proto/rsa-aes", "tokio?/rt"]
 # Tight JPEG: decodes it and asks for it (ClientConfig::jpeg_quality).
 jpeg = ["justvnc-decode/jpeg"]
 
 [dev-dependencies]
+aes = "0.9.4"
 arboard = "3.7"
+eax = { version = "0.6.1", default-features = false }
 flate2 = "1.1"
 minifb = "0.29"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 tokio = { version = "1.54.0", features = ["macros", "rt", "net", "time", "rt-multi-thread", "sync"] }
 
 [[example]]

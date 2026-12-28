@@ -29,6 +29,8 @@ frames = ["record", "client", "justvnc-record/frames"]
 tokio = ["justvnc-client?/tokio", "justvnc-server?/tokio", "justvnc-proxy?/tokio"]
 # TLS in the client role's tokio driver, with rustls; includes that driver.
 tls = ["justvnc-client?/tls"]
+# RSA-AES in the client role, in pure Rust.
+rsa-aes = ["justvnc-client?/rsa-aes"]
 # Tight JPEG, for the client role and the decoder.
 jpeg = ["justvnc-client?/jpeg", "justvnc-decode?/jpeg"]
 

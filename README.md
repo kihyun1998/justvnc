@@ -18,11 +18,12 @@ Nothing is on by default. Turn on the roles you use:
 | `frames` | Recordings exported as PNG keyframes and changed regions, with an index |
 | `tokio` | the Tokio drivers of whichever roles are on |
 | `tls` | TLS for the client role's Tokio driver, with rustls; includes that driver |
+| `rsa-aes` | RSA-AES (RA2) logins for the client role, for servers with an RSA key and no certificate, in pure Rust |
 | `jpeg` | Tight JPEG for the client role and the decoder, in pure Rust |
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
 
 ## Client
 
@@ -67,7 +68,7 @@ justvnc = { version = "0.0.0", features = ["client", "tls"] }
 ```
 
 ```rust,no_run
-use justvnc::client::tokio::{UntrustedCertificate, connect_tls};
+use justvnc::client::tokio::{UntrustedIdentity, connect_tls};
 use justvnc::client::{ClientConfig, Encryption};
 use tokio::net::TcpStream;
 
@@ -83,7 +84,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         encryption: Encryption::Require,
         ..ClientConfig::default()
     };
-    let accept = |certificate: UntrustedCertificate| async move { certificate.sha256 == KNOWN };
+    let accept = |identity: UntrustedIdentity| async move {
+        match identity {
+            UntrustedIdentity::Certificate(certificate) => certificate.sha256 == KNOWN,
+            // Comes only with the feature `rsa-aes`.
+            UntrustedIdentity::ServerKey(key) => key.sha256 == KNOWN,
+        }
+    };
     let connection = connect_tls(stream, "vnc.example", config, accept).await?;
     assert!(connection.is_encrypted());
     Ok(())
@@ -92,7 +99,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Your function does not see every certificate. One that the operating system trusts for the server's name is accepted without it, so a stored fingerprint is not compared there. One of X.509 version 1 ends the connection with an error, because the TLS library takes only version 3.
 
-No credential is sent before the certificate is accepted. By default (`Encryption::Prefer`) a server without a certificate is still logged in to, unencrypted, and `is_encrypted` says so. TigerVNC's default settings are such a server: its encryption is anonymous, which this crate does not support. `Encryption::Require` makes that an error instead.
+No credential is sent before the certificate or the key is accepted. By default (`Encryption::Prefer`) a server that offers no encrypted login this crate can do is still logged in to, unencrypted, and `is_encrypted` says so. TigerVNC's default settings are such a server: its encryption is anonymous, which this crate does not support. `Encryption::Require` makes that an error instead.
+
+With the `rsa-aes` feature, `connect_tls` also logs in to a server that has an RSA key and no certificate, as TigerVNC can be set up (RSA-AES, also known as RA2). `connect_rsa_aes` needs `tokio` instead of `tls`, and takes no certificate. Nothing vouches for a key, so your function is asked about every one. `ServerKey::fingerprint` is the one TigerVNC shows, for a person to compare; store `sha256`.
+
+- Where a server offers both, the RSA-AES types that encrypt the session (RA2 and RA2_256) are taken before the certificate login. A server whose certificate the operating system trusts then has its key put to your function.
+- The types RA2ne and RA2ne_256 protect the login alone. They are taken only where the server offers neither of the other two nor, with `connect_tls`, VeNCrypt; `is_encrypted` is `false` after them, and `Encryption::Require` refuses them.
+- RSA-AES has no forward secrecy: whoever records a session and later gets hold of both private keys, the server's and the client's, can read it. The client makes a new key for each connection and drops it after the login.
+- A dev build decrypts at about 4 MB/s, which full-screen updates exceed: use a release build for them.
 
 ## Server
 

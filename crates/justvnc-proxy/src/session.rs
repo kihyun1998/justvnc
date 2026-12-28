@@ -113,7 +113,7 @@ pub struct ProxySession<T = ForwardAll> {
 enum Phase {
     Handshake {
         viewer: ServerHandshake,
-        target: Option<ClientHandshake>,
+        target: Option<Box<ClientHandshake>>,
         /// The Target's ServerInit, once its handshake is done.
         desktop: Option<ServerInit>,
         /// Target bytes received before there was a target handshake to give them to.
@@ -243,7 +243,8 @@ impl<T: Tap> ProxySession<T> {
             ..
         } = &mut self.phase
         {
-            *target = Some(ClientHandshake::new(self.shared, password, self.limits));
+            let handshake = ClientHandshake::new(self.shared, password, self.limits);
+            *target = Some(Box::new(handshake));
         }
         let early = match &mut self.phase {
             Phase::Handshake { early_target, .. } => std::mem::take(early_target),

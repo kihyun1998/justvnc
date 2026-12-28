@@ -7,7 +7,7 @@ mod common;
 
 use common::tls::{Identity, certificate_authority, serve_tls};
 use justvnc_client::ClientConfig;
-use justvnc_client::tokio::{ConnectError, connect_tls};
+use justvnc_client::tokio::{ConnectError, UntrustedIdentity, connect_tls};
 use rcgen::SanType;
 use rcgen::string::Ia5String;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -29,7 +29,10 @@ async fn connect_to(name: &str, identity: Identity) -> (Result<(), ConnectError>
         tls
     };
     let mut reason = None;
-    let ask = |untrusted: justvnc_client::tokio::UntrustedCertificate| {
+    let ask = |identity: UntrustedIdentity| {
+        let UntrustedIdentity::Certificate(untrusted) = identity else {
+            panic!("asked about {identity:?}");
+        };
         reason = Some(untrusted.reason);
         async { false }
     };

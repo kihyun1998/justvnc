@@ -1,18 +1,19 @@
 //! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse,
 //! forwards keyboard, mouse and clipboard, and asks the Target for the window's size.
 //!
-//! cargo run -p justvnc-client --features tls --example viewer -- HOST:PORT
+//! cargo run -p justvnc-client --features tls,rsa-aes --example viewer -- HOST:PORT
 //!
 //! Set JUSTVNC_PASSWORD for VNC authentication, and JUSTVNC_USERNAME too for a server that asks for
-//! both. The session is encrypted where the server has a certificate; one that is not trusted is
-//! shown on the terminal, and only the answer "yes" goes on.
+//! both. The session is encrypted where the server has a certificate or, with the feature `rsa-aes`,
+//! an RSA key. A certificate that is not trusted and every key are shown on the terminal, and only
+//! the answer "yes" goes on.
 
 use std::error::Error;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use justvnc_client::tokio::{
-    RequestDesktopSizeError, SendCutTextError, UntrustedCertificate, connect_tls,
+    RequestDesktopSizeError, SendCutTextError, UntrustedIdentity, connect_tls,
 };
 use justvnc_client::{
     ClientConfig, Cursor, DesktopSizeAnswer, Event, Framebuffer, Password, PixelFormat, Rect,
@@ -94,19 +95,31 @@ fn main() {
     run_window(command_tx, update_rx);
 }
 
-/// Shows a certificate that is not trusted on the terminal, and asks.
-async fn ask_on_the_terminal(certificate: UntrustedCertificate) -> bool {
-    let fingerprint: Vec<String> = certificate
-        .sha256
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect();
+/// Shows a certificate that is not trusted, or a server's key, on the terminal, and asks.
+async fn ask_on_the_terminal(identity: UntrustedIdentity) -> bool {
+    let (what, sha256) = match identity {
+        UntrustedIdentity::Certificate(certificate) => (
+            format!(
+                "the server's certificate is not trusted: {}",
+                certificate.reason
+            ),
+            certificate.sha256,
+        ),
+        UntrustedIdentity::ServerKey(key) => (
+            format!(
+                "the server has an RSA key, which nothing vouches for\n\
+                 its fingerprint: {}",
+                key.fingerprint
+            ),
+            key.sha256,
+        ),
+    };
+    let sha256: Vec<String> = sha256.iter().map(|b| format!("{b:02X}")).collect();
     eprintln!(
-        "the server's certificate is not trusted: {}\n\
+        "{what}\n\
          its SHA-256 fingerprint: {}\n\
          type yes to connect all the same:",
-        certificate.reason,
-        fingerprint.join(":")
+        sha256.join(":")
     );
     let answer = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
