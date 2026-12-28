@@ -13,35 +13,9 @@ use justvnc_proto::{
 use crate::clipboard::Clipboard;
 use crate::continuous_updates::{ContinuousUpdates, ContinuousUpdatesError};
 use crate::desktop_size::{DesktopSize, DesktopSizeAnswer, DesktopSizeError};
+use crate::encoding_list::EncodingList;
 use crate::fence::Fences;
-
-const PSEUDO_ENCODINGS: [i32; 5] = [
-    encoding::DESKTOP_SIZE,
-    encoding::LAST_RECT,
-    encoding::EXTENDED_CLIPBOARD,
-    encoding::FENCE,
-    encoding::CONTINUOUS_UPDATES,
-];
-
-const CURSOR_ENCODINGS: [i32; 2] = [encoding::CURSOR_WITH_ALPHA, encoding::CURSOR];
-
-fn encodings(config: &ClientConfig) -> Vec<i32> {
-    let mut encodings = PSEUDO_ENCODINGS.to_vec();
-    if config.desktop_size_requests {
-        encodings.push(encoding::EXTENDED_DESKTOP_SIZE);
-    }
-    if config.cursor {
-        encodings.extend(CURSOR_ENCODINGS);
-    }
-    encodings.extend(config.encodings.iter().map(|e| e.number()));
-    #[cfg(feature = "jpeg")]
-    if let Some(level) = config.jpeg_quality
-        && config.encodings.contains(&Encoding::Tight)
-    {
-        encodings.push(encoding::JPEG_QUALITY_LOWEST + i32::from(level.min(9)));
-    }
-    encodings
-}
+use crate::outbox::Outbox;
 
 /// An encoding the session can ask the server for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +28,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    fn number(self) -> i32 {
+    pub(crate) fn number(self) -> i32 {
         match self {
             Self::Raw => encoding::RAW,
             Self::CopyRect => encoding::COPY_RECT,
@@ -118,8 +92,13 @@ pub struct ClientConfig {
     /// and no pixels, and the picture comes with the next incremental request. A host that asks
     /// for one full update and saves it would save a black picture.
     pub desktop_size_requests: bool,
+    /// Share the clipboard with the server, both ways. On by default. Off, the session sends no
+    /// clipboard message and reports no clipboard event, whatever the server sends.
+    /// [`ClientSession::set_clipboard`] changes it during the session.
+    pub clipboard: bool,
     /// JPEG quality level to ask for, 0 (lowest) to 9 (highest); above 9 is taken as 9. Without
     /// one, servers send no JPEG. Asked for only when `encodings` holds Tight.
+    /// [`ClientSession::set_jpeg_quality`] changes it during the session.
     #[cfg(feature = "jpeg")]
     pub jpeg_quality: Option<u8>,
 }
@@ -141,6 +120,7 @@ impl Default for ClientConfig {
             ],
             cursor: true,
             desktop_size_requests: false,
+            clipboard: true,
             #[cfg(feature = "jpeg")]
             jpeg_quality: Some(8),
         }
@@ -205,7 +185,8 @@ pub enum Event {
     CutText(String),
     /// The server says it takes clipboard text in UTF-8: from now on
     /// [`ClientSession::send_cut_text`] does not fail with [`CutTextError::NotLatin1`]. It comes
-    /// some time after `Connected`, and not at all from a server that takes only Latin-1.
+    /// some time after `Connected`, and not at all from a server that takes only Latin-1. It comes
+    /// again each time [`ClientSession::set_clipboard`] turns the clipboard on.
     ServerTakesUtf8,
     /// The server's clipboard text was longer than `Limits::max_cut_text_length` and was dropped.
     CutTextTooLong,
@@ -252,6 +233,8 @@ pub enum CutTextError {
     /// The text is longer than the `max` bytes the server takes unasked, and the server cannot be
     /// told that there is text to ask for. It still gets the text if it asks.
     TooLong { max: u32 },
+    /// The clipboard is off ([`ClientConfig::clipboard`], [`ClientSession::set_clipboard`]).
+    ClipboardOff,
 }
 
 /// The client role as a state machine: bytes in, events and bytes to send out. Its `Debug` output
@@ -265,13 +248,13 @@ pub struct ClientSession {
     channel: Channel,
     requested_format: Option<PixelFormat>,
     limits: Limits,
-    encodings: Vec<i32>,
+    encodings: EncodingList,
     clipboard: Clipboard,
     desktop_size: DesktopSize,
     continuous_updates: ContinuousUpdates,
     fences: Fences,
     events: VecDeque<Event>,
-    transmit: VecDeque<u8>,
+    transmit: Outbox,
     unsent: VecDeque<u8>,
     encrypted: bool,
     failed: Option<Error>,
@@ -301,7 +284,7 @@ impl ClientSession {
     /// VeNCrypt, and VeNCrypt before RSA-AES that encrypts the login alone (130 and 6). It passes
     /// those last two over where it has no password and the server offers None as well.
     pub fn with_host(config: ClientConfig, host: Host) -> Self {
-        let encodings = encodings(&config);
+        let encodings = EncodingList::new(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
         if let Some(username) = config.username {
             handshake = handshake.with_username(username);
@@ -322,12 +305,12 @@ impl ClientSession {
             requested_format: config.pixel_format,
             limits: config.limits,
             encodings,
-            clipboard: Clipboard::default(),
+            clipboard: Clipboard::new(config.clipboard),
             desktop_size: DesktopSize::default(),
             continuous_updates: ContinuousUpdates::default(),
             fences: Fences::default(),
             events: VecDeque::new(),
-            transmit: VecDeque::new(),
+            transmit: Outbox::default(),
             unsent: VecDeque::new(),
             encrypted: false,
             failed: None,
@@ -398,7 +381,7 @@ impl ClientSession {
     /// Asks the server for the contents of `area`: everything, or only what changed.
     pub fn request_update(&mut self, incremental: bool, area: Rect) {
         self.transmit
-            .extend(client_message::framebuffer_update_request(
+            .push(client_message::framebuffer_update_request(
                 incremental,
                 area,
             ));
@@ -406,25 +389,69 @@ impl ClientSession {
 
     /// Tells the server that `keysym` (an X11 keysym) was pressed or released.
     pub fn key_event(&mut self, down: bool, keysym: u32) {
-        self.transmit
-            .extend(client_message::key_event(down, keysym));
+        self.transmit.push(client_message::key_event(down, keysym));
     }
 
     /// Tells the server where the pointer is and which buttons are held: buttons 1 to 8 are
     /// bits 0 to 7, and a wheel step is a press and release of button 4 (up) or 5 (down).
     pub fn pointer_event(&mut self, buttons: u8, x: u16, y: u16) {
         self.transmit
-            .extend(client_message::pointer_event(buttons, x, y));
+            .push(client_message::pointer_event(buttons, x, y));
     }
 
     /// Gives the server new clipboard text. Fails, sending nothing, where the text does not fit
-    /// Latin-1 and the server has not said it takes UTF-8 ([`Event::ServerTakesUtf8`]), or where
-    /// the text is longer than the server takes.
+    /// Latin-1 and the server has not said it takes UTF-8 ([`Event::ServerTakesUtf8`]), where the
+    /// text is longer than the server takes, or where the clipboard is off.
     ///
     /// `Ok` does not mean the text arrived. Some servers, x11vnc among them, say they take UTF-8
     /// and then ignore it: text outside Latin-1 can be lost there without an error.
     pub fn send_cut_text(&mut self, text: &str) -> Result<(), CutTextError> {
         self.clipboard.send(text, &mut self.transmit)
+    }
+
+    /// Turns the clipboard off or on. A session starts as [`ClientConfig::clipboard`] says, and
+    /// nothing happens where it already is as asked.
+    ///
+    /// Off, no clipboard message is sent and no clipboard event reported. What still waited to be
+    /// sent or reported is dropped, and the server is not told: a program there that asks for the
+    /// host's text gets no answer.
+    ///
+    /// Turned on again, the session asks the server anew what it takes, and
+    /// [`Event::ServerTakesUtf8`] comes again. Neither side's text is caught up on: give the host's
+    /// current text to [`ClientSession::send_cut_text`], and the server's comes when it next
+    /// changes.
+    pub fn set_clipboard(&mut self, on: bool) {
+        if on == self.clipboard.is_on() {
+            return;
+        }
+        if on {
+            self.events.extend(self.clipboard.turn_on());
+            self.encodings.extended_clipboard = true;
+            if self.list_sent() {
+                self.send_encodings();
+            }
+        } else {
+            let mut never_sent = self.transmit.drop_clipboard();
+            never_sent.extend(self.fences.drop_clipboard());
+            self.clipboard.turn_off(&never_sent);
+            self.drop_clipboard_events();
+            if !self.list_sent() {
+                self.encodings.extended_clipboard = false;
+            }
+        }
+    }
+
+    /// Asks the server for another JPEG quality, or with `None` for no JPEG, as
+    /// [`ClientConfig::jpeg_quality`] does from the start. Updates on their way still have the old
+    /// one. Sends nothing where the server would see no difference, as without Tight among
+    /// [`ClientConfig::encodings`].
+    #[cfg(feature = "jpeg")]
+    pub fn set_jpeg_quality(&mut self, level: Option<u8>) {
+        let before = self.encodings.numbers();
+        self.encodings.jpeg_quality = level;
+        if self.list_sent() && self.encodings.numbers() != before {
+            self.send_encodings();
+        }
     }
 
     /// Asks the server to make its desktop `width` x `height`, as one screen: where it had several,
@@ -485,8 +512,7 @@ impl ClientSession {
             Phase::Handshake(handshake) => self.unsent.extend(handshake.take_transmit()),
             Phase::Messages { .. } if self.transmit.is_empty() => {}
             Phase::Messages { .. } => {
-                let sealed = self.channel.seal(self.transmit.make_contiguous());
-                self.transmit.clear();
+                let sealed = self.channel.seal(&self.transmit.take_bytes());
                 self.unsent.extend(sealed);
             }
         }
@@ -535,24 +561,23 @@ impl ClientSession {
         if !format.true_colour || !format.is_valid() {
             return Err(Error::UnsupportedPixelFormat(format));
         }
-        let given_during_login = std::mem::take(&mut self.transmit);
+        let mut given_during_login = std::mem::take(&mut self.transmit);
         if let Some(requested) = &self.requested_format {
             self.transmit
-                .extend(client_message::set_pixel_format(requested));
+                .push(client_message::set_pixel_format(requested));
         }
-        self.transmit
-            .extend(client_message::set_encodings(&self.encodings));
-        self.transmit.extend(given_during_login);
+        self.send_encodings();
+        self.transmit.append(&mut given_during_login);
         let mut reader = ServerMessageReader::new(&format, init.width, init.height, self.limits)
             .with_last_rect()
             .with_extended_clipboard()
             .with_oversized_cut_text()
             .with_fence()
             .with_continuous_updates();
-        if self.encodings.contains(&encoding::CURSOR) {
+        if self.encodings.cursor {
             reader = reader.with_cursor();
         }
-        if self.encodings.contains(&encoding::EXTENDED_DESKTOP_SIZE) {
+        if self.encodings.extended_desktop_size {
             reader = reader.with_extended_desktop_size();
         }
         self.phase = Phase::Messages {
@@ -564,6 +589,32 @@ impl ClientSession {
         };
         self.events.push_back(Event::Connected(init));
         Ok(())
+    }
+
+    fn drop_clipboard_events(&mut self) {
+        let mut kept = 0;
+        self.events.retain(|event| {
+            let about_clipboard = matches!(
+                event,
+                Event::CutText(_) | Event::CutTextTooLong | Event::ServerTakesUtf8
+            );
+            if about_clipboard {
+                self.fences.event_dropped(kept);
+            } else {
+                kept += 1;
+            }
+            !about_clipboard
+        });
+        self.fences.release(&mut self.transmit);
+    }
+
+    fn list_sent(&self) -> bool {
+        matches!(self.phase, Phase::Messages { .. })
+    }
+
+    fn send_encodings(&mut self) {
+        self.transmit
+            .push(client_message::set_encodings(&self.encodings.numbers()));
     }
 
     fn read_messages(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -628,10 +679,15 @@ impl ClientSession {
                 } => Event::Cursor(cursor(rect, encoding, &data, format).map_err(Error::Decode)?),
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
-                Framed::CutText(text) => self.clipboard.receive_latin1(&text),
+                Framed::CutText(text) => {
+                    self.events.extend(self.clipboard.receive_latin1(&text));
+                    continue;
+                }
                 Framed::OversizedCutText { left } => {
                     *dropping = left as usize;
-                    self.clipboard.receive_oversized_latin1()
+                    self.events
+                        .extend(self.clipboard.receive_oversized_latin1());
+                    continue;
                 }
                 Framed::ExtendedCutText(message) => {
                     let max = self.limits.max_cut_text_length;
@@ -640,15 +696,13 @@ impl ClientSession {
                         .clipboard
                         .receive(&message, max, transmit)
                         .map_err(Error::Decode)?;
-                    let Some(event) = event else { continue };
-                    event
+                    self.events.extend(event);
+                    continue;
                 }
                 Framed::OversizedExtendedCutText { flags, left } => {
                     *dropping = left as usize;
-                    let Some(event) = self.clipboard.receive_oversized(flags) else {
-                        continue;
-                    };
-                    event
+                    self.events.extend(self.clipboard.receive_oversized(flags));
+                    continue;
                 }
                 Framed::EndOfContinuousUpdates => self.continuous_updates.receive_end(),
                 Framed::Fence { flags, payload } => {
@@ -733,6 +787,7 @@ impl std::fmt::Display for CutTextError {
                 f,
                 "the clipboard text is longer than the {max} bytes the server takes"
             ),
+            Self::ClipboardOff => f.write_str("the clipboard is turned off"),
         }
     }
 }
@@ -741,7 +796,7 @@ impl std::error::Error for CutTextError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotLatin1(e) => e.source(),
-            Self::TooLong { .. } => None,
+            Self::TooLong { .. } | Self::ClipboardOff => None,
         }
     }
 }

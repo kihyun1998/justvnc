@@ -3,8 +3,10 @@
 mod clipboard;
 mod continuous_updates;
 mod desktop_size;
+mod encoding_list;
 mod fence;
 mod framebuffer;
+mod outbox;
 mod session;
 
 pub use continuous_updates::ContinuousUpdatesError;

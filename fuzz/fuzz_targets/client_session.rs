@@ -4,9 +4,11 @@
 //! password is set; bit 1, no JPEG quality is asked for; bits 2 and 3, the pixel format asked for
 //! (the server's own, 16-bit, 8-bit, or 32-bit big-endian); bit 4, the host sends clipboard text
 //! after each chunk; bit 5, the host turns desktop size requests on and makes one after each chunk;
-//! bit 6, the host turns continuous updates on after each chunk.
+//! bit 6, the host turns continuous updates on after each chunk; bit 7, the host turns the clipboard
+//! off or on, in turn, and asks for another JPEG quality after each chunk.
 //!
-//! None of the host's text may be sent before the session reports that it is connected.
+//! None of the host's text may be sent before the session reports that it is connected, and no
+//! clipboard event reported while the clipboard is off.
 #![no_main]
 
 use justvnc_client::{ClientConfig, ClientSession, Event};
@@ -51,10 +53,19 @@ fuzz_target!(|data: &[u8]| {
         usize::from(chunk)
     };
     let mut connected = false;
-    for piece in server.chunks(size) {
+    let mut clipboard = true;
+    for (count, piece) in server.chunks(size).enumerate() {
         let result = session.receive(piece);
         while let Some(event) = session.poll_event() {
             connected |= matches!(event, Event::Connected(_));
+            let about_clipboard = matches!(
+                event,
+                Event::CutText(_) | Event::CutTextTooLong | Event::ServerTakesUtf8
+            );
+            assert!(
+                clipboard || !about_clipboard,
+                "reported {event:?} while the clipboard is off"
+            );
         }
         if flags & 16 != 0 {
             let _ = session.send_cut_text("caf\u{e9}\nline2");
@@ -70,6 +81,11 @@ fuzz_target!(|data: &[u8]| {
                 width: 640,
                 height: 480,
             });
+        }
+        if flags & 128 != 0 {
+            clipboard = !clipboard;
+            session.set_clipboard(clipboard);
+            session.set_jpeg_quality(Some((count % 11) as u8));
         }
         while let Some(sent) = session.poll_transmit() {
             assert!(

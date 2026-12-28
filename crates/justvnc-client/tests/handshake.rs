@@ -134,6 +134,28 @@ fn offers_extended_desktop_size_when_the_host_asks_for_desktop_sizes() {
 }
 
 #[test]
+fn leaves_extended_clipboard_out_where_the_clipboard_is_off() {
+    let mut session = ClientSession::new(ClientConfig {
+        encodings: vec![Encoding::Zrle],
+        cursor: false,
+        clipboard: false,
+        ..ClientConfig::default()
+    });
+
+    receive(&mut session, TIGERVNC_NONE).unwrap();
+
+    // DesktopSize (-223), LastRect (-224), Fence (-312), ContinuousUpdates (-313) and ZRLE (16).
+    let set_encodings = [
+        2, 0, 0, 5, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x20, 0xff, 0xff, 0xfe, 0xc8, 0xff,
+        0xff, 0xfe, 0xc7, 0, 0, 0, 16,
+    ];
+    assert_eq!(
+        drain_transmit(&mut session),
+        [&b"RFB 003.008\n\x01\x01"[..], &set_encodings].concat()
+    );
+}
+
+#[test]
 fn answers_a_nonstandard_server_version_with_3_3() {
     // RFC 6143 7.1.1: versions other than 3.3, 3.7 and 3.8 are interpreted as 3.3.
     for version in [

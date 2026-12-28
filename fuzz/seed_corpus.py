@@ -118,6 +118,8 @@ def main():
         if "extended-clipboard" in name:
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-sends", bytes([16, chunk]) + b + ASKS)
+                write("client_session", f"{name}-{chunk}-switches",
+                      bytes([16 | 128, chunk]) + b + ASKS + b[end:])
                 write("client_session", f"{name}-{chunk}-libvncserver",
                       bytes([16, chunk]) + b[:end] + LIBVNCSERVER_CAPS + ASKS)
                 write("client_session", f"{name}-{chunk}-small-size",

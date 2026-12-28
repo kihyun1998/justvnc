@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::connected;
 use justvnc_client::{ClientConfig, ClientSession, Encoding, Event, Rect, Rectangle};
 
 /// TigerVNC (256x128) answering two full updates of `make_zrle_image.py`'s image in Tight, with
@@ -98,13 +99,22 @@ fn decodes_tigervncs_jpeg_as_libjpeg_does() {
 
 fn set_encodings(config: ClientConfig) -> Vec<i32> {
     let mut session = ClientSession::new(config);
+    first_set_encodings(&mut session)
+}
+
+fn first_set_encodings(session: &mut ClientSession) -> Vec<i32> {
     // Up to the end of ServerInit; SetEncodings follows the 14 handshake bytes it sends.
     let start = 12 + 1 + usize::from(SERVER[12]) + 4;
     let name = u32::from_be_bytes(SERVER[start + 20..start + 24].try_into().unwrap()) as usize;
     session.receive(&SERVER[..start + 24 + name]).unwrap();
-    let transmit = common::drain_transmit(&mut session);
-    transmit[14 + 4..]
-        .as_chunks::<4>()
+    encodings_in(&common::drain_transmit(session)[14..])
+}
+
+/// The list in `message`, one SetEncodings (RFC 6143 7.5.2) and nothing else.
+fn encodings_in(message: &[u8]) -> Vec<i32> {
+    let (header, list) = message.split_at(4);
+    assert_eq!(header, [2, 0, 0, (list.len() / 4) as u8]);
+    list.as_chunks::<4>()
         .0
         .iter()
         .map(|e| i32::from_be_bytes(*e))
@@ -143,4 +153,86 @@ fn asks_for_a_jpeg_quality_only_with_tight() {
         "{without:?}"
     );
     assert_eq!(with.last(), Some(&-27));
+}
+
+#[test]
+fn asks_for_another_jpeg_quality_during_the_session() {
+    let mut session = connected(ClientConfig::default());
+    let first = set_encodings(ClientConfig::default());
+    let but_quality = &first[..first.len() - 1];
+
+    // rfbproto: quality levels run from -32 (0) to -23 (9).
+    for (level, number) in [(0, -32), (9, -23), (3, -29)] {
+        session.set_jpeg_quality(Some(level));
+
+        assert_eq!(
+            encodings_in(&common::drain_transmit(&mut session)),
+            [but_quality, &[number]].concat()
+        );
+    }
+    session.set_jpeg_quality(None);
+    assert_eq!(
+        encodings_in(&common::drain_transmit(&mut session)),
+        but_quality
+    );
+}
+
+#[test]
+fn sends_no_list_where_the_jpeg_quality_changes_nothing() {
+    let mut session = connected(ClientConfig {
+        jpeg_quality: Some(9),
+        ..ClientConfig::default()
+    });
+    let mut without_tight = connected(ClientConfig {
+        encodings: vec![Encoding::Zrle],
+        ..ClientConfig::default()
+    });
+
+    session.set_jpeg_quality(Some(9));
+    session.set_jpeg_quality(Some(200));
+    without_tight.set_jpeg_quality(Some(1));
+
+    assert_eq!(common::drain_transmit(&mut session), []);
+    assert_eq!(common::drain_transmit(&mut without_tight), []);
+}
+
+#[test]
+fn asks_for_the_jpeg_quality_set_during_the_login_in_the_first_list() {
+    let mut session = ClientSession::new(ClientConfig::default());
+
+    session.set_jpeg_quality(Some(2));
+
+    assert_eq!(
+        first_set_encodings(&mut session),
+        set_encodings(ClientConfig {
+            jpeg_quality: Some(2),
+            ..ClientConfig::default()
+        })
+    );
+}
+
+const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
+
+#[test]
+fn goes_on_listing_extended_clipboard_once_it_was_listed() {
+    let mut session = connected(ClientConfig::default());
+    session.set_clipboard(false);
+
+    session.set_jpeg_quality(Some(1));
+
+    let encodings = encodings_in(&common::drain_transmit(&mut session));
+    assert!(encodings.contains(&EXTENDED_CLIPBOARD), "{encodings:?}");
+}
+
+#[test]
+fn does_not_list_extended_clipboard_with_a_new_quality_while_the_clipboard_was_never_on() {
+    let mut session = connected(ClientConfig {
+        clipboard: false,
+        ..ClientConfig::default()
+    });
+
+    session.set_jpeg_quality(Some(1));
+
+    let encodings = encodings_in(&common::drain_transmit(&mut session));
+    assert!(!encodings.contains(&EXTENDED_CLIPBOARD), "{encodings:?}");
 }

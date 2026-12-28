@@ -234,6 +234,10 @@ fn says_what_happened() {
             "the clipboard text is longer than the 1048576 bytes the server takes",
         ),
         (
+            Box::new(CutTextError::ClipboardOff),
+            "the clipboard is turned off",
+        ),
+        (
             Box::new(DesktopSizeError::Unsupported),
             "the server has not said that it takes a desktop size",
         ),

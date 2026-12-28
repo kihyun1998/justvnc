@@ -4,7 +4,7 @@ mod common;
 
 use std::io::Write;
 
-use common::{connected_with, drain_events, drain_transmit};
+use common::{INPUT, connected, connected_with, drain_events, drain_transmit, give_input};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
@@ -667,4 +667,423 @@ fn ends_the_session_at_a_malformed_message() {
         assert_eq!(session.receive(&bytes), Err(error.clone()), "{bytes:?}");
         assert_eq!(session.receive(&[]), Err(error), "the error sticks");
     }
+}
+
+fn off_from_the_start(max_cut_text_length: u32) -> ClientSession {
+    connected(ClientConfig {
+        clipboard: false,
+        limits: Limits {
+            max_cut_text_length,
+            ..Limits::default()
+        },
+        ..ClientConfig::default()
+    })
+}
+
+/// Every kind of clipboard message, for a session that takes 8 bytes of text.
+fn whatever_a_server_sends() -> Vec<Vec<u8>> {
+    vec![
+        tigervnc_caps(),
+        message(SERVER, NOTIFY | TEXT, &[]),
+        message(SERVER, REQUEST | TEXT, &[]),
+        message(SERVER, PEEK, &[]),
+        provide(b"theirs\0"),
+        provide(b"12345678\0"),
+        message(SERVER, PROVIDE | TEXT, b"not zlib"),
+        message(SERVER, PROVIDE | TEXT, &vec![0xaa; 100_000]),
+        latin1_cut_text(b"latin1"),
+        latin1_cut_text(b"123456789"),
+    ]
+}
+
+fn assert_silent(session: &mut ClientSession) {
+    for message in whatever_a_server_sends() {
+        session.receive(&message).unwrap();
+        session.receive(&[BELL]).unwrap();
+
+        let shown = &message[..message.len().min(16)];
+        assert_eq!(drain_transmit(session), [], "{shown:?}");
+        assert_eq!(drain_events(session), [Event::Bell], "{shown:?}");
+    }
+}
+
+#[test]
+fn neither_answers_nor_reports_the_servers_messages_where_the_clipboard_is_off() {
+    assert_silent(&mut off_from_the_start(8));
+}
+
+#[test]
+fn refuses_text_while_the_clipboard_is_off() {
+    let mut session = off_from_the_start(1024);
+
+    assert_eq!(
+        session.send_cut_text("latin1"),
+        Err(CutTextError::ClipboardOff)
+    );
+
+    assert_eq!(drain_transmit(&mut session), []);
+}
+
+#[test]
+fn neither_answers_nor_reports_the_servers_messages_once_turned_off() {
+    let mut session = connected_with(8);
+    session.receive(&tigervnc_caps()).unwrap();
+    session.send_cut_text("ours").unwrap();
+    drain_transmit(&mut session);
+    drain_events(&mut session);
+
+    session.set_clipboard(false);
+
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_silent(&mut session);
+    assert_eq!(
+        session.send_cut_text("latin1"),
+        Err(CutTextError::ClipboardOff)
+    );
+    assert_eq!(drain_transmit(&mut session), []);
+}
+
+/// The SetEncodings a session sends after the server's ServerInit.
+fn first_set_encodings(config: ClientConfig) -> Vec<u8> {
+    let mut session = ClientSession::new(config);
+    session
+        .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
+        .unwrap();
+    // Version, security type and ClientInit come before it.
+    drain_transmit(&mut session).split_off(14)
+}
+
+fn assert_text_crosses_both_ways(session: &mut ClientSession) {
+    session
+        .receive(&message(SERVER, NOTIFY | TEXT, &[]))
+        .unwrap();
+    assert_eq!(
+        drain_transmit(session),
+        message(CLIENT, REQUEST | TEXT, &[])
+    );
+    session.receive(&provide("서버\0".as_bytes())).unwrap();
+    assert_eq!(drain_events(session), [Event::CutText("서버".into())]);
+
+    session.send_cut_text("호스트").unwrap();
+    assert_eq!(drain_transmit(session), message(CLIENT, NOTIFY | TEXT, &[]));
+    session
+        .receive(&message(SERVER, REQUEST | TEXT, &[]))
+        .unwrap();
+    assert_eq!(sent_text(&drain_transmit(session)), "호스트\0".as_bytes());
+}
+
+#[test]
+fn shares_the_clipboard_again_once_turned_on_again() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.set_clipboard(false);
+
+    session.set_clipboard(true);
+
+    assert_eq!(
+        drain_transmit(&mut session),
+        first_set_encodings(ClientConfig::default())
+    );
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
+    session.receive(&tigervnc_caps()).unwrap();
+    assert_eq!(drain_transmit(&mut session), own_caps());
+    assert_eq!(drain_events(&mut session), []);
+    assert_text_crosses_both_ways(&mut session);
+}
+
+#[test]
+fn offers_extended_clipboard_once_turned_on_after_being_off_from_the_start() {
+    let mut session = off_from_the_start(1024);
+
+    session.set_clipboard(true);
+
+    assert_eq!(
+        drain_transmit(&mut session),
+        first_set_encodings(ClientConfig::default())
+    );
+    assert_eq!(drain_events(&mut session), []);
+    assert!(session.send_cut_text("안녕").is_err());
+    session.receive(&tigervnc_caps()).unwrap();
+    assert_eq!(drain_transmit(&mut session), own_caps());
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
+    assert_text_crosses_both_ways(&mut session);
+}
+
+#[test]
+fn takes_from_caps_that_came_while_off_what_the_server_takes() {
+    let mut session = connected_with(1024);
+    session.set_clipboard(false);
+    session.receive(&x11vnc_caps()).unwrap();
+
+    session.set_clipboard(true);
+
+    drain_transmit(&mut session);
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
+    session.send_cut_text("안녕").unwrap();
+    assert_eq!(
+        sent_text(&drain_transmit(&mut session)),
+        "안녕\0".as_bytes()
+    );
+}
+
+#[test]
+fn does_nothing_where_the_clipboard_is_already_as_asked() {
+    let mut on = after_caps(&tigervnc_caps());
+    let mut off = off_from_the_start(1024);
+
+    on.set_clipboard(true);
+    off.set_clipboard(false);
+
+    for session in [&mut on, &mut off] {
+        assert_eq!(drain_transmit(session), []);
+        assert_eq!(drain_events(session), []);
+    }
+}
+
+#[test]
+fn offers_extended_clipboard_as_the_last_call_before_the_list_goes_out_said() {
+    let off = ClientConfig {
+        clipboard: false,
+        ..ClientConfig::default()
+    };
+    for (calls, listed) in [
+        (&[false][..], &off),
+        (&[false, true], &ClientConfig::default()),
+        (&[false, true, false], &off),
+    ] {
+        let mut session = ClientSession::new(ClientConfig::default());
+        for &on in calls {
+            session.set_clipboard(on);
+        }
+
+        session
+            .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
+            .unwrap();
+
+        assert_eq!(
+            drain_transmit(&mut session)[14..],
+            first_set_encodings(listed.clone()),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn reports_no_text_that_was_on_its_way_when_the_clipboard_was_turned_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session
+        .receive(&message(SERVER, NOTIFY | TEXT, &[]))
+        .unwrap();
+    session.set_clipboard(false);
+    drain_transmit(&mut session);
+
+    session.receive(&provide(b"asked for\0")).unwrap();
+    session.set_clipboard(true);
+
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
+    session.send_cut_text("ours").unwrap();
+    session.receive(&provide(b"unasked\0")).unwrap();
+    assert!(
+        !holds_text(&mut session),
+        "the provide while off was not counted"
+    );
+}
+
+#[test]
+fn answers_a_request_with_text_given_before_the_clipboard_was_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.send_cut_text("ours").unwrap();
+    drain_transmit(&mut session);
+    session.set_clipboard(false);
+    session.set_clipboard(true);
+    drain_transmit(&mut session);
+
+    session
+        .receive(&message(SERVER, REQUEST | TEXT, &[]))
+        .unwrap();
+
+    assert_eq!(sent_text(&drain_transmit(&mut session)), b"ours\0");
+}
+
+#[test]
+fn drops_its_text_when_the_server_gets_its_own_while_the_clipboard_is_off() {
+    let announcements = [
+        message(SERVER, NOTIFY | TEXT, &[]),
+        provide(b"unasked\0"),
+        message(SERVER, PROVIDE | TEXT, &vec![0xaa; 100_000]),
+        latin1_cut_text(b"latin1"),
+        latin1_cut_text(b"123456789"),
+    ];
+    for announcement in announcements {
+        let mut session = connected_with(8);
+        session.receive(&tigervnc_caps()).unwrap();
+        session.send_cut_text("ours").unwrap();
+        drain_transmit(&mut session);
+        session.set_clipboard(false);
+
+        session.receive(&announcement).unwrap();
+        session.set_clipboard(true);
+
+        let shown = &announcement[..announcement.len().min(16)];
+        assert!(!holds_text(&mut session), "{shown:?}");
+    }
+}
+
+#[test]
+fn does_not_ask_for_text_the_server_announced_while_the_clipboard_was_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.set_clipboard(false);
+    session
+        .receive(&message(SERVER, NOTIFY | TEXT, &[]))
+        .unwrap();
+    session.set_clipboard(true);
+    drain_transmit(&mut session);
+
+    session.receive(&tigervnc_caps()).unwrap();
+
+    assert_eq!(drain_transmit(&mut session), own_caps());
+}
+
+#[test]
+fn drops_what_waits_to_be_sent_for_the_clipboard_when_turned_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.key_event(true, 0x61);
+    session.send_cut_text("ours").unwrap();
+    session.receive(&message(SERVER, PEEK, &[])).unwrap();
+    session.pointer_event(1, 2, 3);
+
+    session.set_clipboard(false);
+
+    // RFC 6143 7.5.4 and 7.5.5: KeyEvent, then PointerEvent.
+    assert_eq!(
+        drain_transmit(&mut session),
+        [4, 1, 0, 0, 0, 0, 0, 0x61, 5, 1, 0, 2, 0, 3]
+    );
+}
+
+#[test]
+fn does_not_send_text_given_during_the_login_when_turned_off_before_its_end() {
+    let mut session = ClientSession::new(ClientConfig::default());
+    give_input(&mut session);
+
+    session.set_clipboard(false);
+    session
+        .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
+        .unwrap();
+
+    let sent = drain_transmit(&mut session);
+    assert!(!sent.windows(6).any(|bytes| bytes == b"secret"), "{sent:?}");
+    assert!(sent.ends_with(&INPUT[INPUT.len() - 10..]), "{sent:?}");
+}
+
+#[test]
+fn does_not_wait_for_text_whose_request_was_never_sent() {
+    let mut session = after_caps(&tigervnc_caps());
+    session
+        .receive(&message(SERVER, NOTIFY | TEXT, &[]))
+        .unwrap();
+    session.set_clipboard(false);
+    session.set_clipboard(true);
+    session.send_cut_text("ours").unwrap();
+
+    session.receive(&provide(b"unasked\0")).unwrap();
+
+    assert!(!holds_text(&mut session));
+}
+
+#[test]
+fn reports_no_clipboard_event_the_host_had_not_taken_when_it_turned_it_off() {
+    let mut session = connected_with(8);
+    let messages = [
+        tigervnc_caps(),
+        vec![BELL],
+        latin1_cut_text(b"theirs"),
+        latin1_cut_text(b"123456789"),
+        vec![BELL],
+    ];
+    session.receive(&messages.concat()).unwrap();
+
+    session.set_clipboard(false);
+
+    assert_eq!(drain_events(&mut session), [Event::Bell, Event::Bell]);
+}
+
+#[test]
+fn takes_a_provide_that_came_before_its_request_was_sent_when_turned_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session
+        .receive(&[message(SERVER, NOTIFY | TEXT, &[]), provide(b"unasked\0")].concat())
+        .unwrap();
+
+    session.set_clipboard(false);
+
+    assert_silent(&mut session);
+}
+
+#[test]
+fn keeps_its_text_when_the_server_announces_none_while_the_clipboard_is_off() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.send_cut_text("ours").unwrap();
+    drain_transmit(&mut session);
+    session.set_clipboard(false);
+
+    session
+        .receive(&message(SERVER, NOTIFY | HTML, &[]))
+        .unwrap();
+    session
+        .receive(&message(
+            SERVER,
+            PROVIDE | HTML,
+            &flushed_stream(&sized(b"<b>")),
+        ))
+        .unwrap();
+    session.set_clipboard(true);
+
+    assert!(holds_text(&mut session));
+}
+
+#[test]
+fn forgets_text_the_server_was_not_told_of_when_turned_off() {
+    let mut during_login = ClientSession::new(ClientConfig::default());
+    during_login.send_cut_text("ours").unwrap();
+    during_login.set_clipboard(false);
+    during_login.set_clipboard(true);
+    during_login
+        .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
+        .unwrap();
+    let mut to_tigervnc = after_caps(&tigervnc_caps());
+    let mut to_x11vnc = after_caps(&x11vnc_caps());
+    for session in [&mut to_tigervnc, &mut to_x11vnc] {
+        session.send_cut_text("ours").unwrap();
+        session.set_clipboard(false);
+        session.set_clipboard(true);
+    }
+
+    for session in [&mut during_login, &mut to_tigervnc, &mut to_x11vnc] {
+        assert!(!holds_text(session));
+        session
+            .receive(&message(SERVER, REQUEST | TEXT, &[]))
+            .unwrap();
+        assert_eq!(drain_transmit(session), []);
+    }
+}
+
+#[test]
+fn keeps_text_the_server_knows_of_when_only_an_answer_was_not_sent() {
+    let mut session = after_caps(&tigervnc_caps());
+    session.send_cut_text("ours").unwrap();
+    drain_transmit(&mut session);
+    session
+        .receive(
+            &[
+                message(SERVER, PEEK, &[]),
+                message(SERVER, REQUEST | TEXT, &[]),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+    session.set_clipboard(false);
+    session.set_clipboard(true);
+
+    assert!(holds_text(&mut session));
 }

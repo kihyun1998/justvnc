@@ -290,3 +290,87 @@ async fn continuous_updates_are_switched_once_the_server_has_them() {
     connection.disable_continuous_updates().await.unwrap();
     assert_eq!(read(&mut server).await, [150, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
+
+/// Reads one SetEncodings (RFC 6143 7.5.2) and gives its list.
+async fn read_encodings(server: &mut DuplexStream) -> Vec<i32> {
+    let [message_type, padding, high, low] = read(server).await;
+    assert_eq!([message_type, padding], [2, 0]);
+    let mut list = Vec::new();
+    for _ in 0..u16::from_be_bytes([high, low]) {
+        list.push(i32::from_be_bytes(read(server).await));
+    }
+    list
+}
+
+const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
+
+#[tokio::test]
+async fn the_clipboard_is_turned_on_and_off_while_connected() {
+    let config = ClientConfig {
+        clipboard: false,
+        ..ClientConfig::default()
+    };
+    let (mut connection, mut server) = connected_with(1024, config).await;
+
+    let refused = connection.send_cut_text("text").await;
+    assert!(
+        matches!(
+            refused,
+            Err(SendCutTextError::NotSent(CutTextError::ClipboardOff))
+        ),
+        "{refused:?}"
+    );
+    connection.set_clipboard(true).await.unwrap();
+    // Nothing was sent for the refused text, so these are the first bytes.
+    assert!(
+        read_encodings(&mut server)
+            .await
+            .contains(&EXTENDED_CLIPBOARD)
+    );
+    server.write_all(&SERVER_CAPS).await.unwrap();
+    assert_eq!(
+        in_time(connection.next_event()).await.unwrap(),
+        Event::ServerTakesUtf8
+    );
+    assert_eq!(read(&mut server).await, CLIENT_CAPS);
+
+    connection.set_clipboard(false).await.unwrap();
+    server
+        .write_all(&[&SERVER_CAPS[..], &BELL].concat())
+        .await
+        .unwrap();
+    assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+    connection.key_event(true, 0x61).await.unwrap();
+    // Nothing was sent for the caps, so these are the first bytes.
+    assert_eq!(read(&mut server).await, [4, 1, 0, 0, 0, 0, 0, 0x61]);
+}
+
+#[tokio::test]
+async fn turning_the_clipboard_off_sends_the_answer_of_a_fence_that_waited_for_its_events() {
+    let (mut connection, mut server) = connected(1024).await;
+    // RFC 6143 7.6.4: ServerCutText "a", and then "b".
+    let texts = [3, 0, 0, 0, 0, 0, 0, 1, b'a', 3, 0, 0, 0, 0, 0, 0, 1, b'b'];
+    server
+        .write_all(&[&texts[..], &SERVER_FENCE].concat())
+        .await
+        .unwrap();
+    assert_eq!(
+        in_time(connection.next_event()).await.unwrap(),
+        Event::CutText("a".into())
+    );
+
+    connection.set_clipboard(false).await.unwrap();
+
+    assert_eq!(read(&mut server).await, CLIENT_FENCE);
+}
+
+#[cfg(feature = "jpeg")]
+#[tokio::test]
+async fn another_jpeg_quality_is_asked_for_while_connected() {
+    let (mut connection, mut server) = connected(1024).await;
+
+    connection.set_jpeg_quality(Some(3)).await.unwrap();
+
+    // rfbproto: quality levels run from -32 (0) to -23 (9).
+    assert_eq!(read_encodings(&mut server).await.last(), Some(&-29));
+}

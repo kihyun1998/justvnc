@@ -1,8 +1,7 @@
-use std::collections::VecDeque;
-
 use justvnc_proto::{Rect, client_message};
 
 use crate::Event;
+use crate::outbox::Outbox;
 
 /// Why [`ClientSession::enable_continuous_updates`](crate::ClientSession::enable_continuous_updates)
 /// or [`ClientSession::disable_continuous_updates`](crate::ClientSession::disable_continuous_updates)
@@ -31,7 +30,7 @@ impl ContinuousUpdates {
     pub(crate) fn switch(
         &self,
         area: Option<Rect>,
-        transmit: &mut VecDeque<u8>,
+        transmit: &mut Outbox,
     ) -> Result<(), ContinuousUpdatesError> {
         if !self.server_has {
             return Err(ContinuousUpdatesError::Unsupported);
@@ -42,7 +41,7 @@ impl ContinuousUpdates {
             width: 0,
             height: 0,
         };
-        transmit.extend(client_message::enable_continuous_updates(
+        transmit.push(client_message::enable_continuous_updates(
             area.is_some(),
             area.unwrap_or(nothing),
         ));

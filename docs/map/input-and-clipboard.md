@@ -13,7 +13,7 @@ What a client sends besides update requests, and the two small server messages t
 
 ## Extended Clipboard
 
-The client role always offers the Extended Clipboard pseudo-encoding (0xC0A1E5CE), and text then crosses as UTF-8 (rfbproto, "Extended Clipboard Pseudo-Encoding"). A ServerCutText or ClientCutText whose length is negative holds flags that name one action (*caps*, *request*, *peek*, *notify*, *provide*) and the formats it is about. The host hands over and receives plain strings; the session does the rest. The Proxy and the server role do not have it (#43), so a Viewer connected through a Proxy has Latin-1 only.
+The client role offers the Extended Clipboard pseudo-encoding (0xC0A1E5CE) where its host shares the clipboard (see "Turning the clipboard off"), and text then crosses as UTF-8 (rfbproto, "Extended Clipboard Pseudo-Encoding"). A ServerCutText or ClientCutText whose length is negative holds flags that name one action (*caps*, *request*, *peek*, *notify*, *provide*) and the formats it is about. The host hands over and receives plain strings; the session does the rest. The Proxy and the server role do not have it (#43), so a Viewer connected through a Proxy has Latin-1 only.
 
 - **When the server takes UTF-8**: once its *caps* list text and *provide*. They arrive after the handshake, in answer to SetEncodings, so text given to the session before `Event::ServerTakesUtf8` goes as Latin-1 or is refused with `NotLatin1`.
 - **Sending** is a *notify*; the text goes when the server sends a *request*. TigerVNC sends one only when an X program asks for the selection, so a host that does not keep reading events blocks a paste on the server.
@@ -27,6 +27,19 @@ The client role always offers the Extended Clipboard pseudo-encoding (0xC0A1E5CE
 - **A message that names no action, two actions or an unknown one ends the session** (*caps* may be combined with others). The spec forbids it, and TigerVNC and noVNC end the session there too. A message over the wire limit is skipped without this check.
 
 The tokio adapter's `next_event` now writes answers, so a cancelled call can stop in the middle of one. The session owns the unsent bytes, and `AsyncWriteExt::write_all_buf` removes from them only what the stream took (its "Cancel safety" section), so the next call on the connection goes on from there, and `into_parts` keeps them.
+
+### Turning the clipboard off
+
+`ClientConfig::clipboard` is on by default, and `ClientSession::set_clipboard` changes it at any time (#50). Off, the session sends no clipboard message and reports no clipboard event, whatever the server sends; `send_cut_text` fails with `CutTextError::ClipboardOff`.
+
+- **When the extension is offered.** Off when SetEncodings first goes out, it is not in the list. Turning the clipboard on sends the list with it. Once listed it stays in every later list of the session, also after the clipboard is turned off. TigerVNC sends the whole text in Latin-1 to a client that does not list it, and only a 12-byte *notify* to one that does and gave size 0 in its *caps*.
+- **Taking the extension out of the list and still answering the server costs the picture.** QEMU reads each SetEncodings anew and closes the connection at an extended message where the last list lacks the extension. Measured on QEMU 9.1.2, ten full requests each: 0 updates with pixels in that case in one run and 1 in another, and `extended clipboard message while disabled` in QEMU's log; all 10 where the extension was listed and nothing answered, listed again and answered, listed later, or never listed and Latin-1 text sent. The session itself got every update with the clipboard off from the start, turned off and on again, and with the JPEG quality changed in between (`lossy=on`). Only the session therefore sends the list (`framebuffer-updates.md`, "What the session sends by itself").
+- **Each SetEncodings with the extension brings new *caps***, as rfbproto demands. Read in the source of TigerVNC 1.13.1, libvncserver 0.9.14, QEMU 9.1.2 and neatvnc. They are answered while the clipboard is on.
+- **What the server says while the clipboard is off still counts.** Its *caps* are kept, so text sent right after turning on goes the way the server takes it. Its own new text makes the host's older one outdated, so that one no longer answers a *request*. A *provide* on its way is taken off the requests the session waits for, and not inflated, so a corrupt one does not end the session.
+- **What waits is dropped when the clipboard goes off**: text given during the login, an answer behind a fence, events the host has not taken. A fence that waited for those events no longer does. Text the server was not told of yet is forgotten with its message, so it does not go out after the clipboard is on again either. What `poll_transmit` has given out, or the Tokio driver has begun to write, is on its way and goes out.
+- **Nothing is caught up on when it goes on again.** Text the server announced meanwhile is not asked for, since the person had the clipboard off when it was copied. Text the server was told of before still answers a *request*, because the server may still hold the *notify* for it.
+- **The server is not told that the clipboard is off**, so a program on it that pastes the host's text waits as it does with a host that stopped reading events.
+- **A session turned off before it answered the first *caps*** has given no size, and rfbproto then has the server assume 20 MiB of text unasked. The session takes such text off the wire and drops it.
 
 ## What TigerVNC was seen to do
 

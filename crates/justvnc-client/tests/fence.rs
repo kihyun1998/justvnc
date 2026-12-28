@@ -179,3 +179,59 @@ fn answers_what_comes_after_several_fences_after_the_last_with_block_after() {
     assert_eq!(session.poll_event(), Some(Event::Bell));
     assert_eq!(drain_transmit(&mut session), fence(0, b"ping"));
 }
+
+#[test]
+fn sends_only_the_fences_answer_where_the_clipboard_was_turned_off_meanwhile() {
+    let mut session = connected(ClientConfig::default());
+    let fence_asked = fence(REQUEST | BLOCK_AFTER, b"wait");
+    session
+        .receive(&[BELL, &fence_asked, PEEK].concat())
+        .unwrap();
+
+    session.set_clipboard(false);
+
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(BLOCK_AFTER, b"wait"));
+}
+
+/// RFC 6143 section 7.6.4, ServerCutText.
+const CUT_TEXT: &[u8] = &[3, 0, 0, 0, 0, 0, 0, 2, b'h', b'i'];
+
+#[test]
+fn answers_a_fence_without_waiting_for_the_events_turning_the_clipboard_off_dropped() {
+    let mut session = connected(ClientConfig::default());
+    let messages = [
+        CUT_TEXT,
+        &fence(REQUEST, b"first"),
+        BELL,
+        &fence(REQUEST, b"second"),
+        CUT_TEXT,
+        CUT_TEXT,
+        &fence(REQUEST, b"third"),
+        BELL,
+        CUT_TEXT,
+        &fence(REQUEST, b"fourth"),
+    ];
+    session.receive(&messages.concat()).unwrap();
+    assert_eq!(drain_transmit(&mut session), []);
+
+    session.set_clipboard(false);
+
+    assert_eq!(drain_transmit(&mut session), fence(0, b"first"));
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(
+        drain_transmit(&mut session),
+        [fence(0, b"second"), fence(0, b"third")].concat()
+    );
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(0, b"fourth"));
+    assert_eq!(session.poll_event(), None);
+
+    session
+        .receive(&[BELL, &fence(REQUEST, b"fifth")].concat())
+        .unwrap();
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(0, b"fifth"));
+}

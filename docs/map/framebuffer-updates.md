@@ -8,13 +8,15 @@ Right after ServerInit, before the host can ask for anything: SetPixelFormat, wh
 
 SetEncodings names, in this order:
 
-1. DesktopSize, LastRect, Extended Clipboard, Fence and ContinuousUpdates, always. The session handles all five by itself, so they are not a choice, and a desktop resize is reported whatever was chosen. Offering the last two starts nothing (see "Continuous updates").
+1. DesktopSize, LastRect, Fence and ContinuousUpdates, always. The session handles all four by itself, so they are not a choice, and a desktop resize is reported whatever was chosen. Offering the last two starts nothing (see "Continuous updates"). Extended Clipboard stands after LastRect, when `ClientConfig::clipboard` is on, which it is by default (see "Turning the clipboard off" in `input-and-clipboard.md`).
 2. ExtendedDesktopSize, when `ClientConfig::desktop_size_requests` is on, which it is not by default (see "Asking for a desktop size").
 3. Cursor With Alpha and Cursor, when `ClientConfig::cursor` is on, which it is by default (see "The cursor").
 4. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
 5. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
 
-From then on the session also answers the server's Extended Clipboard messages (see `input-and-clipboard.md`) and its fences (see "Continuous updates") without the host asking.
+Two calls send the list again during the session: `ClientSession::set_clipboard`, when it turns the clipboard on, and `ClientSession::set_jpeg_quality`, when the new level changes the list. There is none for the other encodings (maintainer's call, #50). The session builds the list each time, so that a host does not send one of its own and leave out what the session goes on using. Sending it again starts nothing twice: TigerVNC 1.13.1 sends its first fence and EndOfContinuousUpdates, and neatvnc its EndOfContinuousUpdates, only for the first list that names them (read in their source).
+
+From then on the session also answers the server's Extended Clipboard messages, unless the clipboard is off (see `input-and-clipboard.md`), and its fences (see "Continuous updates") without the host asking.
 
 An encoding the session learns to decode later needs a value in `Encoding` and a place in the default list, or no server will send it by default.
 

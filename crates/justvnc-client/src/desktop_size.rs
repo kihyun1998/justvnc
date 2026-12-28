@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use justvnc_proto::{Limits, Rect, Screen, client_message};
 
 use crate::Event;
+use crate::outbox::Outbox;
 
 /// What came of [`ClientSession::request_desktop_size`](crate::ClientSession::request_desktop_size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +101,7 @@ impl DesktopSize {
         width: u16,
         height: u16,
         limits: &Limits,
-        transmit: &mut VecDeque<u8>,
+        transmit: &mut Outbox,
     ) -> Result<(), DesktopSizeError> {
         if !self.server_takes {
             return Err(DesktopSizeError::Unsupported);
@@ -122,7 +123,7 @@ impl DesktopSize {
             height,
         };
         let screens = [Screen { id, rect, flags }];
-        transmit.extend(client_message::set_desktop_size(width, height, &screens));
+        transmit.push(client_message::set_desktop_size(width, height, &screens));
         self.unanswered_requests = self.unanswered_requests.saturating_add(1);
         Ok(())
     }

@@ -142,6 +142,19 @@ where
             .map_err(SendCutTextError::Connection)
     }
 
+    /// Turns the clipboard off or on, as [`ClientSession::set_clipboard`] does.
+    pub async fn set_clipboard(&mut self, on: bool) -> Result<(), ConnectError> {
+        self.session.set_clipboard(on);
+        flush(&mut self.stream, &mut self.session).await
+    }
+
+    /// Asks for another JPEG quality, as [`ClientSession::set_jpeg_quality`] does.
+    #[cfg(feature = "jpeg")]
+    pub async fn set_jpeg_quality(&mut self, level: Option<u8>) -> Result<(), ConnectError> {
+        self.session.set_jpeg_quality(level);
+        flush(&mut self.stream, &mut self.session).await
+    }
+
     /// Asks the server to make its desktop `width` x `height`, as
     /// [`ClientSession::request_desktop_size`] does. `Ok` means that the request was sent: the
     /// answer comes as [`Event::DesktopSizeAnswered`], and only in an update, so keep an
