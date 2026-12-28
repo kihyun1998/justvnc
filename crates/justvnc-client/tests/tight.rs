@@ -110,33 +110,81 @@ fn message_error(result: Result<(), justvnc_client::Error>) -> justvnc_client::M
     }
 }
 
-#[test]
-fn refuses_a_tight_rectangle_wider_than_2048() {
-    let limits = justvnc_client::Limits {
-        max_framebuffer_width: 4096,
-        ..justvnc_client::Limits::default()
-    };
-    let mut session = ClientSession::new(ClientConfig {
-        limits,
-        ..ClientConfig::default()
-    });
-    // A ServerInit for a 4000x128 screen, built from the recording's.
+/// As [`connected`], with a screen of 4000x128.
+fn connected_to_a_wide_screen() -> ClientSession {
+    let mut session = ClientSession::new(ClientConfig::default());
     let init = server_init_range();
     let mut handshake = TIGHT_SERVER[..init.end].to_vec();
     handshake[init.start..init.start + 2].copy_from_slice(&4000u16.to_be_bytes());
     session.receive(&handshake).unwrap();
+    session
+}
 
-    // rfbproto: a Tight rectangle may not be wider than 2048 pixels. Fill, so no data is missing.
+#[test]
+fn decodes_a_fill_wider_than_2048() {
+    let mut session = connected_to_a_wide_screen();
+    while session.poll_event().is_some() {}
+
+    // One rectangle, without its compression-control byte at first.
+    let header = [&[0, 0, 0, 1][..], &rect_header(10, 1, 3990, 2, 7)].concat();
+    session.receive(&header).unwrap();
+    session.receive(&[0x80, 1, 2, 3]).unwrap();
+
+    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+    let [Event::Rectangle(fill), Event::UpdateComplete] = &events[..] else {
+        panic!("expected one rectangle, got {} events", events.len());
+    };
+    let rect = Rect {
+        x: 10,
+        y: 1,
+        width: 3990,
+        height: 2,
+    };
+    assert_eq!(fill.rect, rect);
+    // The TPIXEL is red, green, blue; the server's pixels are 0x00RRGGBB little-endian.
+    assert!(fill.pixels == [3, 2, 1, 0].repeat(3990 * 2));
+}
+
+#[test]
+fn refuses_every_other_method_wider_than_2048() {
+    // rfbproto: a Tight rectangle may not be wider than 2048 pixels.
+    for (method, data) in [
+        ("copy", &[0x00][..]),
+        ("palette", &[0x40, 1]),
+        ("gradient", &[0x40, 2]),
+        ("JPEG", &[0x90]),
+    ] {
+        let mut session = connected_to_a_wide_screen();
+        let update = [&[0, 0, 0, 1][..], &rect_header(0, 0, 2049, 1, 7), data].concat();
+
+        assert_eq!(
+            message_error(session.receive(&update)),
+            justvnc_client::MessageError::Malformed("Tight rectangle is wider than 2048"),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_fill_wider_than_the_framebuffer() {
+    let mut session = connected_to_a_wide_screen();
     let update = [
         &[0, 0, 0, 1][..],
-        &rect_header(0, 0, 2049, 1, 7),
+        &rect_header(0, 0, 4001, 1, 7),
         &[0x80, 1, 2, 3],
     ]
     .concat();
 
     assert_eq!(
         message_error(session.receive(&update)),
-        justvnc_client::MessageError::Malformed("Tight rectangle is wider than 2048")
+        justvnc_client::MessageError::RectangleOutOfBounds {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 4001,
+                height: 1
+            }
+        }
     );
 }
 

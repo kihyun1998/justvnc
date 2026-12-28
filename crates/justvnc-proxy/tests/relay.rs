@@ -418,6 +418,31 @@ fn frames_updates_that_end_at_last_rect_for_a_viewer_that_offered_it() {
 }
 
 #[test]
+fn relays_a_tight_fill_wider_than_2048() {
+    let mut target = TARGET[..server_init_end(TARGET)].to_vec();
+    // The screen's width in ServerInit, after the version, the security types and SecurityResult.
+    target[18..20].copy_from_slice(&4000u16.to_be_bytes());
+    // One rectangle: 4000x1 at (0, 0), Tight, fill.
+    let update = [
+        &[0, 0, 0, 1][..],
+        &[0, 0, 0, 0, 0x0f, 0xa0, 0, 1, 0, 0, 0, 7],
+        &[0x80, 1, 2, 3],
+    ]
+    .concat();
+    target.extend(&update);
+    let mut run = Run::new(ProxySession::with_challenge(
+        ProxyConfig::default(),
+        [0; 16],
+    ));
+    run.viewer(&viewer_offering(&[7, 0]));
+    run.proxy.connect_target(None);
+    run.target(&target);
+
+    assert_eq!(run.error, None);
+    assert!(run.to_viewer.ends_with(&update));
+}
+
+#[test]
 fn stops_at_last_rect_from_a_target_when_the_viewer_did_not_offer_it() {
     // rfbproto: without LastRect, 0xFFFF is a count, here above the limit.
     let target = client_fixture!("tigervnc-3.8-none-tight-jpeg.server.bin");

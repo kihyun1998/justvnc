@@ -23,7 +23,7 @@ A FramebufferUpdate's pieces are separate entries, as the Proxy frames them: the
 
 ## Reading untrusted Recordings
 
-A Recording may come from anywhere. The reader checks the ServerInit length against what a server may send (24 bytes plus the default desktop name limit) and an entry's length against the longest message a session with default limits frames: a Raw rectangle filling 8192x8192 at 32 bits per pixel. The bytes are then read with `take(len).read_to_end`, which grows the buffer as bytes arrive, so a header claiming 4 GiB with nothing after it allocates nothing (`does_not_allocate_what_an_entry_only_claims`). The `record_replay` fuzz target replays arbitrary bytes.
+A Recording may come from anywhere. The reader checks the ServerInit length against what a server may send (24 bytes plus the default desktop name limit) and an entry's length against the longest message a session with default limits frames: a Raw rectangle filling 8192x8192 at 32 bits per pixel. The bytes are then read with `take(len).read_to_end`, which grows the buffer as bytes arrive, so a header claiming 4 GiB with nothing after it allocates nothing (`does_not_allocate_what_an_entry_only_claims`). The desktop's size is not checked against `Limits`, so the framing bounds a wide Tight fill by itself (`framebuffer-updates.md`, "Tight fills wider than 2048"). The `record_replay` fuzz target replays arbitrary bytes.
 
 ## Replay
 

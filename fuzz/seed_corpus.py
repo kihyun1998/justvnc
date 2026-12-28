@@ -28,6 +28,10 @@ CONTINUOUS_UPDATES = b"\x96" + struct.pack(">B3xIB", 248, 0x80000001, 1) + b"\x0
 # Nor this: an update that holds a QEMU Extended Key Event rectangle alone, as QEMU sends it.
 TAKES_KEY_POSITIONS = struct.pack(">BxH4Hi", 0, 1, 0, 0, 720, 400, -258)
 
+# Nor this: a 4000x128 screen, and an update of one Tight fill as wide.
+WIDE_SCREEN = struct.pack(">HH", 4000, 128)
+WIDE_FILL = struct.pack(">BxH4Hi", 0, 1, 0, 0, 4000, 128, 7) + b"\x80\x01\x02\x03"
+
 DEFAULT_MAX_CUT_TEXT_LENGTH = 1 << 20
 OVERSIZED_CUT_TEXT = struct.pack(">B3xI", 3, DEFAULT_MAX_CUT_TEXT_LENGTH + 1) + b"text"
 
@@ -113,6 +117,11 @@ def main():
                 for chunk in (0, 7):
                     write("client_session", f"{name}-{chunk}-{suffix}",
                           bytes([flags, chunk]) + b[:end] + extra + b[end:] + extra)
+            write("server_messages", f"{name}-wide-fill",
+                  head[:16] + WIDE_SCREEN + bytes([0]) + WIDE_FILL)
+            for chunk in (0, 7):
+                write("client_session", f"{name}-{chunk}-wide-fill",
+                      bytes([0, chunk]) + b[:init] + WIDE_SCREEN + b[init + 4:end] + WIDE_FILL)
         if "cut-text-and-bell" in name:
             write("server_messages", f"{name}-oversized",
                   head + bytes([64]) + b[end:] + OVERSIZED_CUT_TEXT)

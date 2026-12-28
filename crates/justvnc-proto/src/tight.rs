@@ -3,7 +3,7 @@
 
 use crate::{Limits, MessageError, PixelFormat, Rect};
 
-/// Widest rectangle Tight allows.
+/// Widest rectangle taken with any method but fill.
 pub const MAX_WIDTH: u16 = 2048;
 /// Filtered data shorter than this is sent as is, without zlib.
 pub const MIN_TO_COMPRESS: usize = 12;
@@ -75,16 +75,20 @@ pub fn frame(
     tpixel: usize,
     limits: &Limits,
 ) -> Result<Option<usize>, MessageError> {
-    if rect.width > MAX_WIDTH {
-        return Err(MessageError::Malformed(
-            "Tight rectangle is wider than 2048",
-        ));
-    }
     let Some(&control) = buf.first() else {
         return Ok(None);
     };
+    let method = Method::from_control(control)?;
+    if rect.width > MAX_WIDTH {
+        if method != Method::Fill {
+            return Err(MessageError::Malformed(
+                "Tight rectangle is wider than 2048",
+            ));
+        }
+        limits.check_framebuffer(rect.width, rect.height)?;
+    }
     let mut at = 1;
-    let filtered = match Method::from_control(control)? {
+    let filtered = match method {
         Method::Fill => return Ok((buf.len() > tpixel).then_some(1 + tpixel)),
         Method::Jpeg => None,
         Method::Basic { filter_id, .. } => {

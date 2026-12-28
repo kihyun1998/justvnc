@@ -36,6 +36,29 @@ fn reads_0xffff_as_a_count_for_a_client_that_did_not_offer_last_rect() {
 }
 
 #[test]
+fn refuses_a_tight_fill_wider_than_2048_and_past_the_size_limits() {
+    let next = |width: u16, height: u16| {
+        let mut reader = ServerMessageReader::new(&XRGB, 65535, 65535, Limits::default());
+        let ([w0, w1], [h0, h1]) = (width.to_be_bytes(), height.to_be_bytes());
+        reader.next(&[
+            0, 0, 0, 1, 0, 0, 0, 0, w0, w1, h0, h1, 0, 0, 0, 7, 0x80, 1, 2, 3,
+        ])
+    };
+    let past = |field| {
+        Err(MessageError::LimitExceeded {
+            field,
+            length: 8193,
+            max: 8192,
+        })
+    };
+
+    assert_eq!(next(8193, 1), past("framebuffer-width"));
+    assert_eq!(next(2049, 8193), past("framebuffer-height"));
+    assert!(matches!(next(8192, 8192), Ok(Some(_))));
+    assert!(matches!(next(2048, 8193), Ok(Some(_))));
+}
+
+#[test]
 fn ends_an_update_at_last_rect_only_when_it_was_offered() {
     let update = [&[0, 0, 0, 3][..], &LAST_RECT].concat();
     let mut with = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_last_rect();

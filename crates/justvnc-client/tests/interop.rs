@@ -563,13 +563,13 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
     .await;
 }
 
-/// Runs `test` with a 40x40 window in the container's top left corner, which `move_window` moves, and
-/// then closes the window, also where `test` panicked.
-async fn with_a_window(test: impl Future<Output = ()> + Send + 'static) {
-    exec_in_container(
-        "(timeout 60 xlogo -geometry 40x40+8+8 >/dev/null 2>&1 &); \
-         timeout 10 xdotool search --sync --onlyvisible --class xlogo",
-    );
+/// Runs `test` with an xlogo window started with `options`, and then closes the window, also where
+/// `test` panicked.
+async fn with_a_window(options: &str, test: impl Future<Output = ()> + Send + 'static) {
+    exec_in_container(&format!(
+        "(timeout 60 xlogo {options} >/dev/null 2>&1 &); \
+         timeout 10 xdotool search --sync --onlyvisible --class xlogo"
+    ));
 
     then_clean_up(test, async {
         exec_in_container(
@@ -595,7 +595,7 @@ async fn no_update_comes(connection: &mut Connection<TcpStream>) {
 #[tokio::test]
 #[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
 async fn receives_updates_from_tigervnc_without_asking_while_they_are_continuous() {
-    with_a_window(async {
+    with_a_window("-geometry 40x40+8+8", async {
         let mut connection = connect_to_tigervnc().await;
         let area = whole_screen(connection.desktop().width, connection.desktop().height);
         next_matching(&mut connection, |e| *e == Event::ServerHasContinuousUpdates).await;
@@ -615,6 +615,45 @@ async fn receives_updates_from_tigervnc_without_asking_while_they_are_continuous
         no_update_comes(&mut connection).await;
         connection.request_update(true, area).await.unwrap();
         next_matching(&mut connection, |e| *e == Event::UpdateComplete).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC started with XVNC_ARGS=-retro; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn captures_a_frame_with_a_wide_area_of_one_colour() {
+    with_the_size_put_back(async {
+        let mut connection = connect_to_tigervnc_with(desktop_size_config()).await;
+        wait_until_it_takes_a_size(&mut connection).await;
+        let (_, answer) = ask_for_size(&mut connection, 3840, 2160).await;
+        assert_eq!(answer, DesktopSizeAnswer::Done);
+
+        let window = "-geometry 3000x1000+0+800 -bw 0 -fg navy -bg navy";
+        with_a_window(window, async {
+            let mut connection = connect_to_tigervnc().await;
+            let mut frame = Framebuffer::new(3840, 2160, connection.pixel_format());
+            let area = whole_screen(3840, 2160);
+            connection.request_update(false, area).await.unwrap();
+            let mut widest = 0;
+            loop {
+                let event = next_matching(&mut connection, |_| true).await;
+                frame.apply(&event);
+                match event {
+                    Event::Rectangle(r) => widest = widest.max(r.rect.width),
+                    Event::UpdateComplete => break,
+                    _ => {}
+                }
+            }
+
+            assert!(widest > 2048, "the widest rectangle was {widest}");
+            for row in frame.pixels().chunks_exact(3840 * 4).skip(800).take(1000) {
+                let window = &row[..3000 * 4];
+                assert!(window.chunks_exact(4).all(|p| p[..3] == [0x80, 0, 0]));
+            }
+            assert!(matches_stipple(&frame, 3000..3840, 0..2160));
+            assert!(matches_stipple(&frame, 0..3840, 1800..2160));
+        })
+        .await;
     })
     .await;
 }
