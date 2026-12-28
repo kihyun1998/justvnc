@@ -4,7 +4,9 @@ mod common;
 
 use std::io::Write;
 
-use common::{INPUT, connected, connected_with, drain_events, drain_transmit, give_input};
+use common::{
+    INPUT, connected, connected_with, drain_events, drain_transmit, first_set_encodings, give_input,
+};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
@@ -743,16 +745,6 @@ fn neither_answers_nor_reports_the_servers_messages_once_turned_off() {
     assert_eq!(drain_transmit(&mut session), []);
 }
 
-/// The SetEncodings a session sends after the server's ServerInit.
-fn first_set_encodings(config: ClientConfig) -> Vec<u8> {
-    let mut session = ClientSession::new(config);
-    session
-        .receive(&TIGERVNC[..RECORDED_THROUGH_SERVER_INIT])
-        .unwrap();
-    // Version, security type and ClientInit come before it.
-    drain_transmit(&mut session).split_off(14)
-}
-
 fn assert_text_crosses_both_ways(session: &mut ClientSession) {
     session
         .receive(&message(SERVER, NOTIFY | TEXT, &[]))
@@ -781,7 +773,7 @@ fn shares_the_clipboard_again_once_turned_on_again() {
 
     assert_eq!(
         drain_transmit(&mut session),
-        first_set_encodings(ClientConfig::default())
+        first_set_encodings(&mut ClientSession::new(ClientConfig::default()))
     );
     assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
     session.receive(&tigervnc_caps()).unwrap();
@@ -798,7 +790,7 @@ fn offers_extended_clipboard_once_turned_on_after_being_off_from_the_start() {
 
     assert_eq!(
         drain_transmit(&mut session),
-        first_set_encodings(ClientConfig::default())
+        first_set_encodings(&mut ClientSession::new(ClientConfig::default()))
     );
     assert_eq!(drain_events(&mut session), []);
     assert!(session.send_cut_text("안녕").is_err());
@@ -861,7 +853,7 @@ fn offers_extended_clipboard_as_the_last_call_before_the_list_goes_out_said() {
 
         assert_eq!(
             drain_transmit(&mut session)[14..],
-            first_set_encodings(listed.clone()),
+            first_set_encodings(&mut ClientSession::new(listed.clone())),
             "{calls:?}"
         );
     }

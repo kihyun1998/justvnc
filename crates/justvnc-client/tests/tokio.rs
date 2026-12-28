@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::in_time;
+use common::{EXTENDED_CLIPBOARD, encodings_in, in_time};
 use justvnc_client::tokio::{
     Connection, RequestDesktopSizeError, SendCutTextError, SetContinuousUpdatesError, connect,
 };
@@ -293,16 +293,13 @@ async fn continuous_updates_are_switched_once_the_server_has_them() {
 
 /// Reads one SetEncodings (RFC 6143 7.5.2) and gives its list.
 async fn read_encodings(server: &mut DuplexStream) -> Vec<i32> {
-    let [message_type, padding, high, low] = read(server).await;
-    assert_eq!([message_type, padding], [2, 0]);
-    let mut list = Vec::new();
-    for _ in 0..u16::from_be_bytes([high, low]) {
-        list.push(i32::from_be_bytes(read(server).await));
+    let header: [u8; 4] = read(server).await;
+    let mut message = header.to_vec();
+    for _ in 0..u16::from_be_bytes([header[2], header[3]]) {
+        message.extend(read::<4>(server).await);
     }
-    list
+    encodings_in(&message)
 }
-
-const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
 
 #[tokio::test]
 async fn the_clipboard_is_turned_on_and_off_while_connected() {

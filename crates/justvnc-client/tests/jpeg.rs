@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::connected;
+use common::{EXTENDED_CLIPBOARD, connected, encodings_in, first_set_encodings};
 use justvnc_client::{ClientConfig, ClientSession, Encoding, Event, Rect, Rectangle};
 
 /// TigerVNC (256x128) answering two full updates of `make_zrle_image.py`'s image in Tight, with
@@ -99,26 +99,7 @@ fn decodes_tigervncs_jpeg_as_libjpeg_does() {
 
 fn set_encodings(config: ClientConfig) -> Vec<i32> {
     let mut session = ClientSession::new(config);
-    first_set_encodings(&mut session)
-}
-
-fn first_set_encodings(session: &mut ClientSession) -> Vec<i32> {
-    // Up to the end of ServerInit; SetEncodings follows the 14 handshake bytes it sends.
-    let start = 12 + 1 + usize::from(SERVER[12]) + 4;
-    let name = u32::from_be_bytes(SERVER[start + 20..start + 24].try_into().unwrap()) as usize;
-    session.receive(&SERVER[..start + 24 + name]).unwrap();
-    encodings_in(&common::drain_transmit(session)[14..])
-}
-
-/// The list in `message`, one SetEncodings (RFC 6143 7.5.2) and nothing else.
-fn encodings_in(message: &[u8]) -> Vec<i32> {
-    let (header, list) = message.split_at(4);
-    assert_eq!(header, [2, 0, 0, (list.len() / 4) as u8]);
-    list.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|e| i32::from_be_bytes(*e))
-        .collect()
+    encodings_in(&first_set_encodings(&mut session))
 }
 
 #[test]
@@ -203,15 +184,13 @@ fn asks_for_the_jpeg_quality_set_during_the_login_in_the_first_list() {
     session.set_jpeg_quality(Some(2));
 
     assert_eq!(
-        first_set_encodings(&mut session),
+        encodings_in(&first_set_encodings(&mut session)),
         set_encodings(ClientConfig {
             jpeg_quality: Some(2),
             ..ClientConfig::default()
         })
     );
 }
-
-const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
 
 #[test]
 fn goes_on_listing_extended_clipboard_once_it_was_listed() {

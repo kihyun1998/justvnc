@@ -104,6 +104,25 @@ pub const INPUT: &[u8] = b"\x04\x01\0\0\0\0\0\x61\
     \x06\0\0\0\0\0\0\x0bsecret text\
     \x03\x01\0\0\0\0\0\x30\0\x18";
 
+pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
+
+/// The SetEncodings `session`, a new one, sends after the server's ServerInit.
+pub fn first_set_encodings(session: &mut ClientSession) -> Vec<u8> {
+    session.receive(HANDSHAKE).unwrap();
+    // Version, security type and ClientInit come before it.
+    drain_transmit(session).split_off(14)
+}
+
+/// The list in `message`, one SetEncodings (RFC 6143 7.5.2) and nothing else.
+pub fn encodings_in(message: &[u8]) -> Vec<i32> {
+    let (header, list) = message.split_at(4);
+    let (numbers, rest) = list.as_chunks::<4>();
+    assert_eq!(header[..2], [2, 0]);
+    assert_eq!(header[2..], (numbers.len() as u16).to_be_bytes());
+    assert_eq!(rest, []);
+    numbers.iter().map(|e| i32::from_be_bytes(*e)).collect()
+}
+
 /// `client` (bytes a client sent) with the SetEncodings message that starts at `at` cut out.
 ///
 /// Recordings keep the SetEncodings the session sent when they were made. The list grows with
