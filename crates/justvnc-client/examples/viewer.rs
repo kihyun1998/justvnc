@@ -10,7 +10,7 @@
 //! the answer "yes" goes on.
 
 use std::error::Error;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use justvnc_client::tokio::{
@@ -32,16 +32,20 @@ enum Command {
 
 /// What the connection tells the window.
 enum Update {
-    Frame {
-        width: usize,
-        height: usize,
-        pixels: Vec<u32>,
-    },
+    FrameWaits,
     Cursor(ServerCursor),
     CutText(String),
     Bell,
     Closed(String),
 }
+
+struct Frame {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+type NewestFrame = Arc<Mutex<Option<Frame>>>;
 
 enum ServerCursor {
     NotTold,
@@ -76,6 +80,8 @@ fn main() {
     let username = std::env::var("JUSTVNC_USERNAME").ok();
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (update_tx, update_rx) = std_mpsc::channel();
+    let newest_frame = NewestFrame::default();
+    let frame_slot = newest_frame.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -87,13 +93,14 @@ fn main() {
             password,
             command_rx,
             update_tx.clone(),
+            frame_slot,
         )) {
             Ok(()) => "closed".to_string(),
             Err(e) => e,
         };
         let _ = update_tx.send(Update::Closed(reason));
     });
-    run_window(command_tx, update_rx);
+    run_window(command_tx, update_rx, newest_frame);
 }
 
 /// Shows a certificate that is not trusted, or a server's key, on the terminal, and asks.
@@ -145,6 +152,7 @@ async fn run_connection(
     password: Option<Password>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: std_mpsc::Sender<Update>,
+    newest_frame: NewestFrame,
 ) -> Result<(), String> {
     let stream = tokio::net::TcpStream::connect(&addr)
         .await
@@ -203,12 +211,13 @@ async fn run_connection(
                                 .iter()
                                 .map(|p| u32::from_le_bytes(*p))
                                 .collect();
-                            let frame = Update::Frame {
+                            let frame = Frame {
                                 width: usize::from(framebuffer.width()),
                                 height: usize::from(framebuffer.height()),
                                 pixels,
                             };
-                            if updates.send(frame).is_err() {
+                            let replaced = newest_frame.lock().unwrap().replace(frame);
+                            if replaced.is_none() && updates.send(Update::FrameWaits).is_err() {
                                 return Ok(());
                             }
                         }
@@ -286,15 +295,23 @@ async fn run_connection(
     }
 }
 
-fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Receiver<Update>) {
+fn run_window(
+    commands: mpsc::UnboundedSender<Command>,
+    updates: std_mpsc::Receiver<Update>,
+    newest_frame: NewestFrame,
+) {
     let mut cursor = ServerCursor::NotTold;
-    let (mut width, mut height, mut pixels) = loop {
+    let Frame {
+        mut width,
+        mut height,
+        mut pixels,
+    } = loop {
         match updates.recv() {
-            Ok(Update::Frame {
-                width,
-                height,
-                pixels,
-            }) => break (width, height, pixels),
+            Ok(Update::FrameWaits) => {
+                if let Some(frame) = newest_frame.lock().unwrap().take() {
+                    break frame;
+                }
+            }
             Ok(Update::Cursor(c)) => cursor = c,
             Ok(Update::Closed(reason)) => return eprintln!("connection ended: {reason}"),
             Ok(_) => continue,
@@ -321,11 +338,15 @@ fn run_window(commands: mpsc::UnboundedSender<Command>, updates: std_mpsc::Recei
     while window.is_open() {
         while let Ok(update) = updates.try_recv() {
             match update {
-                Update::Frame {
-                    width: w,
-                    height: h,
-                    pixels: p,
-                } => (width, height, pixels) = (w, h, p),
+                Update::FrameWaits => {
+                    if let Some(frame) = newest_frame.lock().unwrap().take() {
+                        Frame {
+                            width,
+                            height,
+                            pixels,
+                        } = frame;
+                    }
+                }
                 Update::Cursor(c) => cursor = c,
                 Update::CutText(text) => {
                     if let Some(c) = clipboard.as_mut() {
