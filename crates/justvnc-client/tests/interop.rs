@@ -646,9 +646,10 @@ async fn captures_a_frame_with_a_wide_area_of_one_colour() {
             }
 
             assert!(widest > 2048, "the widest rectangle was {widest}");
-            for row in frame.pixels().chunks_exact(3840 * 4).skip(800).take(1000) {
-                let window = &row[..3000 * 4];
-                assert!(window.chunks_exact(4).all(|p| p[..3] == [0x80, 0, 0]));
+            let (rows, _) = frame.pixels().as_chunks::<{ 3840 * 4 }>();
+            for row in rows.iter().skip(800).take(1000) {
+                let (window, _) = row[..3000 * 4].as_chunks::<4>();
+                assert!(window.iter().all(|p| p[..3] == [0x80, 0, 0]));
             }
             assert!(matches_stipple(&frame, 3000..3840, 0..2160));
             assert!(matches_stipple(&frame, 0..3840, 1800..2160));
