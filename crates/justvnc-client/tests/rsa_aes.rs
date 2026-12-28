@@ -8,8 +8,8 @@ use common::rsa_aes::{
     ScriptedServer, client_key, encrypts_session, key_message,
 };
 use common::{
-    VERSION_3_8, config, drain_events, drain_transmit, receive, requiring_encryption, server_init,
-    without_set_encodings,
+    INPUT, VERSION_3_8, config, drain_events, drain_transmit, give_input, receive,
+    requiring_encryption, server_init, without_set_encodings,
 };
 use justvnc_client::{
     ClientConfig, ClientSession, Error, Event, HandshakeError, Host, MessageError, Rect, ServerKey,
@@ -257,6 +257,31 @@ fn prefers_an_encrypted_session_whatever_the_servers_order() {
             [VERSION_3_8, &[chosen]].concat(),
             "{offered:?} {host:?}"
         );
+    }
+}
+
+#[test]
+fn takes_none_before_a_login_that_protects_only_a_password_nobody_set() {
+    let cases: [(&[u8], Host, u8); 9] = [
+        (&[130, 1], SERVER_KEYS, 1),
+        (&[6, 1], SERVER_KEYS, 1),
+        (&[2, 130, 6, 1], SERVER_KEYS, 1),
+        // Without None there is no other way in.
+        (&[130], SERVER_KEYS, 130),
+        (&[2, 6], SERVER_KEYS, 6),
+        // These encrypt the session as well.
+        (&[1, 130, 129], SERVER_KEYS, 129),
+        (&[1, 6, 5], SERVER_KEYS, 5),
+        (&[1, 130, 19], BOTH, 19),
+        (&[1, 130, 5, 19], BOTH, 5),
+    ];
+    for (offered, host, chosen) in cases {
+        let mut session = ClientSession::with_host(config(Some("me"), None), host);
+
+        receive(&mut session, &offering(offered)).unwrap();
+
+        let sent = drain_transmit(&mut session);
+        assert_eq!(sent, [VERSION_3_8, &[chosen]].concat(), "{offered:?}");
     }
 }
 
@@ -676,16 +701,16 @@ fn takes_the_largest_message_a_server_can_send() {
 }
 
 #[test]
-fn cuts_what_it_sends_into_messages_of_at_most_8192_bytes() {
+fn cuts_what_it_sends_into_messages_of_at_most_2048_bytes() {
     let (mut session, mut server) = connected(129);
-    let text = "a".repeat(20_000);
+    let text = "a".repeat(5_000);
 
     session.send_cut_text(&text).unwrap();
 
     let messages = server.open(&drain_transmit(&mut session));
     let lengths: Vec<usize> = messages.iter().map(Vec::len).collect();
-    assert_eq!(lengths, [8192, 8192, 20_008 - 2 * 8192]);
-    let header = [&[6, 0, 0, 0][..], &20_000u32.to_be_bytes()].concat();
+    assert_eq!(lengths, [2048, 2048, 912]);
+    let header = [&[6, 0, 0, 0][..], &5_000u32.to_be_bytes()].concat();
     assert_eq!(messages.concat(), [&header, text.as_bytes()].concat());
 }
 
@@ -739,6 +764,45 @@ fn asks_for_the_same_things_as_an_unencrypted_session() {
 
     // ClientInit, and then nothing but SetEncodings.
     assert_eq!(without_set_encodings(&sent, 1), [1]);
+}
+
+#[test]
+fn holds_what_the_host_gives_it_during_the_login_until_connected() {
+    for given_at in 0..5 {
+        let mut server = ScriptedServer::new(129);
+        let mut session = ClientSession::with_host(with_password(), SERVER_KEYS);
+        let give = |point: usize, session: &mut ClientSession| {
+            if point == given_at {
+                give_input(session);
+            }
+        };
+
+        give(0, &mut session);
+        receive(&mut session, &offering(&[129])).unwrap();
+        receive(&mut session, &server.key()).unwrap();
+        let chosen = [VERSION_3_8, &[129]].concat();
+        assert_eq!(drain_transmit(&mut session), chosen);
+        give(1, &mut session);
+        accept(&mut session);
+        let (_, random, hash) = server.exchange(&drain_transmit(&mut session));
+        give(2, &mut session);
+        receive(&mut session, &[random, hash].concat()).unwrap();
+        let sent = server.open(&drain_transmit(&mut session));
+        assert_eq!(sent, [server.client_hash().to_vec()]);
+        give(3, &mut session);
+        receive(&mut session, &server.seal(&[ASKS_PASSWORD])).unwrap();
+        let sent = server.open(&drain_transmit(&mut session));
+        assert_eq!(sent, [b"\0\x0ejustvnc-secret"]);
+        give(4, &mut session);
+        receive(&mut session, &server.seal(&[0; 4])).unwrap();
+        assert_eq!(server.open(&drain_transmit(&mut session)), [[1]]);
+        receive(&mut session, &server.seal(server_init())).unwrap();
+
+        let events = drain_events(&mut session);
+        assert!(matches!(events.last(), Some(Event::Connected(_))));
+        let sent = server.open(&drain_transmit(&mut session)).concat();
+        assert_eq!(without_set_encodings(&sent, 0), INPUT, "{given_at}");
+    }
 }
 
 #[test]

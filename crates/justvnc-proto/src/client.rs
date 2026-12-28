@@ -239,6 +239,7 @@ impl ClientHandshake {
         }
         #[cfg(feature = "rsa-aes")]
         if !self.encryption_required
+            && (self.password.is_some() || !offered.contains(&SECURITY_NONE))
             && let Some(kind) = self.choose_rsa_aes(false, offered)
         {
             self.start_rsa_aes(kind);

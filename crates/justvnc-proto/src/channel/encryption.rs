@@ -9,8 +9,8 @@ use super::AlteredMessage;
 
 const LENGTH_LEN: usize = 2;
 const CODE_LEN: usize = 16;
-/// The most bytes one message to the peer carries, as in TigerVNC.
-const LARGEST_SENT: usize = 8192;
+/// neatvnc, the library wayvnc uses, loses messages above about 4096 bytes without an error.
+const LARGEST_SENT: usize = 2048;
 
 pub(crate) struct Encryption {
     outgoing: Counted,
@@ -18,7 +18,6 @@ pub(crate) struct Encryption {
     largest_received: u16,
 }
 
-#[derive(Clone)]
 pub(crate) enum Cipher {
     Aes128(Eax<Aes128>),
     Aes256(Eax<Aes256>),

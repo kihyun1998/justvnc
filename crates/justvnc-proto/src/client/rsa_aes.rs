@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use super::{ClientHandshake, State};
 use crate::channel::{AlteredMessage, Cipher, Encryption};
-use crate::{HandshakeError, Password, ServerKey};
+use crate::{Channel, HandshakeError, Password, ServerKey};
 
 const SERVER_KEY_BITS: std::ops::RangeInclusive<u32> = 1024..=8192;
 const CLIENT_KEY_BITS: u16 = 2048;
@@ -135,15 +135,18 @@ enum Stage {
         server_key: ServerKey,
         public: PublicKey,
     },
-    ServerRandom {
-        client_key: ClientKey,
-        client_random: Zeroizing<Vec<u8>>,
-        server_key: Vec<u8>,
-    },
+    ServerRandom(Box<KeysExchanged>),
     ServerHash {
         expected: Vec<u8>,
     },
     CredentialsAsked,
+}
+
+struct KeysExchanged {
+    client_key: ClientKey,
+    client_random: Zeroizing<Vec<u8>>,
+    client_hash: Vec<u8>,
+    server_hash: Vec<u8>,
 }
 
 impl ClientHandshake {
@@ -181,20 +184,25 @@ impl ClientHandshake {
         if !self.received.is_empty() {
             return;
         }
-        let mut client_random = Zeroizing::new(vec![0; login.kind.strength.random_len()]);
+        let strength = login.kind.strength;
+        let mut client_random = Zeroizing::new(vec![0; strength.random_len()]);
         rng.fill_bytes(&mut client_random);
         let encrypted = public
             .pkcs1v15_encrypt_with_rng(rng, &client_random)
             .expect("a key of 1024 bits or more takes 32 bytes");
         let length = u16::try_from(encrypted.len()).expect("a key has at most 8192 bits");
-        self.transmit.extend(client_key.encoded());
+        let encoded = client_key.encoded();
+        let client_hash = strength.hash(&encoded, &server_key.encoded);
+        let server_hash = strength.hash(&server_key.encoded, &encoded);
+        self.transmit.extend(encoded);
         self.transmit.extend(length.to_be_bytes());
         self.transmit.extend(encrypted);
-        login.stage = Stage::ServerRandom {
+        login.stage = Stage::ServerRandom(Box::new(KeysExchanged {
             client_key,
             client_random,
-            server_key: server_key.encoded.clone(),
-        };
+            client_hash,
+            server_hash,
+        }));
     }
 
     pub(super) fn choose_rsa_aes(&self, encrypts_session: bool, offered: &[u8]) -> Option<Kind> {
@@ -218,85 +226,81 @@ impl ClientHandshake {
         let State::RsaAes(login) = &mut self.state else {
             return Ok(None);
         };
-        let strength = login.kind.strength;
-        match &login.stage {
-            Stage::ServerKey => {
-                let Some((server_key, public)) = read_server_key(&self.received)? else {
-                    return Ok(None);
-                };
-                let used = server_key.encoded.len();
-                login.stage = Stage::Answer { server_key, public };
-                Ok(Some(used))
-            }
-            Stage::Answer { .. } if self.received.is_empty() => Ok(None),
-            Stage::Answer { .. } => Err(HandshakeError::DataBeforeClientKey),
-            Stage::ServerRandom {
-                client_key,
-                client_random,
-                server_key,
-            } => {
-                let Some(length) = self.received.first_chunk::<2>() else {
-                    return Ok(None);
-                };
-                let length = usize::from(u16::from_be_bytes(*length));
-                if length != client_key.0.size() {
-                    return Err(HandshakeError::AlteredMessage);
-                }
-                let end = 2 + length;
-                let Some(encrypted) = self.received.get(2..end) else {
-                    return Ok(None);
-                };
-                let server_random = client_key.decrypt(encrypted)?;
-                if server_random.len() != strength.random_len() {
-                    return Err(HandshakeError::AlteredMessage);
-                }
-                let encryption = Encryption::new(
-                    strength.cipher(&server_random, client_random),
-                    strength.cipher(client_random, &server_random),
-                );
-                let client_key = client_key.encoded();
-                let hash = strength.hash(&client_key, server_key);
-                let expected = strength.hash(server_key, &client_key);
-                let after = self.received.split_off(end);
-                self.channel.start_encryption(encryption, after);
-                self.channel.limit_messages(expected.len() as u16);
-                self.transmit.extend(self.channel.seal(&hash));
-                login.stage = Stage::ServerHash { expected };
-                Ok(Some(end))
-            }
+        let kind = login.kind;
+        let step = match &login.stage {
+            Stage::ServerKey => read_server_key(&self.received)?,
+            Stage::Answer { .. } if self.received.is_empty() => None,
+            Stage::Answer { .. } => return Err(HandshakeError::DataBeforeClientKey),
+            Stage::ServerRandom(keys) => keys.read_server_random(
+                kind.strength,
+                &mut self.received,
+                &mut self.channel,
+                &mut self.transmit,
+            )?,
             Stage::ServerHash { expected } => {
-                let Some(hash) = self.received.get(..expected.len()) else {
-                    return Ok(None);
-                };
-                if hash != expected.as_slice() {
-                    return Err(HandshakeError::ServerHashMismatch);
-                }
-                let used = expected.len();
-                self.channel.limit_messages(1);
-                login.stage = Stage::CredentialsAsked;
-                Ok(Some(used))
+                read_server_hash(expected, &self.received, &mut self.channel)?
             }
-            Stage::CredentialsAsked => {
-                let Some(&asked) = self.received.first() else {
-                    return Ok(None);
-                };
-                let credentials =
-                    credentials(asked, self.username.as_deref(), self.password.as_ref())?;
-                self.transmit.extend(self.channel.seal(&credentials));
-                if login.kind.encrypts_session {
-                    self.channel.limit_messages(u16::MAX);
-                    self.encrypted = true;
-                } else {
-                    self.channel.stop_encryption();
-                }
-                self.state = State::SecurityResult;
-                Ok(Some(1))
-            }
+            Stage::CredentialsAsked => return self.read_credentials_asked(kind),
+        };
+        Ok(step.map(|(used, next)| {
+            login.stage = next;
+            used
+        }))
+    }
+
+    fn read_credentials_asked(&mut self, kind: Kind) -> Result<Option<usize>, HandshakeError> {
+        let Some(&asked) = self.received.first() else {
+            return Ok(None);
+        };
+        let credentials = credentials(asked, self.username.as_deref(), self.password.as_ref())?;
+        self.transmit.extend(self.channel.seal(&credentials));
+        if kind.encrypts_session {
+            self.channel.limit_messages(u16::MAX);
+            self.encrypted = true;
+        } else {
+            self.channel.stop_encryption();
         }
+        self.state = State::SecurityResult;
+        Ok(Some(1))
     }
 }
 
-fn read_server_key(received: &[u8]) -> Result<Option<(ServerKey, PublicKey)>, HandshakeError> {
+impl KeysExchanged {
+    fn read_server_random(
+        &self,
+        strength: Strength,
+        received: &mut Vec<u8>,
+        channel: &mut Channel,
+        transmit: &mut Vec<u8>,
+    ) -> Result<Option<(usize, Stage)>, HandshakeError> {
+        let Some(length) = received.first_chunk::<2>() else {
+            return Ok(None);
+        };
+        let length = usize::from(u16::from_be_bytes(*length));
+        if length != self.client_key.0.size() {
+            return Err(HandshakeError::AlteredMessage);
+        }
+        let end = 2 + length;
+        let Some(encrypted) = received.get(2..end) else {
+            return Ok(None);
+        };
+        let server_random = self.client_key.decrypt(encrypted)?;
+        if server_random.len() != strength.random_len() {
+            return Err(HandshakeError::AlteredMessage);
+        }
+        let encryption = Encryption::new(
+            strength.cipher(&server_random, &self.client_random),
+            strength.cipher(&self.client_random, &server_random),
+        );
+        let expected = self.server_hash.clone();
+        channel.start_encryption(encryption, received.split_off(end));
+        channel.limit_messages(expected.len() as u16);
+        transmit.extend(channel.seal(&self.client_hash));
+        Ok(Some((end, Stage::ServerHash { expected })))
+    }
+}
+
+fn read_server_key(received: &[u8]) -> Result<Option<(usize, Stage)>, HandshakeError> {
     let Some(bits) = received.first_chunk::<4>() else {
         return Ok(None);
     };
@@ -327,7 +331,22 @@ fn read_server_key(received: &[u8]) -> Result<Option<(ServerKey, PublicKey)>, Ha
         fingerprint: fingerprint.join("-"),
         sha256: Sha256::digest(encoded).into(),
     };
-    Ok(Some((server_key, public)))
+    Ok(Some((encoded.len(), Stage::Answer { server_key, public })))
+}
+
+fn read_server_hash(
+    expected: &[u8],
+    received: &[u8],
+    channel: &mut Channel,
+) -> Result<Option<(usize, Stage)>, HandshakeError> {
+    let Some(hash) = received.get(..expected.len()) else {
+        return Ok(None);
+    };
+    if hash != expected {
+        return Err(HandshakeError::ServerHashMismatch);
+    }
+    channel.limit_messages(1);
+    Ok(Some((expected.len(), Stage::CredentialsAsked)))
 }
 
 fn credentials(

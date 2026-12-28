@@ -18,8 +18,9 @@ use crate::{ClientConfig, ClientSession, Event, Host, ServerKey};
 /// as a warning: somebody may be sitting between it and the server.
 ///
 /// [`Connection::is_encrypted`] says whether the session is encrypted. It is not where the server
-/// has only the types that protect the login alone (6 and 130), nor where it has no RSA-AES and is
-/// logged in to as [`connect`](super::connect) does, without a question. To refuse both, set
+/// has only the types that protect the login alone (6 and 130), nor where it is logged in to as
+/// [`connect`](super::connect) does, without a question: a server that has no RSA-AES, or one that
+/// has 6 or 130 and lets a client without a password in. To refuse both, set
 /// [`ClientConfig::encryption`] to [`Encryption::Require`](crate::Encryption::Require).
 ///
 /// It runs on a Tokio runtime, whose blocking threads make the client's own key

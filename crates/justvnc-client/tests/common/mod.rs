@@ -6,7 +6,7 @@ pub mod rsa_aes;
 #[cfg(feature = "tls")]
 pub mod tls;
 
-use justvnc_client::{ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError};
+use justvnc_client::{ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError, Rect};
 
 pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 
@@ -70,6 +70,27 @@ pub fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {
         .flatten()
         .collect()
 }
+
+/// Gives `session` one of each message a host can send before the server has said more: a key, a
+/// pointer position, clipboard text and an update request.
+pub fn give_input(session: &mut ClientSession) {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 48,
+        height: 24,
+    };
+    session.key_event(true, 0x61);
+    session.pointer_event(1, 2, 3);
+    session.send_cut_text("secret text").unwrap();
+    session.request_update(true, area);
+}
+
+/// What [`give_input`] gives, as RFC 6143 7.5 lays it out.
+pub const INPUT: &[u8] = b"\x04\x01\0\0\0\0\0\x61\
+    \x05\x01\0\x02\0\x03\
+    \x06\0\0\0\0\0\0\x0bsecret text\
+    \x03\x01\0\0\0\0\0\x30\0\x18";
 
 /// `client` (bytes a client sent) with the SetEncodings message that starts at `at` cut out.
 ///

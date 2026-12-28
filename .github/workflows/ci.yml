@@ -112,6 +112,7 @@ jobs:
           JUSTVNC_TIGERVNC_TLS_ADDR: 127.0.0.1:5902
           JUSTVNC_TIGERVNC_RSA_ADDR: 127.0.0.1:5903
           JUSTVNC_TIGERVNC_EXEC: docker exec tigervnc
+          JUSTVNC_TIGERVNC_RSA_EXEC: docker exec tigervnc-rsa
       - run: cargo test -p justvnc-proxy --features tokio --test interop -- --ignored --test-threads=1
         env:
           JUSTVNC_TIGERVNC_ADDR: 127.0.0.1:5900

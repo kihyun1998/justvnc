@@ -47,7 +47,8 @@ def write_vencrypt_handshake(fixture, name):
 
 
 def write_rsa_aes_handshakes():
-    """RSA-AES logins to a server that the target plays from its key on, and raw bytes there."""
+    """RSA-AES logins to a server that the target plays from its key on, raw bytes there, and each
+    type beside None for a client without a password."""
     init = (FIXTURES / "tigervnc-3.8-none-retro-update.server.bin").read_bytes()[18:54]
     # Any odd number of 1024 bits is taken for a modulus.
     key = struct.pack(">I", 1024) + b"\xc1" * 128 + (65537).to_bytes(128, "big")
@@ -65,6 +66,10 @@ def write_rsa_aes_handshakes():
                               + clear + contents)
         write("client_handshake", f"rsa-aes-{security_type}-raw",
               struct.pack(">BBH", 1 | 16, 0, len(clear)) + clear + b"\1\0" + b"\x5a" * 400)
+        beside_none = b"RFB 003.008\n\x02\x01" + bytes([security_type])
+        for name, rest in (("key", key), ("init", b"\0\0\0\0" + init)):
+            write("client_handshake", f"rsa-aes-{security_type}-beside-none-{name}",
+                  struct.pack(">BBH", 16, 0, len(beside_none + rest)) + beside_none + rest)
 
 
 def main():

@@ -37,7 +37,7 @@ podman run -d --rm --name jv-tiger-rsa -e VNC_PASSWORD=justvnc-secret -e RSA_USE
   -e XVNC_ARGS=-retro -p 15903:5900 justvnc-tigervnc
 JUSTVNC_TIGERVNC_ADDR=127.0.0.1:15900 JUSTVNC_TIGERVNC_AUTH_ADDR=127.0.0.1:15901 \
 JUSTVNC_TIGERVNC_TLS_ADDR=127.0.0.1:15902 JUSTVNC_TIGERVNC_RSA_ADDR=127.0.0.1:15903 \
-JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
+JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" JUSTVNC_TIGERVNC_RSA_EXEC="podman exec jv-tiger-rsa" \
   cargo test -p justvnc-client --features tls,rsa-aes --test interop -- --ignored --test-threads=1
 podman rm -f jv-tiger jv-tiger-auth jv-tiger-tls jv-tiger-rsa
 ```
@@ -50,7 +50,7 @@ JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
   cargo test -p justvnc-proxy --features tokio --test interop -- --ignored --test-threads=1
 ```
 
-The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`) inside the container.
+The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`) inside the container, and `JUSTVNC_TIGERVNC_RSA_EXEC` the same for the one with an RSA key.
 
 The container takes `GEOMETRY` (default `1024x768`) and `XVNC_ARGS`; `-retro` draws a known stipple the frame test checks.
 

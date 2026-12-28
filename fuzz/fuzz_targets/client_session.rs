@@ -4,9 +4,11 @@
 //! password is set; bit 1, no JPEG quality is asked for; bits 2 and 3, the pixel format asked for
 //! (the server's own, 16-bit, 8-bit, or 32-bit big-endian); bit 4, the host sends clipboard text
 //! after each chunk; bit 5, the host turns desktop size requests on and makes one after each chunk.
+//!
+//! None of the host's text may be sent before the session reports that it is connected.
 #![no_main]
 
-use justvnc_client::{ClientConfig, ClientSession};
+use justvnc_client::{ClientConfig, ClientSession, Event};
 use justvnc_proto::{Password, PixelFormat};
 use libfuzzer_sys::fuzz_target;
 
@@ -47,9 +49,12 @@ fuzz_target!(|data: &[u8]| {
     } else {
         usize::from(chunk)
     };
+    let mut connected = false;
     for piece in server.chunks(size) {
         let result = session.receive(piece);
-        while session.poll_event().is_some() {}
+        while let Some(event) = session.poll_event() {
+            connected |= matches!(event, Event::Connected(_));
+        }
         if flags & 16 != 0 {
             let _ = session.send_cut_text("caf\u{e9}\nline2");
             let _ = session.send_cut_text("\u{c548}\u{b155}\r\nline2");
@@ -57,7 +62,12 @@ fuzz_target!(|data: &[u8]| {
         if flags & 32 != 0 {
             let _ = session.request_desktop_size(640, 480);
         }
-        while session.poll_transmit().is_some() {}
+        while let Some(sent) = session.poll_transmit() {
+            assert!(
+                connected || !sent.windows(10).any(|bytes| bytes == b"caf\xe9\nline2"),
+                "sent the host's text during the login"
+            );
+        }
         if result.is_err() {
             assert_eq!(session.receive(&[]), result, "the error did not stick");
             break;

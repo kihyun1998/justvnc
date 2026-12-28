@@ -1,6 +1,7 @@
 //! Connects to a real VNC server. Run with `--features tls,rsa-aes -- --ignored --test-threads=1`,
 //! JUSTVNC_TIGERVNC_ADDR pointing at the container in `interop/tigervnc` and
 //! JUSTVNC_TIGERVNC_EXEC the command that runs a program inside it (e.g. `docker exec tigervnc`).
+//! JUSTVNC_TIGERVNC_RSA_EXEC is that command for the container with an RSA key.
 //! The tests share the server's clipboard and pointer, so they must not run in parallel.
 #![cfg(feature = "tokio")]
 
@@ -33,9 +34,17 @@ async fn connect_to_tigervnc_with(config: ClientConfig) -> Connection<TcpStream>
 
 /// Runs `command` with `sh -c` inside the TigerVNC container, on its X display.
 fn exec_in_container(command: &str) -> Vec<u8> {
-    let exec = std::env::var("JUSTVNC_TIGERVNC_EXEC").expect("JUSTVNC_TIGERVNC_EXEC is not set");
+    exec_with("JUSTVNC_TIGERVNC_EXEC", command)
+}
+
+/// As [`exec_in_container`], in the container that `variable` holds the command for.
+fn exec_with(variable: &str, command: &str) -> Vec<u8> {
+    let exec = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
     let mut parts = exec.split_whitespace();
-    let output = std::process::Command::new(parts.next().expect("empty JUSTVNC_TIGERVNC_EXEC"))
+    let program = parts
+        .next()
+        .unwrap_or_else(|| panic!("{variable} is empty"));
+    let output = std::process::Command::new(program)
         .args(parts)
         .args(["sh", "-c", &format!("export DISPLAY=:0; {command}")])
         .output()
@@ -850,6 +859,26 @@ mod rsa_aes {
                 matches_stipple(&frame, 0..1024, 0..300),
                 "{security_type:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TigerVNC with RSA_USER; set JUSTVNC_TIGERVNC_RSA_ADDR and JUSTVNC_TIGERVNC_RSA_EXEC"]
+    async fn sends_clipboard_text_longer_than_one_encrypted_message() {
+        for security_type in [&[129], &[5]] {
+            let stream = offering_only(security_type).await;
+            let config = config(TIGERVNC_PASSWORD, Encryption::Require);
+            let mut connection = attempt(stream, config, true).await.result.unwrap();
+            let numbers: Vec<String> = (0..4000).map(|n| n.to_string()).collect();
+            let text = format!("{security_type:?} {}", numbers.join(" "));
+
+            connection.send_cut_text(&text).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            let pasted = exec_with("JUSTVNC_TIGERVNC_RSA_EXEC", "xsel -o -b");
+            assert_eq!(String::from_utf8(pasted).unwrap(), text);
+            let sent = connection.into_parts().0.sent.lock().unwrap().len();
+            assert!(sent > text.len(), "sent compressed, in {sent} bytes");
         }
     }
 

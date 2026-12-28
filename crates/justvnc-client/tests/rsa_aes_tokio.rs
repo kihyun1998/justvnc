@@ -258,7 +258,7 @@ async fn a_send_cut_short_leaves_the_encrypted_messages_whole() {
     })
     .await;
     let mut connection = connection;
-    let text = "a".repeat(3000);
+    let text = "a".repeat(2000);
 
     // Nobody reads, so the pipe fills up in the middle of the message.
     let cut_short =

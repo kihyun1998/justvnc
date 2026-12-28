@@ -1,6 +1,6 @@
 mod common;
 
-use common::{VERSION_3_8, drain_transmit, receive};
+use common::{INPUT, VERSION_3_8, drain_transmit, give_input, receive};
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Event, HandshakeError, Limits, PixelFormat,
 };
@@ -344,6 +344,52 @@ fn authenticates_to_tigervnc_with_vnc_authentication() {
         panic!("expected Connected");
     };
     assert_eq!(desktop.name.as_bytes(), b"justvnc-test");
+}
+
+#[test]
+fn holds_what_the_host_gives_it_during_the_login_until_connected() {
+    let rec = recording!("tigervnc-3.8-vncauth");
+    // SetPixelFormat as RFC 6143 7.5.1 lays it out: type 0, padding, then the format.
+    let set_pixel_format = [
+        0, 0, 0, 0, 16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0,
+    ];
+    let config = ClientConfig {
+        pixel_format: Some(PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            big_endian: false,
+            true_colour: true,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+        }),
+        ..with_password("justvnc-secret")
+    };
+    let (last, login) = rec.server.split_last().unwrap();
+    // Before the server's first byte, its challenge, its SecurityResult, ServerInit and the end.
+    for given_at in [0, 14, 30, 34, login.len()] {
+        let mut session = ClientSession::new(config.clone());
+        let (before, after) = login.split_at(given_at);
+
+        receive(&mut session, before).unwrap();
+        give_input(&mut session);
+        let mut sent = drain_transmit(&mut session);
+        receive(&mut session, after).unwrap();
+        sent.extend(drain_transmit(&mut session));
+
+        assert_eq!(sent, rec.client, "{given_at}");
+        assert!(session.poll_event().is_none());
+        receive(&mut session, &[*last]).unwrap();
+        assert!(matches!(session.poll_event(), Some(Event::Connected(_))));
+        assert_eq!(
+            drain_transmit(&mut session),
+            [&set_pixel_format, SET_ENCODINGS, INPUT].concat(),
+            "{given_at}"
+        );
+    }
 }
 
 #[test]

@@ -242,6 +242,10 @@ pub enum CutTextError {
 
 /// The client role as a state machine: bytes in, events and bytes to send out. Its `Debug` output
 /// leaves out the bytes waiting to be sent, which can hold a password.
+///
+/// What the host gives it before [`Event::Connected`] (keys, pointer positions, clipboard text,
+/// update requests) is held until the login is done, and then sent as every later message is,
+/// encrypted where the session is.
 pub struct ClientSession {
     phase: Phase,
     channel: Channel,
@@ -278,7 +282,8 @@ impl ClientSession {
 
     /// A session that may choose the encrypted logins `host` can take part in. Whatever the
     /// server's order, it takes RSA-AES that encrypts the session (security types 129 and 5) before
-    /// VeNCrypt, and VeNCrypt before RSA-AES that encrypts the login alone (130 and 6).
+    /// VeNCrypt, and VeNCrypt before RSA-AES that encrypts the login alone (130 and 6). It passes
+    /// those last two over where it has no password and the server offers None as well.
     pub fn with_host(config: ClientConfig, host: Host) -> Self {
         let encodings = encodings(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
@@ -428,20 +433,22 @@ impl ClientSession {
         }
     }
 
-    /// Next bytes to send to the server, if any.
+    /// Next bytes to send to the server, if any. Before [`Event::Connected`] these are the login's
+    /// own.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         let bytes = std::mem::take(self.unsent());
         (!bytes.is_empty()).then(|| bytes.into())
     }
 
     pub(crate) fn unsent(&mut self) -> &mut VecDeque<u8> {
-        if let Phase::Handshake(handshake) = &mut self.phase {
-            self.unsent.extend(handshake.take_transmit());
-        }
-        if !self.transmit.is_empty() {
-            let sealed = self.channel.seal(self.transmit.make_contiguous());
-            self.transmit.clear();
-            self.unsent.extend(sealed);
+        match &mut self.phase {
+            Phase::Handshake(handshake) => self.unsent.extend(handshake.take_transmit()),
+            Phase::Messages { .. } if self.transmit.is_empty() => {}
+            Phase::Messages { .. } => {
+                let sealed = self.channel.seal(self.transmit.make_contiguous());
+                self.transmit.clear();
+                self.unsent.extend(sealed);
+            }
         }
         &mut self.unsent
     }
@@ -484,12 +491,14 @@ impl ClientSession {
         if !format.true_colour || !format.is_valid() {
             return Err(Error::UnsupportedPixelFormat(format));
         }
+        let given_during_login = std::mem::take(&mut self.transmit);
         if let Some(requested) = &self.requested_format {
             self.transmit
                 .extend(client_message::set_pixel_format(requested));
         }
         self.transmit
             .extend(client_message::set_encodings(&self.encodings));
+        self.transmit.extend(given_during_login);
         let mut reader = ServerMessageReader::new(&format, init.width, init.height, self.limits)
             .with_last_rect()
             .with_extended_clipboard();

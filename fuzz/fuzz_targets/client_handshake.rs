@@ -10,6 +10,9 @@
 //! number and the right hash, and then the rest of the input as that server's messages, each a U8
 //! length and its content. The first is encrypted, and the ones after it only where the security
 //! type encrypts the session.
+//!
+//! Without a password the handshake must not choose a login that only protects one (130 and 6)
+//! where the server offers None as well.
 #![no_main]
 
 #[path = "../../crates/justvnc-client/tests/common/rsa_aes/crypto.rs"]
@@ -96,6 +99,13 @@ fn run(flags: u8, before_answer: &[u8], rest: &[u8], size: usize) -> Outcome {
         handshake.tls_started();
         if let Some(key) = handshake.server_key().map(|key| key.encoded.clone()) {
             let security_type = *transmit.last().unwrap();
+            let offered = &before_answer[13..][..usize::from(before_answer[12])];
+            assert!(
+                flags & PASSWORD != 0
+                    || crypto::encrypts_session(security_type)
+                    || !offered.contains(&1),
+                "chose {security_type} from {offered:?} without a password"
+            );
             handshake.accept_server_key(
                 CLIENT_KEY.clone(),
                 &mut FixedRng::starting_with(&CLIENT_RANDOM),

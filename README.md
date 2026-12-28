@@ -104,7 +104,7 @@ No credential is sent before the certificate or the key is accepted. By default 
 With the `rsa-aes` feature, `connect_tls` also logs in to a server that has an RSA key and no certificate, as TigerVNC can be set up (RSA-AES, also known as RA2). `connect_rsa_aes` needs `tokio` instead of `tls`, and takes no certificate. Nothing vouches for a key, so your function is asked about every one. `ServerKey::fingerprint` is the one TigerVNC shows, for a person to compare; store `sha256`.
 
 - Where a server offers both, the RSA-AES types that encrypt the session (RA2 and RA2_256) are taken before the certificate login. A server whose certificate the operating system trusts then has its key put to your function.
-- The types RA2ne and RA2ne_256 protect the login alone. They are taken only where the server offers neither of the other two nor, with `connect_tls`, VeNCrypt; `is_encrypted` is `false` after them, and `Encryption::Require` refuses them.
+- The types RA2ne and RA2ne_256 protect the login alone. They are taken only where the server offers neither of the other two nor, with `connect_tls`, VeNCrypt, and not where you set no password and the server offers a login without one; `is_encrypted` is `false` after them, and `Encryption::Require` refuses them.
 - RSA-AES has no forward secrecy: whoever records a session and later gets hold of both private keys, the server's and the client's, can read it. The client makes a new key for each connection and drops it after the login.
 - A dev build decrypts at about 4 MB/s, which full-screen updates exceed: use a release build for them.
 
