@@ -30,14 +30,22 @@ impl ContinuousUpdates {
 
     pub(crate) fn switch(
         &self,
-        enable: bool,
-        area: Rect,
+        area: Option<Rect>,
         transmit: &mut VecDeque<u8>,
     ) -> Result<(), ContinuousUpdatesError> {
         if !self.server_has {
             return Err(ContinuousUpdatesError::Unsupported);
         }
-        transmit.extend(client_message::enable_continuous_updates(enable, area));
+        let nothing = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        transmit.extend(client_message::enable_continuous_updates(
+            area.is_some(),
+            area.unwrap_or(nothing),
+        ));
         Ok(())
     }
 }

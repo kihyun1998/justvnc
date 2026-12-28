@@ -49,6 +49,18 @@ fn sends_nothing_before_the_server_has_said_that_it_has_them() {
 }
 
 #[test]
+fn reports_the_end_that_answers_a_turning_off_after_turning_them_on_again() {
+    let mut session = told_that_the_server_has_them();
+    session.enable_continuous_updates(AREA).unwrap();
+    session.disable_continuous_updates().unwrap();
+    session.enable_continuous_updates(AREA).unwrap();
+
+    session.receive(&END_OF_CONTINUOUS_UPDATES).unwrap();
+
+    assert_eq!(drain_events(&mut session), [Event::ContinuousUpdatesEnded]);
+}
+
+#[test]
 fn turns_them_on_for_an_area_again_for_another_and_off() {
     let mut session = told_that_the_server_has_them();
 

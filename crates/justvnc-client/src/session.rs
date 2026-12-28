@@ -189,7 +189,9 @@ pub enum Event {
     ServerHasContinuousUpdates,
     /// The server has stopped sending updates that were not asked for, usually because
     /// [`ClientSession::disable_continuous_updates`] told it to. What was on its way has been
-    /// reported. From now on updates come only for [`ClientSession::request_update`].
+    /// reported. From now on updates come only for [`ClientSession::request_update`], unless the
+    /// host turned them off and on again before this event came: it then answers the turning off,
+    /// and they are still on.
     ContinuousUpdatesEnded,
     /// The cursor to draw at the host's own mouse position from now on, or `None` to draw none.
     /// `None` is not an error: often the server draws the pointer into the framebuffer itself for
@@ -453,21 +455,14 @@ impl ClientSession {
     /// server's fences only as the host takes them.
     pub fn enable_continuous_updates(&mut self, area: Rect) -> Result<(), ContinuousUpdatesError> {
         self.continuous_updates
-            .switch(true, area, &mut self.transmit)
+            .switch(Some(area), &mut self.transmit)
     }
 
     /// Goes back to updates that are asked for one by one. Updates may still come until
     /// [`Event::ContinuousUpdatesEnded`]; from then on ask with [`ClientSession::request_update`].
     /// Fails, sending nothing, where [`ClientSession::enable_continuous_updates`] does.
     pub fn disable_continuous_updates(&mut self) -> Result<(), ContinuousUpdatesError> {
-        let nothing = Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
-        self.continuous_updates
-            .switch(false, nothing, &mut self.transmit)
+        self.continuous_updates.switch(None, &mut self.transmit)
     }
 
     /// The pixel format rectangles arrive in, once the handshake has completed.
