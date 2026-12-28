@@ -129,7 +129,7 @@ fn decodes_a_fill_wider_than_2048() {
     session.receive(&header).unwrap();
     session.receive(&[0x80, 1, 2, 3]).unwrap();
 
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
+    let events = common::drain_events(&mut session);
     let [Event::Rectangle(fill), Event::UpdateComplete] = &events[..] else {
         panic!("expected one rectangle, got {} events", events.len());
     };
@@ -204,7 +204,7 @@ fn counts_rectangles_towards_the_limit_as_they_arrive_until_last_rect() {
     ]
     .concat();
     session.receive(&ok).unwrap();
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
+    let events = common::drain_events(&mut session);
     assert_eq!(
         events
             .iter()
@@ -299,7 +299,7 @@ fn frames_a_two_colour_palette_by_its_one_bit_rows() {
     .concat();
     session.receive(&update).unwrap();
 
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
+    let events = common::drain_events(&mut session);
     assert_eq!(
         events
             .iter()

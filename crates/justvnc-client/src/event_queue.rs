@@ -58,15 +58,14 @@ impl EventQueue {
                 data,
                 format,
             }) => {
-                let pixels = self.decoder.decode(rect, encoding, &data, &format)?;
+                let pixels = self
+                    .decoder
+                    .decode(rect, encoding, &data, &format)
+                    .inspect_err(|_| self.waiting.clear())?;
                 Event::Rectangle(Rectangle { rect, pixels })
             }
         };
         Ok(Some(event))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.waiting.clear();
     }
 
     pub(crate) fn drop_clipboard(&mut self, fences: &mut Fences) {

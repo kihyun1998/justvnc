@@ -582,7 +582,6 @@ impl ClientSession {
             Ok(Some(event)) => event,
             Ok(None) => return self.failed.clone().map_or(Ok(None), Err),
             Err(error) => {
-                self.events.clear();
                 let failed = self.failed.get_or_insert(Error::Decode(error));
                 return Err(failed.clone());
             }
