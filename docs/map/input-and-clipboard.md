@@ -7,7 +7,9 @@ What a client sends besides update requests, and the two small server messages t
 - **KeyEvent** carries an X11 keysym, whatever the platform (RFC 6143 §7.5.4). The library takes the keysym as given; choosing it (layouts, dead keys, Ctrl+letter) is the host's job, and the example shows one way to do it. Latin-1 characters are their own keysym; any other Unicode character is `0x01000000` plus its code point.
 - **PointerEvent** puts buttons 1 to 8 in bits 0 to 7. A wheel step is a press and release of button 4 (up) or 5 (down), so it is two PointerEvents.
 - **Cut text is Latin-1 with LF line ends**, both ways (§7.5.6, §7.6.4), unless Extended Clipboard is in use (below). `CutText::from_text` refuses a character Latin-1 cannot hold (`NotLatin1`) instead of replacing it: a silent `?` would corrupt the clipboard without anyone noticing. It turns CRLF into LF because the rule belongs to the protocol, not to each caller; Windows clipboards are CRLF. A lone CR is kept.
-- **ServerCutText length** is a peer-chosen U32, checked against `max_cut_text_length` (default 1 MiB, vnc-rs's figure too) before the text is waited for.
+- **ServerCutText length** is a peer-chosen U32, checked against `max_cut_text_length` (default 1 MiB, vnc-rs's figure too) before the text is waited for. In the client role a longer text costs only itself: framing returns the count of bytes to drop (`Framed::OversizedCutText`), the session drops them as they come, reports `Event::CutTextTooLong` and goes on. TigerVNC's viewer 1.15.0 (limit 256 KiB) goes on too, once the whole text has arrived, and so does libvncclient since `96087d746f58` (1 MiB); its 0.9.14 ends the session.
+- **Only a caller that asks for it gets `OversizedCutText`** (`ServerMessageReader::with_oversized_cut_text`); any other gets `LimitExceeded`. The Proxy and replay do not ask, so a Target's text over the limit ends a relayed session. The Proxy would otherwise hand the piece to `Tap::target_update`, where a Tap that filters clipboard text does not look for it.
+- **A negative length never becomes `OversizedCutText`.** To a reader without Extended Clipboard it is the extension's mark, from a server that was not offered the extension, and not the length of a text. Read as a U32 it is over any limit below 2 GiB, so it ends in `LimitExceeded`.
 
 ## Extended Clipboard
 
@@ -17,7 +19,7 @@ The client role always offers the Extended Clipboard pseudo-encoding (0xC0A1E5CE
 - **Sending** is a *notify*; the text goes when the server sends a *request*. TigerVNC sends one only when an X program asks for the selection, so a host that does not keep reading events blocks a paste on the server.
 - **A server whose *caps* lack *notify*** gets the text unasked: an ordinary Latin-1 message if it fits Latin-1, then a *provide*. This is libvncserver 0.9.14 (x11vnc 0.9.16), which announces the extension and drops the *provide*: the Latin-1 message is what arrives there. Nothing on the wire shows the drop, so text outside Latin-1 is lost without an error.
 - **The size such a server's *caps* gave bounds each of the two on its own**: the Latin-1 bytes of the one (LF line ends, no NUL), the uncompressed bytes of the other (CRLF and the NUL). The *provide* is always the longer, so Latin-1 text just under the size goes as the Latin-1 message alone, which is a success. Where neither fits, nothing is sent and the host gets `CutTextError::TooLong`; a size of 0 refuses all text but the empty one. x11vnc gives 1 MiB and closes the connection at a longer ClientCutText (libvncserver 0.9.14, `rfbserver.c:2842`), so the Latin-1 message has to keep to the size although rfbproto defines it for *provide*. The refused text is kept and answers a later *request*, since rfbproto bounds only what is sent unasked.
-- **The session's text is dropped once the server has its own**: at a *notify* that lists text, a Latin-1 ServerCutText, or a *provide* nobody asked for. A *provide* that answers a *request* does not drop it, because the *notify* before it already did, and text the host sent since then is newer. Dropping it there would leave the server's next *request* unanswered and the paste waiting.
+- **The session's text is dropped once the server has its own**: at a *notify* that lists text, a Latin-1 ServerCutText, or a *provide* nobody asked for, one too long to take included. A *provide* that answers a *request* does not drop it, because the *notify* before it already did, and text the host sent since then is newer. Dropping it there would leave the server's next *request* unanswered and the paste waiting.
 - **Requests that arrive in the same bytes get one *provide***. A *request* is 12 bytes and its answer can be megabytes, so a hostile server could otherwise make the client queue gigabytes.
 - **The wire form of text** has CRLF line ends and a terminating NUL, both counted in its size. Exactly one trailing NUL is removed; invalid UTF-8 becomes U+FFFD.
 - **Each *provide* is its own zlib stream**, ended by a sync flush. libvncserver 0.9.14 closes the connection at a finished stream ("zlib inflation error"); TigerVNC sends and takes unfinished ones. Incoming streams are read only as far as the text, so either ending is accepted, and what follows the text is not checked.
@@ -36,6 +38,13 @@ Probed against TigerVNC 1.13.1 in `interop/tigervnc` (see `docs/development.md`)
 - It normalises CRLF to LF on its own, so the interop test cannot catch a client that forgets to. The session test can.
 - One `xkbbell` arrives as **three** Bell messages.
 - To a client that does not ask for the cursor's shape (`framebuffer-updates.md`, "The cursor"), PointerEvent moves the cursor Xvnc draws into the framebuffer (top-left 7 pixels above and left of the pointer), but only after the X server has handled the event. The first update after a PointerEvent can still show the old position, and an incremental update request is never answered when nothing changed. The pointer test therefore asks for full updates until the cursor appears, and puts the pointer back at the centre afterwards: the server outlives a test run, and the frame test expects the centre.
+
+## What Xtightvnc was seen to do
+
+Probed against Xtightvnc 1.3.10 in `interop/tightvnc`, which has no Extended Clipboard, with a limit of 1000 bytes:
+
+- It sends ServerCutText when the X cut buffer 0 changes (`xclip -selection buffer-cut -i`; the image has no `xclip`, so it was installed for the probe), and nothing when CLIPBOARD or PRIMARY does.
+- A text of 1000 bytes arrived. Texts of 1001 and 200 000 bytes were each reported as `Event::CutTextTooLong`, and the text after them and a framebuffer update arrived in the same session.
 
 ## Fixture
 

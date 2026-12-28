@@ -45,6 +45,11 @@ pub enum Framed {
     Bell,
     /// ServerCutText.
     CutText(CutText),
+    /// A ServerCutText whose text is longer than [`Limits::max_cut_text_length`]. Only its header is
+    /// framed: the next `left` bytes of the stream are the text, for the caller to drop as they come
+    /// before it frames anything else. Comes only with
+    /// [`ServerMessageReader::with_oversized_cut_text`].
+    OversizedCutText { left: u32 },
     /// ServerCutText in its Extended Clipboard form.
     ExtendedCutText(ExtendedCutText),
     /// An Extended Clipboard message too long to accept. Only its header and flags are framed: the
@@ -68,6 +73,7 @@ pub struct ServerMessageReader {
     limits: Limits,
     last_rect: bool,
     extended_clipboard: bool,
+    oversized_cut_text: bool,
     cursor: bool,
     extended_desktop_size: bool,
     continuous_updates: bool,
@@ -113,6 +119,7 @@ impl ServerMessageReader {
             limits,
             last_rect: false,
             extended_clipboard: false,
+            oversized_cut_text: false,
             cursor: false,
             extended_desktop_size: false,
             continuous_updates: false,
@@ -134,6 +141,14 @@ impl ServerMessageReader {
     /// this its negative length reads as a length above any limit.
     pub fn with_extended_clipboard(mut self) -> Self {
         self.extended_clipboard = true;
+        self
+    }
+
+    /// Frames a ServerCutText over the limit as [`Framed::OversizedCutText`], for a caller that drops
+    /// its text and goes on. Without this it is an error. A negative length is never framed so: it
+    /// belongs to the Extended Clipboard form ([`ServerMessageReader::with_extended_clipboard`]).
+    pub fn with_oversized_cut_text(mut self) -> Self {
+        self.oversized_cut_text = true;
         self
     }
 
@@ -238,12 +253,17 @@ impl ServerMessageReader {
             return Ok(None);
         };
         let length = [header[4], header[5], header[6], header[7]];
-        if self.extended_clipboard && i32::from_be_bytes(length) < 0 {
-            return self.read_extended_cut_text(buf, i32::from_be_bytes(length).unsigned_abs());
+        let signed = i32::from_be_bytes(length);
+        if self.extended_clipboard && signed < 0 {
+            return self.read_extended_cut_text(buf, signed.unsigned_abs());
         }
         let length = u32::from_be_bytes(length);
         let max = self.limits.max_cut_text_length;
         if length > max {
+            if self.oversized_cut_text && signed >= 0 {
+                let framed = Framed::OversizedCutText { left: length };
+                return Ok(Some((framed, CUT_TEXT_HEADER)));
+            }
             return Err(MessageError::LimitExceeded {
                 field: "cut-text-length",
                 length,

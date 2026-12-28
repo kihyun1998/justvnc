@@ -25,6 +25,9 @@ SMALL_SIZE_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 8))
 # set and one byte of payload, as TigerVNC sends them.
 CONTINUOUS_UPDATES = b"\x96" + struct.pack(">B3xIB", 248, 0x80000001, 1) + b"\x01"
 
+DEFAULT_MAX_CUT_TEXT_LENGTH = 1 << 20
+OVERSIZED_CUT_TEXT = struct.pack(">B3xI", 3, DEFAULT_MAX_CUT_TEXT_LENGTH + 1) + b"text"
+
 
 def write(target, name, data):
     path = CORPUS / target
@@ -94,15 +97,21 @@ def main():
         end = init + 24 + struct.unpack(">I", b[init + 20:init + 24])[0]
         if end >= len(b):
             continue
+        head = b[init + 4:init + 20] + b[init:init + 4]
         for offered in (0, 1, 3, 7, 15):
-            write("server_messages", f"{name}-{offered}", b[init + 4:init + 20] + b[init:init + 4]
-                  + bytes([offered]) + b[end:])
+            write("server_messages", f"{name}-{offered}", head + bytes([offered]) + b[end:])
         if name == "tigervnc-3.8-none-copyrect":
-            write("server_messages", f"{name}-continuous", b[init + 4:init + 20] + b[init:init + 4]
-                  + bytes([63]) + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
+            write("server_messages", f"{name}-continuous",
+                  head + bytes([63]) + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-continuous", bytes([64, chunk]) + b[:end]
                       + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
+        if "cut-text-and-bell" in name:
+            write("server_messages", f"{name}-oversized",
+                  head + bytes([64]) + b[end:] + OVERSIZED_CUT_TEXT)
+            for chunk in (0, 7):
+                write("client_session", f"{name}-{chunk}-oversized",
+                      bytes([0, chunk]) + b + OVERSIZED_CUT_TEXT)
         if "extended-desktop-size" in name:
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-asks", bytes([32, chunk]) + b)

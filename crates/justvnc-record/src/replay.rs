@@ -112,6 +112,11 @@ impl<R: Read> Replay<R> {
                         "a Recording holds no ExtendedDesktopSize rectangles",
                     ));
                 }
+                Framed::OversizedCutText { .. } => {
+                    return Err(not_recorded(
+                        "a Recording holds no clipboard text over the limit",
+                    ));
+                }
                 Framed::ExtendedCutText(_) | Framed::OversizedExtendedCutText { .. } => {
                     return Err(not_recorded(
                         "a Recording holds no Extended Clipboard messages",

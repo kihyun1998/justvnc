@@ -1,9 +1,7 @@
 mod common;
 
 use common::{connected, drain_events, drain_transmit};
-use justvnc_client::{
-    ClientConfig, ClientSession, CutTextError, Error, Event, Limits, MessageError, NotLatin1,
-};
+use justvnc_client::{ClientConfig, ClientSession, CutTextError, Event, Limits, NotLatin1};
 use justvnc_proto::CutText;
 
 /// TigerVNC answering an X clipboard change to "from-x\né" (UTF-8) and one `xkbbell`.
@@ -33,28 +31,68 @@ fn reports_tigervncs_clipboard_text_and_bells() {
 /// Server bytes up to the end of ServerInit in the recording.
 const HANDSHAKE_LEN: usize = 54;
 
-#[test]
-fn rejects_clipboard_text_longer_than_the_limit_before_it_arrives() {
-    let config = ClientConfig {
+fn connected_with(max_cut_text_length: u32) -> ClientSession {
+    connected(ClientConfig {
         limits: Limits {
-            max_cut_text_length: 7,
+            max_cut_text_length,
             ..Limits::default()
         },
         ..ClientConfig::default()
-    };
-    let mut session = connected(config);
+    })
+}
 
-    // The recorded ServerCutText header announces 8 bytes; the text itself is not fed.
-    let result = session.receive(&CUT_TEXT_AND_BELL[HANDSHAKE_LEN..][..8]);
+#[test]
+fn takes_clipboard_text_as_long_as_the_limit() {
+    let mut session = connected_with(8);
+
+    session
+        .receive(&CUT_TEXT_AND_BELL[HANDSHAKE_LEN..])
+        .unwrap();
 
     assert_eq!(
-        result,
-        Err(Error::Message(MessageError::LimitExceeded {
-            field: "cut-text-length",
-            length: 8,
-            max: 7
-        }))
+        drain_events(&mut session),
+        [
+            Event::CutText("from-x\né".into()),
+            Event::Bell,
+            Event::Bell,
+            Event::Bell,
+        ]
     );
+}
+
+#[test]
+fn skips_clipboard_text_longer_than_the_limit_wherever_its_bytes_are_split() {
+    let messages = &CUT_TEXT_AND_BELL[HANDSHAKE_LEN..];
+    let expected = [Event::CutTextTooLong, Event::Bell, Event::Bell, Event::Bell];
+    for at in 0..messages.len() {
+        let mut session = connected_with(7);
+
+        session.receive(&messages[..at]).unwrap();
+        session.receive(&messages[at..]).unwrap();
+
+        assert_eq!(drain_events(&mut session), expected, "split at {at}");
+    }
+
+    let mut session = connected_with(7);
+    for byte in messages.chunks(1) {
+        session.receive(byte).unwrap();
+    }
+    assert_eq!(drain_events(&mut session), expected, "byte by byte");
+}
+
+#[test]
+fn reports_clipboard_text_longer_than_the_limit_before_it_arrives() {
+    let mut session = connected_with(7);
+    let length = i32::MAX.to_be_bytes();
+
+    session
+        .receive(&[&[3, 0, 0, 0][..], &length].concat())
+        .unwrap();
+    assert_eq!(drain_events(&mut session), [Event::CutTextTooLong]);
+
+    const BELL: u8 = 2;
+    session.receive(&[BELL; 4096]).unwrap();
+    assert_eq!(drain_events(&mut session), []);
 }
 
 #[test]

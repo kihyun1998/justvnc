@@ -598,14 +598,19 @@ fn skips_a_message_too_long_on_the_wire_as_its_bytes_come() {
 
 #[test]
 fn drops_its_text_when_the_servers_was_too_long() {
-    let oversized = message(SERVER, PROVIDE | TEXT, &vec![0xaa; 100_000]);
-    let mut session = connected_with(8);
-    session.receive(&tigervnc_caps()).unwrap();
-    session.send_cut_text("ours").unwrap();
+    let too_long = [
+        message(SERVER, PROVIDE | TEXT, &vec![0xaa; 100_000]),
+        latin1_cut_text(b"123456789"),
+    ];
+    for announcement in too_long {
+        let mut session = connected_with(8);
+        session.receive(&tigervnc_caps()).unwrap();
+        session.send_cut_text("ours").unwrap();
 
-    session.receive(&oversized).unwrap();
+        session.receive(&announcement).unwrap();
 
-    assert!(!holds_text(&mut session));
+        assert!(!holds_text(&mut session));
+    }
 }
 
 #[test]

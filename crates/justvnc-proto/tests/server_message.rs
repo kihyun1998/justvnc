@@ -143,6 +143,38 @@ fn frames_a_negative_cut_text_length_only_when_extended_clipboard_was_offered() 
 }
 
 #[test]
+fn frames_cut_text_over_the_limit_only_for_a_caller_that_drops_it() {
+    let limits = Limits {
+        max_cut_text_length: 4,
+        ..Limits::default()
+    };
+    let mut with = ServerMessageReader::new(&XRGB, 64, 64, limits).with_oversized_cut_text();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, limits);
+    let exceeded = |length| {
+        Err(MessageError::LimitExceeded {
+            field: "cut-text-length",
+            length,
+            max: 4,
+        })
+    };
+
+    let one_over = [3, 0, 0, 0, 0, 0, 0, 5];
+    assert_eq!(
+        with.next(&one_over),
+        Ok(Some((Framed::OversizedCutText { left: 5 }, 8)))
+    );
+    assert_eq!(without.next(&one_over), exceeded(5));
+
+    let longest = [3, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
+    assert_eq!(
+        with.next(&longest),
+        Ok(Some((Framed::OversizedCutText { left: 0x7fff_ffff }, 8)))
+    );
+    let lowest_negative = [3, 0, 0, 0, 0x80, 0, 0, 0];
+    assert_eq!(with.next(&lowest_negative), exceeded(0x8000_0000));
+}
+
+#[test]
 fn frames_extended_desktop_size_only_when_it_was_offered() {
     // One rectangle: another client's change (reason 2, status 0) to 800x600, encoding -308. Then
     // one screen and its padding: id 0x6b8b4567, at (1, 2), 799x598, flags 0x80000001.

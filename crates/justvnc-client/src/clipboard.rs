@@ -55,6 +55,11 @@ impl Clipboard {
         Event::CutText(text.to_string())
     }
 
+    pub(crate) fn receive_oversized_latin1(&mut self) -> Event {
+        self.text = None;
+        Event::CutTextTooLong
+    }
+
     pub(crate) fn receive(
         &mut self,
         message: &ExtendedCutText,

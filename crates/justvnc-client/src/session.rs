@@ -546,6 +546,7 @@ impl ClientSession {
         let mut reader = ServerMessageReader::new(&format, init.width, init.height, self.limits)
             .with_last_rect()
             .with_extended_clipboard()
+            .with_oversized_cut_text()
             .with_fence()
             .with_continuous_updates();
         if self.encodings.contains(&encoding::CURSOR) {
@@ -628,6 +629,10 @@ impl ClientSession {
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => self.clipboard.receive_latin1(&text),
+                Framed::OversizedCutText { left } => {
+                    *dropping = left as usize;
+                    self.clipboard.receive_oversized_latin1()
+                }
                 Framed::ExtendedCutText(message) => {
                     let max = self.limits.max_cut_text_length;
                     let transmit = self.fences.transmit_after(&mut self.transmit);

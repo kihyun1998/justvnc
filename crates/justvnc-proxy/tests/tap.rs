@@ -2,8 +2,9 @@
 
 use justvnc_proto::client_message::{self, ClientMessageReader};
 use justvnc_proto::server::SecurityType;
+use justvnc_proto::server_message;
 use justvnc_proto::vnc_auth;
-use justvnc_proto::{Limits, PixelFormat};
+use justvnc_proto::{Limits, MessageError, PixelFormat};
 use justvnc_proxy::{
     ClientMessage, CloseReason, CutText, Error, Event, Framed, ProxyConfig, ProxySession,
     ServerInit, Tap, TargetMessage, UpdateVerdict, Verdict,
@@ -251,6 +252,31 @@ fn replaces_messages_both_ways() {
             b"[blocked]".to_vec()
         ))]
     );
+}
+
+#[test]
+fn ends_the_session_at_clipboard_text_over_the_limit() {
+    let max = Limits::default().max_cut_text_length;
+    let one_over = CutText::from_latin1(vec![b'x'; max as usize + 1]);
+    let target = [
+        &CLIPBOARD_AND_BELLS[..TARGET_MESSAGES],
+        &server_message::server_cut_text(&one_over),
+        &server_message::bell(),
+    ]
+    .concat();
+
+    let run = Run::new(Script::default(), VIEWER, &target);
+
+    assert_eq!(
+        run.error,
+        Some(Error::Target(MessageError::LimitExceeded {
+            field: "cut-text-length",
+            length: max + 1,
+            max
+        }))
+    );
+    assert_eq!(run.viewer_messages(), []);
+    assert_eq!(run.proxy.tap().updates_seen, 0);
 }
 
 #[test]
