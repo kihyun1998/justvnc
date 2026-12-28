@@ -1,5 +1,5 @@
-//! Tight (encoding 7) without JPEG: fill, and basic compression with the copy, palette and
-//! gradient filters, on four zlib streams.
+//! Tight (encoding 7): fill, JPEG with the `jpeg` feature, and basic compression with the copy,
+//! palette and gradient filters, on four zlib streams.
 
 use flate2::{Decompress, FlushDecompress, Status};
 use justvnc_proto::tight::{self, FILTER_COPY, FILTER_GRADIENT, FILTER_PALETTE, Method};
