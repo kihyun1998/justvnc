@@ -97,7 +97,7 @@ jobs:
       - name: Start TigerVNC
         run: |
           docker build -t justvnc-tigervnc -f interop/tigervnc/Containerfile interop/tigervnc
-          docker run -d --name tigervnc -e XVNC_ARGS=-retro -p 5900:5900 justvnc-tigervnc
+          docker run -d --name tigervnc -e XVNC_ARGS="-retro -RawKeyboard=1" -p 5900:5900 justvnc-tigervnc
           docker run -d --name tigervnc-auth -e VNC_PASSWORD=justvnc-secret -e XVNC_ARGS="-SecurityTypes TLSVnc,VncAuth" -p 5901:5900 justvnc-tigervnc
           docker run -d --name tigervnc-tls -e VNC_PASSWORD=justvnc-secret -e TLS_USER=justvnc -e XVNC_ARGS=-retro -p 5902:5900 justvnc-tigervnc
           docker run -d --name tigervnc-rsa -e VNC_PASSWORD=justvnc-secret -e RSA_USER=justvnc -e XVNC_ARGS=-retro -p 5903:5900 justvnc-tigervnc

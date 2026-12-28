@@ -25,6 +25,9 @@ SMALL_SIZE_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 8))
 # set and one byte of payload, as TigerVNC sends them.
 CONTINUOUS_UPDATES = b"\x96" + struct.pack(">B3xIB", 248, 0x80000001, 1) + b"\x01"
 
+# Nor this: an update that holds a QEMU Extended Key Event rectangle alone, as QEMU sends it.
+TAKES_KEY_POSITIONS = struct.pack(">BxH4Hi", 0, 1, 0, 0, 720, 400, -258)
+
 DEFAULT_MAX_CUT_TEXT_LENGTH = 1 << 20
 OVERSIZED_CUT_TEXT = struct.pack(">B3xI", 3, DEFAULT_MAX_CUT_TEXT_LENGTH + 1) + b"text"
 
@@ -101,11 +104,15 @@ def main():
         for offered in (0, 1, 3, 7, 15):
             write("server_messages", f"{name}-{offered}", head + bytes([offered]) + b[end:])
         if name == "tigervnc-3.8-none-copyrect":
-            write("server_messages", f"{name}-continuous",
-                  head + bytes([63]) + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
-            for chunk in (0, 7):
-                write("client_session", f"{name}-{chunk}-continuous", bytes([64, chunk]) + b[:end]
-                      + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
+            for suffix, offered, flags, extra in (
+                ("continuous", 63, 64, CONTINUOUS_UPDATES),
+                ("key-positions", 128, 32, TAKES_KEY_POSITIONS),
+            ):
+                write("server_messages", f"{name}-{suffix}",
+                      head + bytes([offered]) + extra + b[end:] + extra)
+                for chunk in (0, 7):
+                    write("client_session", f"{name}-{chunk}-{suffix}",
+                          bytes([flags, chunk]) + b[:end] + extra + b[end:] + extra)
         if "cut-text-and-bell" in name:
             write("server_messages", f"{name}-oversized",
                   head + bytes([64]) + b[end:] + OVERSIZED_CUT_TEXT)

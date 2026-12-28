@@ -15,6 +15,7 @@ use crate::continuous_updates::{ContinuousUpdates, ContinuousUpdatesError};
 use crate::desktop_size::{DesktopSize, DesktopSizeAnswer, DesktopSizeError};
 use crate::encoding_list::EncodingList;
 use crate::fence::Fences;
+use crate::key_positions::KeyPositions;
 use crate::outbox::Outbox;
 
 /// An encoding the session can ask the server for.
@@ -92,6 +93,12 @@ pub struct ClientConfig {
     /// and no pixels, and the picture comes with the next incremental request. A host that asks
     /// for one full update and saves it would save a black picture.
     pub desktop_size_requests: bool,
+    /// Offer the server the positions of keys, which [`ClientSession::key_event_with_position`]
+    /// then sends where the server takes them. A virtual machine needs them to get the key that was
+    /// pressed. Off by default, because it changes what an update request brings: QEMU answers the
+    /// offer with an update that holds no pixels, ahead of the picture. A host that asks for one full
+    /// update and saves it would save a black picture.
+    pub key_positions: bool,
     /// Share the clipboard with the server, both ways. On by default. Off, the session sends no
     /// clipboard message and reports no clipboard event, whatever the server sends.
     /// [`ClientSession::set_clipboard`] changes it during the session.
@@ -120,6 +127,7 @@ impl Default for ClientConfig {
             ],
             cursor: true,
             desktop_size_requests: false,
+            key_positions: false,
             clipboard: true,
             #[cfg(feature = "jpeg")]
             jpeg_quality: Some(8),
@@ -251,6 +259,7 @@ pub struct ClientSession {
     encodings: EncodingList,
     clipboard: Clipboard,
     desktop_size: DesktopSize,
+    key_positions: KeyPositions,
     continuous_updates: ContinuousUpdates,
     fences: Fences,
     events: VecDeque<Event>,
@@ -307,6 +316,7 @@ impl ClientSession {
             encodings,
             clipboard: Clipboard::new(config.clipboard),
             desktop_size: DesktopSize::default(),
+            key_positions: KeyPositions::default(),
             continuous_updates: ContinuousUpdates::default(),
             fences: Fences::default(),
             events: VecDeque::new(),
@@ -390,6 +400,36 @@ impl ClientSession {
     /// Tells the server that `keysym` (an X11 keysym) was pressed or released.
     pub fn key_event(&mut self, down: bool, keysym: u32) {
         self.transmit.push(client_message::key_event(down, keysym));
+    }
+
+    /// As [`ClientSession::key_event`], with the key's `position` on the keyboard too. A server that
+    /// takes positions gets both, and any other server a KeyEvent, so one call does for all of them.
+    /// A virtual machine needs the position: QEMU looks a keysym alone up on a US keyboard, so a key
+    /// that is missing there does not arrive, and one that sits elsewhere arrives as another key.
+    ///
+    /// `position` is the key's XT scancode, whatever the keyboard's layout: a one-byte scancode as it
+    /// is, and one after 0xe0 with its high bit set, so Right (0xe0 0x4d) is 0xcd. Print is 0x54 and
+    /// Pause 0xc6, whatever modifiers are held. Give 0 for a key whose position is not known and for
+    /// text that no single key types: it goes as a KeyEvent.
+    ///
+    /// Always give the right `keysym` as well. Some servers that take positions still go by the
+    /// keysym: TigerVNC unless it was started with `-RawKeyboard=1`, and QEMU where `-k` sets a
+    /// layout. For a key that has no keysym give 0: its position is sent alone, and nothing where a
+    /// KeyEvent would have to carry it.
+    ///
+    /// Positions are sent only where [`ClientConfig::key_positions`] is on, and from the moment the
+    /// server says that it takes them, which it does with an update. A key that was pressed by a
+    /// KeyEvent before that is released by one too.
+    ///
+    /// The keysym may change while a key is held, as when Shift is pressed or let go, and a server
+    /// that goes by the keysym would then leave a key down. So the session remembers the keysym it
+    /// sent for each `position` that is held. A press with another keysym first releases the key with
+    /// the remembered one, and so sends two messages. A release carries the remembered keysym,
+    /// whatever keysym is given with it. This holds for a key given to this call alone, with its
+    /// `position` known: give its presses and its release here, not to [`ClientSession::key_event`].
+    pub fn key_event_with_position(&mut self, down: bool, keysym: u32, position: u8) {
+        self.key_positions
+            .send(down, keysym, position, &mut self.transmit);
     }
 
     /// Tells the server where the pointer is and which buttons are held: buttons 1 to 8 are
@@ -580,6 +620,9 @@ impl ClientSession {
         if self.encodings.extended_desktop_size {
             reader = reader.with_extended_desktop_size();
         }
+        if self.encodings.qemu_extended_key_event {
+            reader = reader.with_qemu_extended_key_event();
+        }
         self.phase = Phase::Messages {
             reader,
             decoder: Decoder::new(),
@@ -670,6 +713,10 @@ impl ClientSession {
                 }
                 Framed::DesktopSizeNotSet { status } => {
                     self.desktop_size.receive_not_set(status, &mut self.events);
+                    continue;
+                }
+                Framed::QemuExtendedKeyEvent => {
+                    self.key_positions.receive();
                     continue;
                 }
                 Framed::Cursor {

@@ -31,6 +31,9 @@ pub enum Framed {
     /// `status` gives in rfbproto's codes (ExtendedDesktopSize pseudo-encoding). The framebuffer
     /// stays as it is: the size and the screens the rectangle holds are undefined, and left out.
     DesktopSizeNotSet { status: u16 },
+    /// The server takes the positions of keys (QEMU Extended Key Event pseudo-encoding). The
+    /// rectangle's position and size mean nothing, and are left out.
+    QemuExtendedKeyEvent,
     /// The cursor's shape (Cursor or Cursor With Alpha pseudo-encoding). `rect` holds its size, and
     /// its hotspot as the position. `data` is what `encoding` says: pixels and a bitmask, or for
     /// Cursor With Alpha the Raw pixels inside it.
@@ -76,6 +79,7 @@ pub struct ServerMessageReader {
     oversized_cut_text: bool,
     cursor: bool,
     extended_desktop_size: bool,
+    qemu_extended_key_event: bool,
     continuous_updates: bool,
     fence: bool,
     rectangles: Rectangles,
@@ -122,6 +126,7 @@ impl ServerMessageReader {
             oversized_cut_text: false,
             cursor: false,
             extended_desktop_size: false,
+            qemu_extended_key_event: false,
             continuous_updates: false,
             fence: false,
             rectangles: Rectangles::None,
@@ -161,6 +166,12 @@ impl ServerMessageReader {
     /// Accepts the ExtendedDesktopSize pseudo-encoding, for a client that offered it.
     pub fn with_extended_desktop_size(mut self) -> Self {
         self.extended_desktop_size = true;
+        self
+    }
+
+    /// Accepts the QEMU Extended Key Event pseudo-encoding, for a client that offered it.
+    pub fn with_qemu_extended_key_event(mut self) -> Self {
+        self.qemu_extended_key_event = true;
         self
     }
 
@@ -413,6 +424,9 @@ impl ServerMessageReader {
             }
             encoding::EXTENDED_DESKTOP_SIZE if self.extended_desktop_size => {
                 self.read_extended_desktop_size(buf, rect)
+            }
+            encoding::QEMU_EXTENDED_KEY_EVENT if self.qemu_extended_key_event => {
+                Ok(Some((Framed::QemuExtendedKeyEvent, RECT_HEADER)))
             }
             encoding::LAST_RECT if self.last_rect => Ok(Some((Framed::UpdateEnd, RECT_HEADER))),
             encoding::TIGHT => {

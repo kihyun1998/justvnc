@@ -6,6 +6,7 @@ use crate::{ClientConfig, Encoding};
 pub(crate) struct EncodingList {
     pub(crate) extended_clipboard: bool,
     pub(crate) extended_desktop_size: bool,
+    pub(crate) qemu_extended_key_event: bool,
     pub(crate) cursor: bool,
     chosen: Vec<Encoding>,
     #[cfg(feature = "jpeg")]
@@ -17,6 +18,7 @@ impl EncodingList {
         Self {
             extended_clipboard: config.clipboard,
             extended_desktop_size: config.desktop_size_requests,
+            qemu_extended_key_event: config.key_positions,
             cursor: config.cursor,
             chosen: config.encodings.clone(),
             #[cfg(feature = "jpeg")]
@@ -32,6 +34,9 @@ impl EncodingList {
         numbers.extend([encoding::FENCE, encoding::CONTINUOUS_UPDATES]);
         if self.extended_desktop_size {
             numbers.push(encoding::EXTENDED_DESKTOP_SIZE);
+        }
+        if self.qemu_extended_key_event {
+            numbers.push(encoding::QEMU_EXTENDED_KEY_EVENT);
         }
         if self.cursor {
             numbers.extend([encoding::CURSOR_WITH_ALPHA, encoding::CURSOR]);

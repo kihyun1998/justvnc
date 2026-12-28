@@ -254,26 +254,64 @@ async fn reports_tigervncs_bell() {
     next_matching(&mut connection, |e| *e == Event::Bell).await;
 }
 
-#[tokio::test]
-#[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
-async fn sends_key_events_x_sees() {
-    let mut connection = connect_to_tigervnc().await;
+async fn keys_x_sees(press: impl Future<Output = ()>) -> String {
     exec_in_container(
         "rm -f /tmp/justvnc-xev.log; (timeout 5 xev -root -event keyboard > /tmp/justvnc-xev.log 2>&1 &)",
     );
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    connection.key_event(true, 0x6a).await.unwrap();
-    connection.key_event(false, 0x6a).await.unwrap();
+    press.await;
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let log = String::from_utf8(exec_in_container("cat /tmp/justvnc-xev.log")).unwrap();
-    let j = "keysym 0x6a, j";
+    String::from_utf8(exec_in_container("cat /tmp/justvnc-xev.log")).unwrap()
+}
+
+fn assert_pressed_and_released(log: &str, key: &str) {
     assert!(
         log.contains("KeyPress") && log.contains("KeyRelease"),
         "{log}"
     );
-    assert_eq!(log.matches(j).count(), 2, "{log}");
+    assert_eq!(log.matches(key).count(), 2, "{log}");
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn sends_key_events_x_sees() {
+    let mut connection = connect_to_tigervnc().await;
+
+    let log = keys_x_sees(async {
+        connection.key_event(true, 0x6a).await.unwrap();
+        connection.key_event(false, 0x6a).await.unwrap();
+    })
+    .await;
+
+    assert_pressed_and_released(&log, "keysym 0x6a, j");
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC started with XVNC_ARGS=-RawKeyboard=1; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn sends_key_positions_x_goes_by() {
+    let config = ClientConfig {
+        key_positions: true,
+        ..ClientConfig::default()
+    };
+    let mut connection = connect_to_tigervnc_with(config).await;
+    // TigerVNC says that it takes positions in the first update.
+    full_frame(&mut connection).await;
+
+    let log = keys_x_sees(async {
+        for down in [true, false] {
+            connection
+                .key_event_with_position(down, 0x79, 0x2c)
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+
+    // 0x79 is the keysym of y. The key at 0x2c is z on Xvnc's US layout, where X's keycode for it is
+    // 0x2c + 8.
+    assert_pressed_and_released(&log, "keycode 52 (keysym 0x7a, z)");
 }
 
 /// Xvnc draws its 16x16 cursor into the framebuffer with its top-left 7 pixels above and left

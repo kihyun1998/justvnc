@@ -112,6 +112,11 @@ impl<R: Read> Replay<R> {
                         "a Recording holds no ExtendedDesktopSize rectangles",
                     ));
                 }
+                Framed::QemuExtendedKeyEvent => {
+                    return Err(not_recorded(
+                        "a Recording holds no QEMU Extended Key Event rectangles",
+                    ));
+                }
                 Framed::OversizedCutText { .. } => {
                     return Err(not_recorded(
                         "a Recording holds no clipboard text over the limit",

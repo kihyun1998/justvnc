@@ -1,15 +1,45 @@
 # Input and clipboard
 
-What a client sends besides update requests, and the two small server messages that are not updates. Encoding: `justvnc_proto::client_message::{key_event, pointer_event, client_cut_text, extended_client_cut_text}`. Framing: `ServerMessageReader` (Bell, ServerCutText). Latin-1 text: `justvnc_proto::CutText`. UTF-8 text: `justvnc_proto::extended_clipboard` (messages), `justvnc_decode::clipboard` (zlib) and `justvnc-client/src/clipboard.rs` (what the session answers). A minimal host that uses all of it: `justvnc-client/examples/viewer.rs`.
+What a client sends besides update requests, and the two small server messages that are not updates. Encoding: `justvnc_proto::client_message::{key_event, qemu_extended_key_event, pointer_event, client_cut_text, extended_client_cut_text}`. Framing: `ServerMessageReader` (Bell, ServerCutText). Which message a key goes out as: `justvnc-client/src/key_positions.rs`. Latin-1 text: `justvnc_proto::CutText`. UTF-8 text: `justvnc_proto::extended_clipboard` (messages), `justvnc_decode::clipboard` (zlib) and `justvnc-client/src/clipboard.rs` (what the session answers). A minimal host that uses all of it but key positions: `justvnc-client/examples/viewer.rs`.
 
 ## Rules taken from the specs
 
-- **KeyEvent** carries an X11 keysym, whatever the platform (RFC 6143 §7.5.4). The library takes the keysym as given; choosing it (layouts, dead keys, Ctrl+letter) is the host's job, and the example shows one way to do it. Latin-1 characters are their own keysym; any other Unicode character is `0x01000000` plus its code point.
+- **KeyEvent** carries an X11 keysym, whatever the platform (RFC 6143 §7.5.4). `key_event` sends the keysym as given (`key_event_with_position` can send another, see "Key positions"); choosing it (layouts, dead keys, Ctrl+letter) is the host's job, and the example shows one way to do it. Latin-1 characters are their own keysym; any other Unicode character is `0x01000000` plus its code point.
 - **PointerEvent** puts buttons 1 to 8 in bits 0 to 7. A wheel step is a press and release of button 4 (up) or 5 (down), so it is two PointerEvents.
 - **Cut text is Latin-1 with LF line ends**, both ways (§7.5.6, §7.6.4), unless Extended Clipboard is in use (below). `CutText::from_text` refuses a character Latin-1 cannot hold (`NotLatin1`) instead of replacing it: a silent `?` would corrupt the clipboard without anyone noticing. It turns CRLF into LF because the rule belongs to the protocol, not to each caller; Windows clipboards are CRLF. A lone CR is kept.
 - **ServerCutText length** is a peer-chosen U32, checked against `max_cut_text_length` (default 1 MiB, vnc-rs's figure too) before the text is waited for. In the client role a longer text costs only itself: framing returns the count of bytes to drop (`Framed::OversizedCutText`), the session drops them as they come, reports `Event::CutTextTooLong` and goes on. TigerVNC's viewer 1.15.0 (limit 256 KiB) goes on too, once the whole text has arrived, and so does libvncclient since `96087d746f58` (1 MiB); its 0.9.14 ends the session.
 - **Only a caller that asks for it gets `OversizedCutText`** (`ServerMessageReader::with_oversized_cut_text`); any other gets `LimitExceeded`. The Proxy and replay do not ask, so a Target's text over the limit ends a relayed session. The Proxy would otherwise hand the piece to `Tap::target_update`, where a Tap that filters clipboard text does not look for it.
 - **A negative length never becomes `OversizedCutText`.** To a reader without Extended Clipboard it is the extension's mark, from a server that was not offered the extension, and not the length of a text. Read as a U32 it is over any limit below 2 GiB, so it ends in `LimitExceeded`.
+
+## Key positions
+
+A keysym says what a key means, and a virtual machine needs to know which key it was. With rfbproto's QEMU Extended Key Event (-258) the client sends the keysym and the key's position in one message (type 255, submessage 0). `ClientConfig::key_positions` offers it, and `ClientSession::key_event_with_position` sends it (#21).
+
+What a guest gets, by the key trace of QEMU 9.1.2 without `-k` (`-trace vnc_key_event_ext -trace vnc_key_event_map -trace input_event_key_qcode`), from the same calls to the session with the setting off and on:
+
+| Keysym and position given | Off: KeyEvent | On: both |
+|---|---|---|
+| Hangul, 0x72 | `unmapped` ("no scancode found") | `lang1` |
+| ö, 0x27 | `unmapped` | `semicolon`, the key a German keyboard has ö on |
+| y, 0x2c | `y` | `z`, the key a German keyboard has y on |
+| Right, 0xcd; Pause, 0xc6; Print, 0x54 | `right`; `pause`; `print` | the same |
+| no keysym, 0x56 | nothing sent | `less` |
+
+- **Off by default** (maintainer's call), because QEMU sends an update without pixels ahead of the picture where the setting is on (`framebuffer-updates.md`, "What the session sends by itself"). A host that asks for one full update and stops at the first complete one would get no picture.
+- **The host gives the position**, as it gives the keysym (maintainer's call). The library holds no table of any operating system's key numbers.
+- **A position is an XT scancode as rfbproto encodes it**: one byte as it is, and one after 0xe0 with the high bit set. Every such value fits in 8 bits, so the call takes 8, and a raw 0xe04d cannot be given by mistake.
+- **Position 0 means not known, and goes as a KeyEvent.** rfbproto forbids the extended message without a known position, and QEMU gives the guest an `unmapped` key for one with 0.
+- **Keysym 0 means that the key has none.** rfbproto allows it beside a position. A KeyEvent has nothing else to say, so none is sent.
+- **The keysym always has to be right**, and no event says that the server takes positions, since a server that takes them may still go by the keysym. TigerVNC 1.13.1 does unless started with `-RawKeyboard=1`, and QEMU does where `-k` sets a layout.
+- **A key is released the way it was pressed.** The rectangle can arrive while a key is down. On QEMU, y pressed by KeyEvent and released by position 0x2c left y down. The session therefore remembers, for each position that is held (at most 255), which message pressed it, and sends that key's repeats and its release by the same one.
+- **The session releases the keysym it told the server** (maintainer's call, 2026-12-28), by either message. Shift pressed or let go changes the keysym of a key that is held, and a server that goes by the keysym takes the new one for another key. So the session remembers the last keysym it sent for each position that is held. A press with another keysym first releases the remembered one, and a release carries the remembered one, whatever the host gives. A repeat with keysym 0 names no other key: by KeyEvent nothing is sent, and by the extended message it carries the remembered keysym.
+- **Which servers leave a key down without that**: 2 pressed at 0x03, then Shift, then the repeat as quotedbl, as on a German keyboard. Sent as given by `key_event`, this left a key down on TigerVNC 1.13.1 (with and without `-RawKeyboard=1`) and on QEMU 9.1.2 (with and without `-k en-us`). By the extended message, sent as given, only QEMU with `-k en-us` did. With `key_event_with_position` none of the four did by either message, nor when Shift was let go before the key, nor with a and A.
+- **Keeping the first keysym instead was rejected**: a, then Shift and the repeat, then sends a while Shift is down, and TigerVNC and QEMU press Caps Lock for it and leave it on.
+- **`key_event` knows no position**, so there the host has to release the keysym that it pressed.
+- **What is given during the login goes as KeyEvents**, since the server has not spoken yet.
+- **The server says that it takes positions with a rectangle** (`framebuffer-updates.md`, "Rules taken from the specs"). The Proxy takes the pseudo-encoding out of the Viewer's SetEncodings, so a session through one sends KeyEvents.
+
+Who has it, read in their source for #21: TigerVNC, QEMU, neatvnc (wayvnc) and libvncclient. Not found in libvncserver's server. Not run: wayvnc, macOS and Windows servers, and what a guest's operating system makes of the key.
 
 ## Extended Clipboard
 

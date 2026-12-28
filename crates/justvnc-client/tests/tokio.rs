@@ -176,6 +176,38 @@ async fn a_desktop_size_is_sent_once_the_server_takes_one() {
     );
 }
 
+#[tokio::test]
+async fn a_key_is_sent_with_its_position_once_the_server_takes_positions() {
+    let config = ClientConfig {
+        key_positions: true,
+        ..ClientConfig::default()
+    };
+    let (mut connection, mut server) = connected_with(1024, config).await;
+
+    connection
+        .key_event_with_position(true, 0x79, 0x2c)
+        .await
+        .unwrap();
+    assert_eq!(read(&mut server).await, [4, 1, 0, 0, 0, 0, 0, 0x79]);
+    // One QEMU Extended Key Event rectangle (-258), which has no data.
+    let update = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xfe, 0xfe];
+    server.write_all(&update).await.unwrap();
+    assert_eq!(
+        in_time(connection.next_event()).await.unwrap(),
+        Event::UpdateComplete
+    );
+
+    connection
+        .key_event_with_position(true, 0xff31, 0x72)
+        .await
+        .unwrap();
+    // rfbproto: type 255, submessage 0, the down flag, the keysym and the position.
+    assert_eq!(
+        read(&mut server).await,
+        [255, 0, 0, 1, 0, 0, 0xff, 0x31, 0, 0, 0, 0x72]
+    );
+}
+
 /// rfbproto ServerFence with Request and BlockBefore set and an 8-byte payload, and its answer.
 const SERVER_FENCE: [u8; 17] = [248, 0, 0, 0, 0x80, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8];
 const CLIENT_FENCE: [u8; 17] = [248, 0, 0, 0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8];

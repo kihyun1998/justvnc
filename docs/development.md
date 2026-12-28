@@ -28,7 +28,7 @@ Interop tests connect to a real VNC server and are `#[ignore]`d by default. The 
 
 ```sh
 podman build -t justvnc-tigervnc interop/tigervnc
-podman run -d --rm --name jv-tiger -e XVNC_ARGS=-retro -p 15900:5900 justvnc-tigervnc
+podman run -d --rm --name jv-tiger -e XVNC_ARGS="-retro -RawKeyboard=1" -p 15900:5900 justvnc-tigervnc
 podman run -d --rm --name jv-tiger-auth -e VNC_PASSWORD=justvnc-secret \
   -e XVNC_ARGS="-SecurityTypes TLSVnc,VncAuth" -p 15901:5900 justvnc-tigervnc
 podman run -d --rm --name jv-tiger-tls -e VNC_PASSWORD=justvnc-secret -e TLS_USER=justvnc \
@@ -52,7 +52,7 @@ JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
 
 The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`, `xlogo`, `xdotool`) inside the container, and `JUSTVNC_TIGERVNC_RSA_EXEC` the same for the one with an RSA key.
 
-The container takes `GEOMETRY` (default `1024x768`) and `XVNC_ARGS`; `-retro` draws a known stipple the frame test checks.
+The container takes `GEOMETRY` (default `1024x768`) and `XVNC_ARGS`; `-retro` draws a known stipple the frame test checks, and `-RawKeyboard=1` has TigerVNC go by a key's position where the client sends one, which the test of key positions needs. A KeyEvent still arrives by its keysym.
 
 With `TLS_USER` beside `VNC_PASSWORD`, the container makes a self-signed certificate when it starts, adds that user with that password, and offers only the certificate subtypes of VeNCrypt. With `RSA_USER` instead, it makes an RSA key and offers only RSA-AES. No private key is kept in this public repository: the tests make their certificates and keys when they run, too.
 

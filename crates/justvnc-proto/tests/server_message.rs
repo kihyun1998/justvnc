@@ -217,6 +217,28 @@ fn frames_extended_desktop_size_only_when_it_was_offered() {
 }
 
 #[test]
+fn frames_a_qemu_extended_key_event_rectangle_only_when_it_was_offered() {
+    // One rectangle of encoding -258, which has no data. Its position and its 720x400, larger than
+    // this framebuffer, mean nothing.
+    let update = [
+        0, 0, 0, 1, 0, 3, 0, 4, 0x02, 0xd0, 0x01, 0x90, 0xff, 0xff, 0xfe, 0xfe,
+    ];
+    let mut with =
+        ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_qemu_extended_key_event();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default());
+
+    assert_eq!(
+        with.next(&update),
+        Ok(Some((Framed::QemuExtendedKeyEvent, 16)))
+    );
+    assert_eq!(with.next(&[]), Ok(Some((Framed::UpdateEnd, 0))));
+    assert_eq!(
+        without.next(&update),
+        Err(MessageError::UnsupportedEncoding { encoding: -258 })
+    );
+}
+
+#[test]
 fn frames_the_end_of_continuous_updates_only_when_it_was_offered() {
     let bytes = [150, 2];
     let mut with =

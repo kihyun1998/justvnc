@@ -206,6 +206,19 @@ fn encodes_continuous_updates_and_fences_as_rfbproto_lays_them_out() {
 }
 
 #[test]
+fn encodes_a_qemu_extended_key_event_as_rfbproto_lays_it_out() {
+    // Type 255, submessage 0, the down flag as a U16, then the keysym and the position as U32s.
+    assert_eq!(
+        client_message::qemu_extended_key_event(true, 0x0102_ff53, 0xcd),
+        [255, 0, 0, 1, 0x01, 0x02, 0xff, 0x53, 0, 0, 0, 0xcd]
+    );
+    assert_eq!(
+        client_message::qemu_extended_key_event(false, 0, 0x1e),
+        [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e]
+    );
+}
+
+#[test]
 #[should_panic(expected = "at most 64 bytes")]
 fn encodes_no_fence_with_a_payload_over_64_bytes() {
     client_message::client_fence(0, &[0; 65]);

@@ -42,6 +42,7 @@ const CLIENT_CUT_TEXT: u8 = 6;
 const ENABLE_CONTINUOUS_UPDATES: u8 = 150;
 const CLIENT_FENCE: u8 = 248;
 const SET_DESKTOP_SIZE: u8 = 251;
+const QEMU: u8 = 255;
 
 impl ClientMessageReader {
     pub fn new(limits: Limits) -> Self {
@@ -237,6 +238,29 @@ pub fn client_fence(flags: u32, payload: &[u8]) -> Vec<u8> {
     out.push(payload.len() as u8);
     out.extend_from_slice(payload);
     out
+}
+
+/// QEMU Extended Key Event (message type 255, submessage 0), for a server that has sent a rectangle of
+/// that pseudo-encoding: `keysym` pressed or released by the key at `position`, its XT scancode as
+/// rfbproto encodes it, with the high bit set for one after 0xe0. rfbproto forbids the message where
+/// the position is not known, and has 0 stand for a keysym that is not.
+pub fn qemu_extended_key_event(down: bool, keysym: u32, position: u8) -> [u8; 12] {
+    const EXTENDED_KEY_EVENT: u8 = 0;
+    let [a, b, c, d] = keysym.to_be_bytes();
+    [
+        QEMU,
+        EXTENDED_KEY_EVENT,
+        0,
+        u8::from(down),
+        a,
+        b,
+        c,
+        d,
+        0,
+        0,
+        0,
+        position,
+    ]
 }
 
 /// `message` encoded for the wire.

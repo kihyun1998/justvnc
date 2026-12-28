@@ -6,6 +6,7 @@ mod desktop_size;
 mod encoding_list;
 mod fence;
 mod framebuffer;
+mod key_positions;
 mod outbox;
 mod session;
 

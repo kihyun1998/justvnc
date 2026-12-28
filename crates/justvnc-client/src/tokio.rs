@@ -124,6 +124,18 @@ where
         flush(&mut self.stream, &mut self.session).await
     }
 
+    /// Tells the server that the key at `position` was pressed or released, as
+    /// [`ClientSession::key_event_with_position`] does.
+    pub async fn key_event_with_position(
+        &mut self,
+        down: bool,
+        keysym: u32,
+        position: u8,
+    ) -> Result<(), ConnectError> {
+        self.session.key_event_with_position(down, keysym, position);
+        flush(&mut self.stream, &mut self.session).await
+    }
+
     /// Tells the server where the pointer is and which buttons are held.
     pub async fn pointer_event(&mut self, buttons: u8, x: u16, y: u16) -> Result<(), ConnectError> {
         self.session.pointer_event(buttons, x, y);

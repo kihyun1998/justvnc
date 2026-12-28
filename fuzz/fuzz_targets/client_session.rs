@@ -3,9 +3,10 @@
 //! Input: a flags byte, a chunk size (0: all at once), then the server's bytes. Flags: bit 0, a
 //! password is set; bit 1, no JPEG quality is asked for; bits 2 and 3, the pixel format asked for
 //! (the server's own, 16-bit, 8-bit, or 32-bit big-endian); bit 4, the host sends clipboard text
-//! after each chunk; bit 5, the host turns desktop size requests on and makes one after each chunk;
-//! bit 6, the host turns continuous updates on after each chunk; bit 7, the host turns the clipboard
-//! off or on, in turn, and asks for another JPEG quality after each chunk.
+//! after each chunk; bit 5, the host turns desktop size requests and key positions on, and after
+//! each chunk makes a request and presses or releases a key; bit 6, the host turns continuous
+//! updates on after each chunk; bit 7, the host turns the clipboard off or on, in turn, and asks for
+//! another JPEG quality after each chunk.
 //!
 //! None of the host's text may be sent before the session reports that it is connected, and no
 //! clipboard event reported while the clipboard is off.
@@ -45,6 +46,7 @@ fuzz_target!(|data: &[u8]| {
         jpeg_quality: (flags & 2 == 0).then_some(8),
         pixel_format,
         desktop_size_requests: flags & 32 != 0,
+        key_positions: flags & 32 != 0,
         ..ClientConfig::default()
     });
     let size = if chunk == 0 {
@@ -73,6 +75,8 @@ fuzz_target!(|data: &[u8]| {
         }
         if flags & 32 != 0 {
             let _ = session.request_desktop_size(640, 480);
+            let keysym = [0x79, 0x59, 0][count % 5 % 3];
+            session.key_event_with_position(count % 3 != 2, keysym, (count % 4) as u8);
         }
         if flags & 64 != 0 {
             let _ = session.enable_continuous_updates(Rect {

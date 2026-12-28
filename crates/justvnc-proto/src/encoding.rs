@@ -7,6 +7,7 @@ pub const ZRLE: i32 = 16;
 pub const DESKTOP_SIZE: i32 = -223;
 pub const LAST_RECT: i32 = -224;
 pub const CURSOR: i32 = -239;
+pub const QEMU_EXTENDED_KEY_EVENT: i32 = -258;
 pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
 pub const FENCE: i32 = -312;
 pub const CONTINUOUS_UPDATES: i32 = -313;
