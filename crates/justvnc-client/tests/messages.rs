@@ -1,7 +1,7 @@
 mod common;
 
-use common::{connected, drain_events, drain_transmit};
-use justvnc_client::{ClientConfig, ClientSession, CutTextError, Event, Limits, NotLatin1};
+use common::{connected, connected_with, drain_events, drain_transmit};
+use justvnc_client::{ClientConfig, ClientSession, CutTextError, Event, NotLatin1};
 use justvnc_proto::CutText;
 
 /// TigerVNC answering an X clipboard change to "from-x\né" (UTF-8) and one `xkbbell`.
@@ -30,16 +30,6 @@ fn reports_tigervncs_clipboard_text_and_bells() {
 
 /// Server bytes up to the end of ServerInit in the recording.
 const HANDSHAKE_LEN: usize = 54;
-
-fn connected_with(max_cut_text_length: u32) -> ClientSession {
-    connected(ClientConfig {
-        limits: Limits {
-            max_cut_text_length,
-            ..Limits::default()
-        },
-        ..ClientConfig::default()
-    })
-}
 
 #[test]
 fn takes_clipboard_text_as_long_as_the_limit() {

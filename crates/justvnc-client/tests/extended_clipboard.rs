@@ -4,7 +4,7 @@ mod common;
 
 use std::io::Write;
 
-use common::{connected, drain_events, drain_transmit};
+use common::{connected_with, drain_events, drain_transmit};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use justvnc_client::{
@@ -94,16 +94,6 @@ fn sent_text(provide: &[u8]) -> Vec<u8> {
     let (size, text) = content.split_at(4);
     assert_eq!(size, (text.len() as u32).to_be_bytes());
     text.to_vec()
-}
-
-fn connected_with(max_cut_text_length: u32) -> ClientSession {
-    connected(ClientConfig {
-        limits: Limits {
-            max_cut_text_length,
-            ..Limits::default()
-        },
-        ..ClientConfig::default()
-    })
 }
 
 fn after_caps(caps: &[u8]) -> ClientSession {

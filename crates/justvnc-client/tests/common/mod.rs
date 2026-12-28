@@ -6,7 +6,9 @@ pub mod rsa_aes;
 #[cfg(feature = "tls")]
 pub mod tls;
 
-use justvnc_client::{ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError, Rect};
+use justvnc_client::{
+    ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError, Limits, Rect,
+};
 
 pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 
@@ -51,6 +53,16 @@ pub fn connected(config: ClientConfig) -> ClientSession {
     drain_transmit(&mut session);
     drain_events(&mut session);
     session
+}
+
+pub fn connected_with(max_cut_text_length: u32) -> ClientSession {
+    connected(ClientConfig {
+        limits: Limits {
+            max_cut_text_length,
+            ..Limits::default()
+        },
+        ..ClientConfig::default()
+    })
 }
 
 /// Feeds `data`, expecting any error to come from the handshake.
