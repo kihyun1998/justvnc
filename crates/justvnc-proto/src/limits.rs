@@ -8,8 +8,10 @@ pub struct Limits {
     /// Longest failure reason accepted from a server, in bytes.
     pub max_reason_length: u32,
     /// Widest framebuffer accepted from ServerInit, DesktopSize or ExtendedDesktopSize, in pixels.
+    /// A Tight fill wider than 2048 pixels is held to it too.
     pub max_framebuffer_width: u32,
     /// Tallest framebuffer accepted from ServerInit, DesktopSize or ExtendedDesktopSize, in pixels.
+    /// A Tight fill wider than 2048 pixels is held to it too.
     pub max_framebuffer_height: u32,
     /// Most rectangles accepted in one FramebufferUpdate.
     pub max_rectangles_per_update: u32,
