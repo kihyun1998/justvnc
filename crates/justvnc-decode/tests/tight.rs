@@ -209,6 +209,23 @@ fn undoes_the_gradient_filter_on_32_bit_pixels() {
 }
 
 #[test]
+fn refuses_the_gradient_filter_on_colour_mapped_pixels() {
+    // Colour-mapped pixels hold no colour components, so the maxes and shifts mean nothing.
+    let mapped = PixelFormat {
+        true_colour: false,
+        red_shift: 57,
+        ..xrgb(false)
+    };
+    // A 1x2 rectangle: basic with filter-id (0x40, stream 0), gradient (2); 8 bytes, so not
+    // compressed.
+    let data = [0x40, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    let result = decode(&mut Decoder::new(), rect(1, 2), &data, &mapped);
+
+    assert!(matches!(result, Err(DecodeError::Corrupt(_))), "{result:?}");
+}
+
+#[test]
 fn copies_16_bit_pixels_as_they_were_sent() {
     // Basic, stream 0, copy filter; 4 bytes, so not compressed.
     let data = [0x00, 0x85, 0x52, 0x27, 0x43];

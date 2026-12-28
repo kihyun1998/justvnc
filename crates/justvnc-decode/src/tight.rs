@@ -93,9 +93,9 @@ impl TightDecoder {
                 Ok(out)
             }
             FILTER_GRADIENT => {
-                if !matches!(format.bits_per_pixel, 16 | 32) {
+                if !format.true_colour || !matches!(format.bits_per_pixel, 16 | 32) {
                     return Err(DecodeError::Corrupt(
-                        "Tight gradient filter needs 16 or 32 bits per pixel",
+                        "Tight gradient filter needs true colour in 16 or 32 bits per pixel",
                     ));
                 }
                 let raw = self.filtered(&mut reader, stream, count * pixels.len)?;
