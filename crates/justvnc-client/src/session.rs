@@ -398,6 +398,10 @@ impl ClientSession {
     }
 
     /// Tells the server that `keysym` (an X11 keysym) was pressed or released.
+    ///
+    /// Release the keysym that was pressed, even where Shift has changed what the key means since:
+    /// a server can take another keysym for another key, and leave the first one down.
+    /// [`ClientSession::key_event_with_position`] sees to that by itself.
     pub fn key_event(&mut self, down: bool, keysym: u32) {
         self.transmit.push(client_message::key_event(down, keysym));
     }

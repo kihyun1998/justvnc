@@ -118,7 +118,8 @@ where
         flush(&mut self.stream, &mut self.session).await
     }
 
-    /// Tells the server that `keysym` (an X11 keysym) was pressed or released.
+    /// Tells the server that `keysym` (an X11 keysym) was pressed or released, as
+    /// [`ClientSession::key_event`] does: release the keysym that was pressed.
     pub async fn key_event(&mut self, down: bool, keysym: u32) -> Result<(), ConnectError> {
         self.session.key_event(down, keysym);
         flush(&mut self.stream, &mut self.session).await
