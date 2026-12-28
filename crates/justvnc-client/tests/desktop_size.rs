@@ -366,16 +366,13 @@ fn refuses_a_size_over_the_limits_before_its_screens_arrive() {
             let header = &update(&[rectangle(reason, size, &[])])[..16];
             let result = session.receive(header);
 
-            assert_eq!(
-                result,
-                Err(Error::Message(MessageError::LimitExceeded {
-                    field,
-                    length,
-                    max: 8192
-                })),
-                "{reason:?}"
-            );
-            assert_eq!(session.poll_event(), None);
+            let too_large = Error::Message(MessageError::LimitExceeded {
+                field,
+                length,
+                max: 8192,
+            });
+            assert_eq!(result, Err(too_large.clone()), "{reason:?}");
+            assert_eq!(session.poll_event(), Err(too_large));
         }
     }
 }

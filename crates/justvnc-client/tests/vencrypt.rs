@@ -7,7 +7,7 @@ use common::{
     VERSION_3_8, config, drain_events, drain_transmit, receive, requiring_encryption,
     without_set_encodings,
 };
-use justvnc_client::{ClientSession, Event, HandshakeError, Host};
+use justvnc_client::{ClientSession, Error, Event, HandshakeError, Host};
 
 const TLS: Host = Host {
     tls: true,
@@ -342,11 +342,9 @@ fn reports_a_server_that_refuses_the_version_or_the_subtype() {
     for answer in [0, 2] {
         let mut session = ClientSession::with_host(config(None, None), TLS);
         let result = receive(&mut session, &[offering(&[260]), vec![answer]].concat());
-        assert_eq!(
-            result,
-            Err(HandshakeError::VeNCryptSubtypeRefused { subtype: 260 })
-        );
-        assert_eq!(drain_events(&mut session), []);
+        let refused = HandshakeError::VeNCryptSubtypeRefused { subtype: 260 };
+        assert_eq!(result, Err(refused.clone()));
+        assert_eq!(session.poll_event(), Err(Error::Handshake(refused)));
     }
 }
 

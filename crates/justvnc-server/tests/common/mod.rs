@@ -99,6 +99,6 @@ impl<F: Framebuffer> Pair<F> {
     }
 
     pub fn client_events(&mut self) -> Vec<ClientEvent> {
-        std::iter::from_fn(|| self.client.poll_event()).collect()
+        std::iter::from_fn(|| self.client.poll_event().unwrap()).collect()
     }
 }

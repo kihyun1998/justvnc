@@ -1,6 +1,8 @@
 mod common;
 
-use common::{connected, drain_events, drain_transmit};
+use common::{
+    ONE_PIXEL, UNDECODABLE, connected, drain_events, drain_transmit, one_pixel_events, undecodable,
+};
 use justvnc_client::{ClientConfig, Error, Event, MessageError};
 
 const BELL: &[u8] = &[2];
@@ -63,21 +65,45 @@ fn answers_a_fence_only_once_the_host_has_taken_every_event_before_it() {
     session.receive(BELL).unwrap();
 
     assert_eq!(drain_transmit(&mut session), []);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), []);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(
         drain_transmit(&mut session),
         [fence(0, b"first"), fence(0, b"second")].concat()
     );
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(0, b"third"));
-    assert_eq!(session.poll_event(), Some(Event::Bell));
-    assert_eq!(session.poll_event(), None);
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
+    assert_eq!(session.poll_event(), Ok(None));
     assert_eq!(drain_transmit(&mut session), []);
 
     session.receive(&fence(REQUEST, b"fourth")).unwrap();
     assert_eq!(drain_transmit(&mut session), fence(0, b"fourth"));
+}
+
+#[test]
+fn never_answers_a_fence_after_a_rectangle_it_cannot_decode() {
+    let mut session = connected(ClientConfig::default());
+    let messages = [
+        ONE_PIXEL,
+        &fence(REQUEST, b"before"),
+        UNDECODABLE,
+        &fence(REQUEST, b"behind"),
+    ];
+    session.receive(&messages.concat()).unwrap();
+
+    for event in one_pixel_events() {
+        assert_eq!(drain_transmit(&mut session), []);
+        assert_eq!(session.poll_event(), Ok(Some(event)));
+    }
+    assert_eq!(drain_transmit(&mut session), fence(0, b"before"));
+    for _ in 0..3 {
+        assert_eq!(session.poll_event(), Err(undecodable()));
+        assert_eq!(drain_transmit(&mut session), []);
+    }
+    session.set_clipboard(false);
+    assert_eq!(drain_transmit(&mut session), []);
 }
 
 #[test]
@@ -121,7 +147,7 @@ fn answers_what_comes_after_a_fence_after_the_fence() {
         .unwrap();
 
     assert_eq!(drain_transmit(&mut session), NOTIFY_OF_NOTHING);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(
         drain_transmit(&mut session),
         [&fence(BLOCK_AFTER, b"wait"), NOTIFY_OF_NOTHING].concat()
@@ -145,7 +171,7 @@ fn answers_what_comes_after_a_fence_without_block_after_ahead_of_the_hosts_next_
             [NOTIFY_OF_NOTHING, new_text].concat(),
             "flags {asked:#x}"
         );
-        assert_eq!(session.poll_event(), Some(Event::Bell));
+        assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
         assert_eq!(
             drain_transmit(&mut session),
             fence(asked & !REQUEST, b"ping")
@@ -169,14 +195,14 @@ fn answers_what_comes_after_several_fences_after_the_last_with_block_after() {
     session.receive(&messages.concat()).unwrap();
 
     assert_eq!(drain_transmit(&mut session), []);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(BLOCK_AFTER, b"first"));
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(
         drain_transmit(&mut session),
         [&fence(BLOCK_AFTER, b"last"), NOTIFY_OF_NOTHING].concat()
     );
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(0, b"ping"));
 }
 
@@ -191,7 +217,7 @@ fn sends_only_the_fences_answer_where_the_clipboard_was_turned_off_meanwhile() {
     session.set_clipboard(false);
 
     assert_eq!(drain_transmit(&mut session), []);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(BLOCK_AFTER, b"wait"));
 }
 
@@ -219,19 +245,19 @@ fn answers_a_fence_without_waiting_for_the_events_turning_the_clipboard_off_drop
     session.set_clipboard(false);
 
     assert_eq!(drain_transmit(&mut session), fence(0, b"first"));
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(
         drain_transmit(&mut session),
         [fence(0, b"second"), fence(0, b"third")].concat()
     );
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(0, b"fourth"));
-    assert_eq!(session.poll_event(), None);
+    assert_eq!(session.poll_event(), Ok(None));
 
     session
         .receive(&[BELL, &fence(REQUEST, b"fifth")].concat())
         .unwrap();
     assert_eq!(drain_transmit(&mut session), []);
-    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(0, b"fifth"));
 }

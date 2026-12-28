@@ -7,7 +7,8 @@ pub mod rsa_aes;
 pub mod tls;
 
 use justvnc_client::{
-    ClientConfig, ClientSession, Encryption, Error, Event, HandshakeError, Limits, Rect,
+    ClientConfig, ClientSession, DecodeError, Encryption, Error, Event, HandshakeError, Limits,
+    MessageError, Rect, Rectangle,
 };
 
 pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
@@ -17,6 +18,14 @@ pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 const HANDSHAKE: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-none-retro-update.server.bin")
     .first_chunk::<54>()
     .unwrap();
+
+/// `HANDSHAKE` with a desktop of `width` x `height`.
+pub fn handshake_of_size(width: u16, height: u16) -> Vec<u8> {
+    let mut handshake = HANDSHAKE.to_vec();
+    handshake[18..20].copy_from_slice(&width.to_be_bytes());
+    handshake[20..22].copy_from_slice(&height.to_be_bytes());
+    handshake
+}
 
 /// The ServerInit in `HANDSHAKE`.
 pub fn server_init() -> &'static [u8] {
@@ -65,6 +74,48 @@ pub fn connected_with(max_cut_text_length: u32) -> ClientSession {
     })
 }
 
+/// A FramebufferUpdate (RFC 6143 7.6.1) of one Tight rectangle, a 1x1 fill at the origin.
+pub const ONE_PIXEL: &[u8] = &[
+    0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 7, 0x80, 1, 2, 3,
+];
+
+/// As [`ONE_PIXEL`], of one ZRLE rectangle whose 4 bytes of data are no zlib stream.
+pub const UNDECODABLE: &[u8] = &[
+    0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 16, 0, 0, 0, 4, 0xff, 0xff, 0xff, 0xff,
+];
+
+pub fn undecodable() -> Error {
+    Error::Decode(DecodeError::Corrupt("ZRLE zlib stream is invalid"))
+}
+
+/// SetColourMapEntries (RFC 6143 7.6.2), which the session does not handle.
+pub const UNSUPPORTED: &[u8] = &[1];
+
+pub fn unsupported() -> Error {
+    Error::Message(MessageError::UnsupportedMessage { message_type: 1 })
+}
+
+/// rfbproto Extended Clipboard *caps*: text, every action, and no text unasked.
+pub const SERVER_CAPS: [u8; 16] = [
+    3, 0, 0, 0, 0xff, 0xff, 0xff, 0xf8, 0x1f, 0, 0, 1, 0, 0, 0, 0,
+];
+
+/// What [`ONE_PIXEL`] is reported as: the fill is red, green, blue, and the pixel 0x00RRGGBB
+/// little-endian.
+pub fn one_pixel_events() -> [Event; 2] {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let pixels = vec![3, 2, 1, 0];
+    [
+        Event::Rectangle(Rectangle { rect, pixels }),
+        Event::UpdateComplete,
+    ]
+}
+
 /// Feeds `data`, expecting any error to come from the handshake.
 pub fn receive(session: &mut ClientSession, data: &[u8]) -> Result<(), HandshakeError> {
     session.receive(data).map_err(|e| match e {
@@ -74,7 +125,7 @@ pub fn receive(session: &mut ClientSession, data: &[u8]) -> Result<(), Handshake
 }
 
 pub fn drain_events(session: &mut ClientSession) -> Vec<Event> {
-    std::iter::from_fn(|| session.poll_event()).collect()
+    std::iter::from_fn(|| session.poll_event().unwrap()).collect()
 }
 
 pub fn drain_transmit(session: &mut ClientSession) -> Vec<u8> {

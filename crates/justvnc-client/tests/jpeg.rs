@@ -70,7 +70,7 @@ fn decodes_tigervncs_jpeg_as_libjpeg_does() {
         common::without_set_encodings(CLIENT, 14)
     );
     let references = libjpeg_rectangles();
-    let decoded: Vec<Rectangle> = std::iter::from_fn(|| session.poll_event())
+    let decoded: Vec<Rectangle> = std::iter::from_fn(|| session.poll_event().unwrap())
         .filter_map(|e| match e {
             Event::Rectangle(r) if references.iter().any(|j| j.rect == r.rect) => Some(r),
             _ => None,

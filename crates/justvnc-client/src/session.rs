@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use justvnc_decode::{DecodeError, Decoder, cursor};
+use justvnc_decode::{DecodeError, cursor};
 use justvnc_proto::client::ClientHandshake;
 #[cfg(feature = "rsa-aes")]
 use justvnc_proto::client::{ClientKey, rand_core};
@@ -14,6 +14,7 @@ use crate::clipboard::Clipboard;
 use crate::continuous_updates::{ContinuousUpdates, ContinuousUpdatesError};
 use crate::desktop_size::{DesktopSize, DesktopSizeAnswer, DesktopSizeError};
 use crate::encoding_list::EncodingList;
+use crate::event_queue::{EncodedRectangle, EventQueue};
 use crate::fence::Fences;
 use crate::key_positions::KeyPositions;
 use crate::outbox::Outbox;
@@ -262,7 +263,7 @@ pub struct ClientSession {
     key_positions: KeyPositions,
     continuous_updates: ContinuousUpdates,
     fences: Fences,
-    events: VecDeque<Event>,
+    events: EventQueue,
     transmit: Outbox,
     unsent: VecDeque<u8>,
     encrypted: bool,
@@ -274,7 +275,6 @@ enum Phase {
     Handshake(ClientHandshake),
     Messages {
         reader: ServerMessageReader,
-        decoder: Decoder,
         format: PixelFormat,
         received: Vec<u8>,
         dropping: usize,
@@ -319,7 +319,7 @@ impl ClientSession {
             key_positions: KeyPositions::default(),
             continuous_updates: ContinuousUpdates::default(),
             fences: Fences::default(),
-            events: VecDeque::new(),
+            events: EventQueue::new(),
             transmit: Outbox::default(),
             unsent: VecDeque::new(),
             encrypted: false,
@@ -376,7 +376,9 @@ impl ClientSession {
         self.encrypted
     }
 
-    /// Feeds bytes received from the server. After an error, every later call returns it again.
+    /// Feeds bytes received from the server. After an error, every later call returns it again, and
+    /// [`ClientSession::poll_event`] returns it once the events before it are taken. A rectangle that
+    /// cannot be decoded is not an error here yet: it shows when its event is taken.
     pub fn receive(&mut self, data: &[u8]) -> Result<(), Error> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
@@ -469,7 +471,10 @@ impl ClientSession {
             return;
         }
         if on {
-            self.events.extend(self.clipboard.turn_on());
+            let event = self.clipboard.turn_on();
+            if self.failed.is_none() {
+                self.events.extend(event);
+            }
             self.encodings.extended_clipboard = true;
             if self.list_sent() {
                 self.send_encodings();
@@ -478,7 +483,8 @@ impl ClientSession {
             let mut never_sent = self.transmit.drop_clipboard();
             never_sent.extend(self.fences.drop_clipboard());
             self.clipboard.turn_off(&never_sent);
-            self.drop_clipboard_events();
+            self.events.drop_clipboard(&mut self.fences);
+            self.fences.release(&mut self.transmit);
             if !self.list_sent() {
                 self.encodings.extended_clipboard = false;
             }
@@ -563,13 +569,26 @@ impl ClientSession {
         &mut self.unsent
     }
 
-    /// Next event for the host, if any. Taking one can give [`ClientSession::poll_transmit`] more to
+    /// Next event for the host, if any. A rectangle is decoded here, and until then the session holds
+    /// it as the server sent it. Taking an event can give [`ClientSession::poll_transmit`] more to
     /// send, the answer to a server's fence that came after it, so send what there is before waiting
     /// for the server again.
-    pub fn poll_event(&mut self) -> Option<Event> {
-        let event = self.events.pop_front()?;
+    ///
+    /// Fails where the session has: at a rectangle that cannot be decoded, or at the error
+    /// [`ClientSession::receive`] gave. Every event before that place comes first. From then on every
+    /// call returns the error, and [`ClientSession::receive`] does too.
+    pub fn poll_event(&mut self) -> Result<Option<Event>, Error> {
+        let event = match self.events.take() {
+            Ok(Some(event)) => event,
+            Ok(None) => return self.failed.clone().map_or(Ok(None), Err),
+            Err(error) => {
+                self.events.clear();
+                let failed = self.failed.get_or_insert(Error::Decode(error));
+                return Err(failed.clone());
+            }
+        };
         self.fences.event_taken(&mut self.transmit);
-        Some(event)
+        Ok(Some(event))
     }
 
     fn process(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -629,30 +648,12 @@ impl ClientSession {
         }
         self.phase = Phase::Messages {
             reader,
-            decoder: Decoder::new(),
             format,
             received: Vec::new(),
             dropping: 0,
         };
-        self.events.push_back(Event::Connected(init));
+        self.events.push(Event::Connected(init));
         Ok(())
-    }
-
-    fn drop_clipboard_events(&mut self) {
-        let mut kept = 0;
-        self.events.retain(|event| {
-            let about_clipboard = matches!(
-                event,
-                Event::CutText(_) | Event::CutTextTooLong | Event::ServerTakesUtf8
-            );
-            if about_clipboard {
-                self.fences.event_dropped(kept);
-            } else {
-                kept += 1;
-            }
-            !about_clipboard
-        });
-        self.fences.release(&mut self.transmit);
     }
 
     fn list_sent(&self) -> bool {
@@ -667,7 +668,6 @@ impl ClientSession {
     fn read_messages(&mut self, data: &[u8]) -> Result<(), Error> {
         let Phase::Messages {
             reader,
-            decoder,
             format,
             received,
             dropping,
@@ -691,12 +691,15 @@ impl ClientSession {
                     rect,
                     encoding,
                     data,
-                } => Event::Rectangle(Rectangle {
-                    rect,
-                    pixels: decoder
-                        .decode(rect, encoding, &data, format)
-                        .map_err(Error::Decode)?,
-                }),
+                } => {
+                    self.events.push_rectangle(EncodedRectangle {
+                        rect,
+                        encoding,
+                        data,
+                        format: *format,
+                    });
+                    continue;
+                }
                 Framed::Copy { rect, src_x, src_y } => Event::Copy { rect, src_x, src_y },
                 Framed::DesktopSize { width, height } => Event::DesktopResized { width, height },
                 Framed::ExtendedDesktopSize {
@@ -762,7 +765,7 @@ impl ClientSession {
                     continue;
                 }
             };
-            self.events.push_back(event);
+            self.events.push(event);
         }
         received.drain(..start);
         Ok(())

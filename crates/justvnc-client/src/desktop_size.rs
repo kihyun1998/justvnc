@@ -1,8 +1,7 @@
-use std::collections::VecDeque;
-
 use justvnc_proto::{Limits, Rect, Screen, client_message};
 
 use crate::Event;
+use crate::event_queue::EventQueue;
 use crate::outbox::Outbox;
 
 /// What came of [`ClientSession::request_desktop_size`](crate::ClientSession::request_desktop_size).
@@ -65,34 +64,34 @@ impl DesktopSize {
         resized: bool,
         screens: &[Screen],
         requested: bool,
-        events: &mut VecDeque<Event>,
+        events: &mut EventQueue,
     ) {
         self.note_rectangle(events);
         self.first_screen = screens.first().copied();
         if resized {
-            events.push_back(Event::DesktopResized { width, height });
+            events.push(Event::DesktopResized { width, height });
         }
         if requested {
             self.answer(DesktopSizeAnswer::Done, events);
         }
     }
 
-    pub(crate) fn receive_not_set(&mut self, status: u16, events: &mut VecDeque<Event>) {
+    pub(crate) fn receive_not_set(&mut self, status: u16, events: &mut EventQueue) {
         self.note_rectangle(events);
         self.answer(DesktopSizeAnswer::not_set(status), events);
     }
 
-    fn note_rectangle(&mut self, events: &mut VecDeque<Event>) {
+    fn note_rectangle(&mut self, events: &mut EventQueue) {
         if !self.server_takes {
             self.server_takes = true;
-            events.push_back(Event::ServerTakesDesktopSize);
+            events.push(Event::ServerTakesDesktopSize);
         }
     }
 
-    fn answer(&mut self, answer: DesktopSizeAnswer, events: &mut VecDeque<Event>) {
+    fn answer(&mut self, answer: DesktopSizeAnswer, events: &mut EventQueue) {
         if self.unanswered_requests > 0 {
             self.unanswered_requests -= 1;
-            events.push_back(Event::DesktopSizeAnswered(answer));
+            events.push(Event::DesktopSizeAnswered(answer));
         }
     }
 

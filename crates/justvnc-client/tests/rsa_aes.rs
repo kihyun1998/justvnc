@@ -427,7 +427,10 @@ fn refuses_a_server_key_it_cannot_encrypt_to() {
             Err(HandshakeError::InvalidServerKey),
             "{exponent:?}"
         );
-        assert_eq!(drain_events(&mut session), []);
+        assert_eq!(
+            session.poll_event(),
+            Err(Error::Handshake(HandshakeError::InvalidServerKey))
+        );
     }
 }
 
@@ -594,9 +597,14 @@ fn a_changed_byte_in_any_message_ends_the_session() {
                 Error::Message(MessageError::AlteredMessage)
             };
             assert_eq!(result, Err(expected.clone()), "message {index}, byte {at}");
-            assert_eq!(session.receive(&[]), Err(expected));
-            let events = drain_events(&mut session);
-            assert_eq!(events.len(), usize::from(index == 5), "{events:?}");
+            assert_eq!(session.receive(&[]), Err(expected.clone()));
+            if index == 5 {
+                assert!(matches!(
+                    session.poll_event(),
+                    Ok(Some(Event::Connected(_)))
+                ));
+            }
+            assert_eq!(session.poll_event(), Err(expected));
         }
     }
 }

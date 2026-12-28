@@ -45,7 +45,7 @@ fn replay(recording: &[u8]) -> (Framebuffer, Vec<ClientMessage>) {
 fn decoded_directly(server: &[u8]) -> Framebuffer {
     let mut session = ClientSession::new(ClientConfig::default());
     session.receive(server).unwrap();
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
     let Some(Event::Connected(desktop)) = events.first() else {
         panic!("{events:?}");
     };

@@ -20,7 +20,7 @@ const WHOLE: Rect = Rect {
 /// Feeds a recording and returns the framebuffer after each FramebufferUpdate.
 fn frames(server: &[u8], session: &mut ClientSession) -> Vec<Vec<u8>> {
     session.receive(server).unwrap();
-    let mut events = std::iter::from_fn(|| session.poll_event());
+    let mut events = std::iter::from_fn(|| session.poll_event().unwrap());
     let Some(Event::Connected(desktop)) = events.next() else {
         panic!("expected Connected first");
     };

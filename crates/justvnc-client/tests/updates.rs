@@ -1,6 +1,9 @@
 mod common;
 
-use common::{connected, drain_events, drain_transmit};
+use common::{
+    ONE_PIXEL, SERVER_CAPS, UNDECODABLE, UNSUPPORTED, connected, drain_events, drain_transmit,
+    one_pixel_events, undecodable, unsupported,
+};
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Error, Event, Framebuffer, Limits, MessageError,
     PixelFormat, Rect,
@@ -274,12 +277,64 @@ fn stops_at_a_server_message_it_does_not_handle_and_stays_stopped() {
     let first = session.receive(&[1, 0, 0, 0, 0, 0]);
     let later = session.receive(&[0, 0, 0, 0]);
 
-    let expected = Err(Error::Message(MessageError::UnsupportedMessage {
-        message_type: 1,
-    }));
-    assert_eq!(first, expected);
-    assert_eq!(later, expected);
-    assert_eq!(session.poll_event(), None);
+    assert_eq!(first, Err(unsupported()));
+    assert_eq!(later, Err(unsupported()));
+    assert_eq!(session.poll_event(), Err(unsupported()));
+}
+
+/// Takes what [`ONE_PIXEL`] is reported as, and then `error` from every call.
+fn assert_gives_one_pixel_and_then(session: &mut ClientSession, error: Error) {
+    for event in one_pixel_events() {
+        assert_eq!(session.poll_event(), Ok(Some(event)));
+    }
+    for _ in 0..3 {
+        assert_eq!(session.poll_event(), Err(error.clone()));
+        assert_eq!(session.receive(ONE_PIXEL), Err(error.clone()));
+    }
+}
+
+#[test]
+fn gives_the_events_before_a_rectangle_it_cannot_decode_and_from_then_on_the_error() {
+    let mut session = connected(ClientConfig::default());
+
+    let received = session.receive(&[ONE_PIXEL, UNDECODABLE, ONE_PIXEL].concat());
+
+    assert_eq!(received, Ok(()));
+    assert_gives_one_pixel_and_then(&mut session, undecodable());
+}
+
+#[test]
+fn gives_the_events_before_a_message_it_cannot_frame_and_from_then_on_the_error() {
+    let mut session = connected(ClientConfig::default());
+
+    let received = session.receive(&[ONE_PIXEL, UNSUPPORTED].concat());
+
+    assert_eq!(received, Err(unsupported()));
+    assert_gives_one_pixel_and_then(&mut session, unsupported());
+}
+
+#[test]
+fn keeps_to_the_error_it_gave_first_where_a_waiting_rectangle_cannot_be_decoded_either() {
+    let mut session = connected(ClientConfig::default());
+
+    let received = session.receive(&[ONE_PIXEL, UNDECODABLE, UNSUPPORTED].concat());
+
+    assert_eq!(received, Err(unsupported()));
+    assert_gives_one_pixel_and_then(&mut session, unsupported());
+}
+
+#[test]
+fn reports_nothing_after_an_error_where_the_clipboard_is_turned_on_again() {
+    let mut session = connected(ClientConfig::default());
+    session.receive(&SERVER_CAPS).unwrap();
+    assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
+    session.receive(UNDECODABLE).unwrap();
+    assert_eq!(session.poll_event(), Err(undecodable()));
+
+    session.set_clipboard(false);
+    session.set_clipboard(true);
+
+    assert_eq!(session.poll_event(), Err(undecodable()));
 }
 
 #[test]

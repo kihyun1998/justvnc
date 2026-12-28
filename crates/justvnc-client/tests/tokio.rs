@@ -5,21 +5,21 @@ mod common;
 
 use std::time::Duration;
 
-use common::{EXTENDED_CLIPBOARD, encodings_in, in_time};
+use common::{
+    EXTENDED_CLIPBOARD, ONE_PIXEL, SERVER_CAPS, UNDECODABLE, UNSUPPORTED, encodings_in, in_time,
+    one_pixel_events, undecodable, unsupported,
+};
 use justvnc_client::tokio::{
-    Connection, RequestDesktopSizeError, SendCutTextError, SetContinuousUpdatesError, connect,
+    ConnectError, Connection, RequestDesktopSizeError, SendCutTextError, SetContinuousUpdatesError,
+    connect,
 };
 use justvnc_client::{
-    ClientConfig, ContinuousUpdatesError, CutTextError, DesktopSizeError, Event, Rect,
+    ClientConfig, ContinuousUpdatesError, CutTextError, DesktopSizeError, Error, Event, Rect,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const TIGERVNC: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
 
-/// rfbproto Extended Clipboard *caps*: text, every action, and no text unasked.
-const SERVER_CAPS: [u8; 16] = [
-    3, 0, 0, 0, 0xff, 0xff, 0xff, 0xf8, 0x1f, 0, 0, 1, 0, 0, 0, 0,
-];
 const CLIENT_CAPS: [u8; 16] = [
     6, 0, 0, 0, 0xff, 0xff, 0xff, 0xf8, 0x1f, 0, 0, 1, 0, 0, 0, 0,
 ];
@@ -402,4 +402,56 @@ async fn another_jpeg_quality_is_asked_for_while_connected() {
 
     // rfbproto: quality levels run from -32 (0) to -23 (9).
     assert_eq!(read_encodings(&mut server).await.last(), Some(&-29));
+}
+
+async fn assert_fails_for_good(connection: &mut Connection<DuplexStream>, expected: &Error) {
+    for _ in 0..2 {
+        let failed = in_time(connection.next_event()).await;
+        assert!(
+            matches!(&failed, Err(ConnectError::Protocol(e)) if e == expected),
+            "{failed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_error_comes_after_the_events_before_it_and_then_every_time() {
+    for (bad, expected) in [(UNDECODABLE, undecodable()), (UNSUPPORTED, unsupported())] {
+        let (mut connection, mut server) = connected(1024).await;
+        server.write_all(&[ONE_PIXEL, bad].concat()).await.unwrap();
+
+        for event in one_pixel_events() {
+            assert_eq!(in_time(connection.next_event()).await.unwrap(), event);
+        }
+        assert_fails_for_good(&mut connection, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_a_closed_server_does_not_take_hides_no_event_and_no_error() {
+    for (bad, expected) in [(UNDECODABLE, undecodable()), (UNSUPPORTED, unsupported())] {
+        let (mut connection, mut server) = connected(1024).await;
+        let sent = [&BELL[..], &SERVER_FENCE, &BELL, bad].concat();
+        server.write_all(&sent).await.unwrap();
+        drop(server);
+
+        for _ in 0..2 {
+            assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+        }
+        assert_fails_for_good(&mut connection, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_a_closed_server_does_not_take_is_an_error_once_the_events_are_taken() {
+    let (mut connection, mut server) = connected(1024).await;
+    let sent = [&BELL[..], &SERVER_FENCE, &BELL].concat();
+    server.write_all(&sent).await.unwrap();
+    drop(server);
+
+    for _ in 0..2 {
+        assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+    }
+    let failed = in_time(connection.next_event()).await;
+    assert!(matches!(failed, Err(ConnectError::Io(_))), "{failed:?}");
 }

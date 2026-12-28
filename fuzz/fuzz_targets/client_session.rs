@@ -9,7 +9,8 @@
 //! another JPEG quality after each chunk.
 //!
 //! None of the host's text may be sent before the session reports that it is connected, and no
-//! clipboard event reported while the clipboard is off.
+//! clipboard event reported while the clipboard is off. An error, from `receive` or from
+//! `poll_event`, is what both return from then on.
 #![no_main]
 
 use justvnc_client::{ClientConfig, ClientSession, Event};
@@ -57,8 +58,13 @@ fuzz_target!(|data: &[u8]| {
     let mut connected = false;
     let mut clipboard = true;
     for (count, piece) in server.chunks(size).enumerate() {
-        let result = session.receive(piece);
-        while let Some(event) = session.poll_event() {
+        let received = session.receive(piece);
+        let failed = loop {
+            let event = match session.poll_event() {
+                Ok(Some(event)) => event,
+                Ok(None) => break None,
+                Err(error) => break Some(error),
+            };
             connected |= matches!(event, Event::Connected(_));
             let about_clipboard = matches!(
                 event,
@@ -68,6 +74,9 @@ fuzz_target!(|data: &[u8]| {
                 clipboard || !about_clipboard,
                 "reported {event:?} while the clipboard is off"
             );
+        };
+        if received.is_err() {
+            assert_eq!(received.err(), failed, "the errors differ");
         }
         if flags & 16 != 0 {
             let _ = session.send_cut_text("caf\u{e9}\nline2");
@@ -97,8 +106,10 @@ fuzz_target!(|data: &[u8]| {
                 "sent the host's text during the login"
             );
         }
-        if result.is_err() {
-            assert_eq!(session.receive(&[]), result, "the error did not stick");
+        if let Some(error) = failed {
+            let error = Err(error);
+            assert_eq!(session.receive(&[]), error, "the error did not stick");
+            assert_eq!(session.poll_event().map(|_| ()), error, "nor in poll_event");
             break;
         }
     }

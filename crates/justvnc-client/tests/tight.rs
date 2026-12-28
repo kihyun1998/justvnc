@@ -21,7 +21,7 @@ const WHOLE: Rect = Rect {
 /// Feeds a recording and returns the framebuffer after each FramebufferUpdate.
 fn frames(server: &[u8], session: &mut ClientSession) -> Vec<Vec<u8>> {
     session.receive(server).unwrap();
-    let mut events = std::iter::from_fn(|| session.poll_event());
+    let mut events = std::iter::from_fn(|| session.poll_event().unwrap());
     let Some(Event::Connected(desktop)) = events.next() else {
         panic!("expected Connected first");
     };
@@ -113,24 +113,23 @@ fn message_error(result: Result<(), justvnc_client::Error>) -> justvnc_client::M
 /// As [`connected`], with a screen of 4000x128.
 fn connected_to_a_wide_screen() -> ClientSession {
     let mut session = ClientSession::new(ClientConfig::default());
-    let init = server_init_range();
-    let mut handshake = TIGHT_SERVER[..init.end].to_vec();
-    handshake[init.start..init.start + 2].copy_from_slice(&4000u16.to_be_bytes());
-    session.receive(&handshake).unwrap();
+    session
+        .receive(&common::handshake_of_size(4000, 128))
+        .unwrap();
     session
 }
 
 #[test]
 fn decodes_a_fill_wider_than_2048() {
     let mut session = connected_to_a_wide_screen();
-    while session.poll_event().is_some() {}
+    common::drain_events(&mut session);
 
     // One rectangle, without its compression-control byte at first.
     let header = [&[0, 0, 0, 1][..], &rect_header(10, 1, 3990, 2, 7)].concat();
     session.receive(&header).unwrap();
     session.receive(&[0x80, 1, 2, 3]).unwrap();
 
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
     let [Event::Rectangle(fill), Event::UpdateComplete] = &events[..] else {
         panic!("expected one rectangle, got {} events", events.len());
     };
@@ -205,7 +204,7 @@ fn counts_rectangles_towards_the_limit_as_they_arrive_until_last_rect() {
     ]
     .concat();
     session.receive(&ok).unwrap();
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
     assert_eq!(
         events
             .iter()
@@ -268,7 +267,7 @@ fn frames_filtered_data_under_12_bytes_as_sent_without_zlib() {
     .concat();
     session.receive(&update).unwrap();
 
-    let pixels: Vec<Vec<u8>> = std::iter::from_fn(|| session.poll_event())
+    let pixels: Vec<Vec<u8>> = std::iter::from_fn(|| session.poll_event().unwrap())
         .filter_map(|e| match e {
             Event::Rectangle(r) => Some(r.pixels),
             _ => None,
@@ -300,7 +299,7 @@ fn frames_a_two_colour_palette_by_its_one_bit_rows() {
     .concat();
     session.receive(&update).unwrap();
 
-    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+    let events: Vec<Event> = std::iter::from_fn(|| session.poll_event().unwrap()).collect();
     assert_eq!(
         events
             .iter()

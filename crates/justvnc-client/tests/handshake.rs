@@ -38,7 +38,7 @@ fn completes_a_3_8_none_handshake_with_tigervnc() {
         drain_transmit(&mut session),
         [&b"RFB 003.008\n\x01\x01"[..], SET_ENCODINGS].concat()
     );
-    let Some(Event::Connected(desktop)) = session.poll_event() else {
+    let Ok(Some(Event::Connected(desktop))) = session.poll_event() else {
         panic!("expected Connected");
     };
     assert_eq!((desktop.width, desktop.height), (1024, 768));
@@ -58,7 +58,7 @@ fn completes_a_3_8_none_handshake_with_tigervnc() {
             blue_shift: 0,
         }
     );
-    assert!(session.poll_event().is_none());
+    assert_eq!(session.poll_event(), Ok(None));
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn gives_the_same_result_when_bytes_arrive_one_at_a_time() {
         drain_transmit(&mut session),
         [&b"RFB 003.008\n\x01\x01"[..], SET_ENCODINGS].concat()
     );
-    let Some(Event::Connected(desktop)) = session.poll_event() else {
+    let Ok(Some(Event::Connected(desktop))) = session.poll_event() else {
         panic!("expected Connected");
     };
     assert_eq!((desktop.width, desktop.height), (1024, 768));
@@ -205,13 +205,14 @@ fn reports_the_reason_when_tightvnc_refuses_the_connection() {
 
     let result = receive(&mut session, TIGHTVNC_REFUSED);
 
+    let refused = HandshakeError::ConnectionRefused {
+        reason: "Sorry, loopback connections are not enabled".into(),
+    };
+    assert_eq!(result, Err(refused.clone()));
     assert_eq!(
-        result,
-        Err(HandshakeError::ConnectionRefused {
-            reason: "Sorry, loopback connections are not enabled".into()
-        })
+        session.poll_event(),
+        Err(justvnc_client::Error::Handshake(refused))
     );
-    assert!(session.poll_event().is_none());
 }
 
 #[test]
@@ -366,7 +367,7 @@ fn authenticates_to_tigervnc_with_vnc_authentication() {
         drain_transmit(&mut session),
         [rec.client, SET_ENCODINGS].concat()
     );
-    let Some(Event::Connected(desktop)) = session.poll_event() else {
+    let Ok(Some(Event::Connected(desktop))) = session.poll_event() else {
         panic!("expected Connected");
     };
     assert_eq!(desktop.name.as_bytes(), b"justvnc-test");
@@ -407,9 +408,12 @@ fn holds_what_the_host_gives_it_during_the_login_until_connected() {
         sent.extend(drain_transmit(&mut session));
 
         assert_eq!(sent, rec.client, "{given_at}");
-        assert!(session.poll_event().is_none());
+        assert_eq!(session.poll_event(), Ok(None));
         receive(&mut session, &[*last]).unwrap();
-        assert!(matches!(session.poll_event(), Some(Event::Connected(_))));
+        assert!(matches!(
+            session.poll_event(),
+            Ok(Some(Event::Connected(_)))
+        ));
         assert_eq!(
             drain_transmit(&mut session),
             [&set_pixel_format, SET_ENCODINGS, INPUT].concat(),
@@ -429,7 +433,10 @@ fn pads_a_short_password_with_zeroes() {
         drain_transmit(&mut session),
         [rec.client, SET_ENCODINGS].concat()
     );
-    assert!(matches!(session.poll_event(), Some(Event::Connected(_))));
+    assert!(matches!(
+        session.poll_event(),
+        Ok(Some(Event::Connected(_)))
+    ));
 }
 
 #[test]
@@ -457,7 +464,7 @@ fn assert_connects_to_x11vnc(rec: Recording, config: ClientConfig) {
         drain_transmit(&mut session),
         [rec.client, SET_ENCODINGS].concat()
     );
-    let Some(Event::Connected(desktop)) = session.poll_event() else {
+    let Ok(Some(Event::Connected(desktop))) = session.poll_event() else {
         panic!("expected Connected");
     };
     assert_eq!((desktop.width, desktop.height), (800, 600));

@@ -331,7 +331,7 @@ fn refuses_a_cursor_larger_than_the_limit_before_its_data_arrives() {
             session.receive(&update([0, 0, 256, 256], encoding, &[])),
             Ok(())
         );
-        assert_eq!(session.poll_event(), None);
+        assert_eq!(session.poll_event(), Ok(None));
     }
 }
 

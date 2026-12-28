@@ -59,6 +59,26 @@ So a host that wants Raw pixels from TigerVNC, to spend bandwidth instead of CPU
 - **Colour-mapped formats** are refused (`UnsupportedPixelFormat`), whether configured or the server's own. They need SetColourMapEntries, which is not handled.
 - **Invalid formats** are refused the same way. `PixelFormat::is_valid` holds rfbproto's rules: 8, 16 or 32 bits per pixel, depth no larger, each max one less than a power of two, and each colour inside the pixel once shifted. The last is not spelled out in rfbproto; it follows from "shift right by red-shift, AND with red-max". A server's ServerInit is untrusted, and the `client_session` fuzz target found that a blue-shift of 38 in a 32-bit pixel made Tight's TPIXEL conversion panic on shift overflow (`fuzz-tight-blue-shift-38.server.bin`). `Decoder::decode` checks the same rule, so a caller who uses the decoder without the session gets `Unsupported` instead of a panic. Depth is not checked against the sum of the max bits, since rfbproto notes servers that send depth equal to bits-per-pixel.
 
+## When a rectangle is decoded
+
+**A rectangle waits as the server sent it, and is decoded when the host takes its event** (`ClientSession::poll_event`, `event_queue.rs` in `justvnc-client`; maintainer's call, #53). Before that, `receive` decoded every rectangle it completed and queued the pixels. What a server sends is small and the pixels are not, and `Limits` bounds one rectangle, not their sum. Now the queue grows with the bytes received, and the session makes one rectangle's pixels at a time, which the host then owns. What a host keeps of the events it has taken is its own.
+
+What one `receive` of 64 KB, the most the Tokio driver reads at once, left allocated before the host took an event:
+
+| Rectangles | Screen | Decoded in `receive` | Decoded when taken |
+|---|---|---|---|
+| 4095 Tight fills, 8192 wide | 8192x4 | 537 MB | 0.47 MB |
+| 4095 Tight fills, 2048 wide | 2048x4 | 134 MB | 0.47 MB |
+| 1872 of ZRLE solid tiles | 2048x64 | 981 MB | 0.33 MB |
+
+Measured on 64-bit Windows, 2026-12-28, with an allocator that counts. While the queue grew it held up to 0.7 MB. `tests/memory.rs` in `justvnc-client` repeats the three cases. The work is spread out too. In one run of a release build, `receive` took under 1 ms for the ZRLE rectangles, and decoding them 1.0 s in all, at most 3.4 ms for one event.
+
+- **An event has a fixed cost in the queue**, 80 bytes, however short its message is. The queue doubles as it grows. The worst case found is 64 KB of Bells, one byte each: 5.4 MB, and 8.1 MB while the queue grew. That was so before too.
+- **Cursors and clipboard text are still decoded in `receive`.** A cursor's image is at most four times its data. Text is compressed, so it is not bounded that way: 62 Extended Clipboard messages of 1 MiB of text each fit 64 KB, and left 65 MB in the queue. Each is within `max_cut_text_length`; nothing bounds their sum.
+- **No limit on the queue** (maintainer's call, #53). TigerVNC's viewer lets at most 8 rectangles wait for its decoders (`common/rfb/DecodeManager.cxx`). A limit here could end a session with an honest server.
+- **The order stays the server's**, which the zlib streams of ZRLE and Tight need. Each waiting rectangle carries the pixel format it was framed with.
+- **A rectangle that cannot be decoded shows in `poll_event`**, so that call returns a `Result` ("After an error", below). It does not count as an event taken, and what waits behind it is dropped, so no fence behind it is ever answered.
+
 ## Tight fills wider than 2048
 
 rfbproto says "the width of any Tight-encoded rectangle cannot exceed 2048 pixels". The framing takes a wider fill all the same, because TigerVNC sends them: refusing them ended 12 of 12 sessions with TigerVNC 1.13.1 at 3840x2160 that showed a small photo on black (#52). To a client that offers LastRect, as the session does, it sends a wide area of one colour as one fill. A black 3840x2160 screen came as a single fill of that size. The basic rectangles measured there were at most 2048 wide, and no JPEG rectangle came. Without LastRect no rectangle was wider than 2048.
@@ -170,7 +190,11 @@ Everything is checked before the bytes it announces are waited for:
 
 ## After an error
 
-A session that has returned an error keeps returning it. In the message phase this would hold anyway, because the offending bytes stay buffered. The case that needs it is a refused pixel format: the handshake has finished, so without the stored error the next `receive` would quietly succeed.
+A session that has returned an error keeps returning it, from `receive` and from `poll_event` alike. A refused pixel format shows why the error is stored: the handshake has finished, so the next `receive` would otherwise quietly succeed.
+
+An error comes from one of two places. `receive` gives those of the handshake, of framing, and of a cursor or clipboard text that cannot be decoded. `poll_event` gives that of a rectangle that cannot be decoded. **Every event before the bad data still comes first** (#53): after `receive` has failed, `poll_event` gives what was queued before it, and then the error. Where a rectangle among those cannot be decoded either, `poll_event` returns the error `receive` gave, so that a session has one error.
+
+The Tokio driver's `next_event` keeps to the same order: where one read brings both events and bad data, the events come first. They also come before a failed write: a server that sent a fence and closed may not take its answer, and that write error would otherwise hide the events and the error behind it. A server that sends bad data right behind ServerInit is therefore connected to, and the first `next_event` that finds no event before the bad data fails.
 
 ## Fixtures and the frame test
 

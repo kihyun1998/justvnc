@@ -12,7 +12,7 @@ const CLIENT: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none-copyrect.client
 
 /// The events of each FramebufferUpdate, after Connected.
 fn updates(session: &mut ClientSession) -> (PixelFormat, Vec<Vec<Event>>) {
-    let mut events = std::iter::from_fn(|| session.poll_event());
+    let mut events = std::iter::from_fn(|| session.poll_event().unwrap());
     let Some(Event::Connected(desktop)) = events.next() else {
         panic!("expected Connected first");
     };

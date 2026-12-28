@@ -226,7 +226,7 @@ fn converts_from_a_framebuffer_that_is_not_8_bits_a_colour() {
         }
     }
 
-    let pixels = std::iter::from_fn(|| client.poll_event())
+    let pixels = std::iter::from_fn(|| client.poll_event().unwrap())
         .find_map(|e| match e {
             ClientEvent::Rectangle(r) => Some(r.pixels),
             _ => None,
@@ -482,7 +482,7 @@ fn feed(server: &mut ServerSession, client: &mut ClientSession) -> Vec<ClientEve
     while let Some(bytes) = server.poll_transmit() {
         client.receive(&bytes).unwrap();
     }
-    std::iter::from_fn(|| client.poll_event()).collect()
+    std::iter::from_fn(|| client.poll_event().unwrap()).collect()
 }
 
 #[test]

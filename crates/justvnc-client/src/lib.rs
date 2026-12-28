@@ -4,6 +4,7 @@ mod clipboard;
 mod continuous_updates;
 mod desktop_size;
 mod encoding_list;
+mod event_queue;
 mod fence;
 mod framebuffer;
 mod key_positions;

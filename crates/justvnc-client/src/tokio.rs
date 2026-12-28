@@ -214,7 +214,9 @@ where
 
     /// Waits for the session's next event, reading from the server and answering it as needed. A
     /// server's fence is answered by the first call after the one that gave the last event before
-    /// it, so a host that is slow to call again slows the server down.
+    /// it, so a host that is slow to call again slows the server down. Where the server sends
+    /// something the session cannot read, every event before it still comes first, and then the error.
+    /// Where the server no longer takes an answer, the events left come first too.
     /// Cancel-safe: a cancelled call loses no bytes and no events, and the next call on the
     /// connection first sends what is left of an answer cut short.
     pub async fn next_event(&mut self) -> Result<Event, ConnectError> {
@@ -256,10 +258,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        flush(stream, session).await?;
-        if let Some(event) = session.poll_event() {
+        let flushed = flush(stream, session).await;
+        if let Some(event) = session.poll_event().map_err(ConnectError::Protocol)? {
             return Ok(event);
         }
+        flushed?;
         let n = match stream.read(buf).await {
             // rustls gives this where the server closes without TLS's close_notify.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
@@ -268,7 +271,11 @@ where
         if n == 0 {
             return Err(ConnectError::Closed);
         }
-        session.receive(&buf[..n]).map_err(ConnectError::Protocol)?;
+        if session.receive(&buf[..n]).is_err()
+            && let Some(event) = session.poll_event().map_err(ConnectError::Protocol)?
+        {
+            return Ok(event);
+        }
     }
 }
 
