@@ -50,7 +50,8 @@ pub struct Frame {
 /// something: a keyframe first, after a desktop size or pixel format change, and at the first
 /// change once the keyframe interval has passed; otherwise one region per changed rectangle,
 /// taken from the screen as the update left it. While the screen does not change, nothing is
-/// taken.
+/// taken. A frame due in a pixel format that is colour-mapped or not valid gives
+/// [`ReplayError::UnsupportedPixelFormat`] instead, and nothing comes after it.
 #[derive(Debug)]
 pub struct Frames<R> {
     replay: Replay<R>,
@@ -81,7 +82,7 @@ impl<R: Read> Frames<R> {
         }
     }
 
-    fn step(&mut self, step: Step) {
+    fn step(&mut self, step: Step) -> Result<(), ReplayError> {
         match step {
             Step::Shown { time, events } => {
                 self.last_time = time;
@@ -94,7 +95,7 @@ impl<R: Read> Frames<R> {
                             self.keyframe_due = true;
                             self.changed.clear();
                         }
-                        Event::UpdateComplete => self.take(time),
+                        Event::UpdateComplete => self.take(time)?,
                         _ => {}
                     }
                 }
@@ -110,10 +111,15 @@ impl<R: Read> Frames<R> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Takes the frames for the screen as it is at `time`.
-    fn take(&mut self, time: Duration) {
+    fn take(&mut self, time: Duration) -> Result<(), ReplayError> {
+        let format = self.screen.pixel_format();
+        if !format.true_colour || !format.is_valid() {
+            return Err(ReplayError::UnsupportedPixelFormat(format));
+        }
         let interval_passed =
             time.saturating_sub(self.last_keyframe) >= self.config.keyframe_interval;
         if self.keyframe_due || (interval_passed && !self.changed.is_empty()) {
@@ -136,6 +142,7 @@ impl<R: Read> Frames<R> {
             }
         }
         self.changed.clear();
+        Ok(())
     }
 
     fn frame(&self, time: Duration, kind: FrameKind, rect: Rect) -> Frame {
@@ -170,19 +177,21 @@ impl<R: Read> Iterator for Frames<R> {
             if self.done {
                 return None;
             }
-            match self.replay.next() {
-                Some(Ok(step)) => self.step(step),
-                Some(Err(e)) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
+            let taken = match self.replay.next() {
+                Some(step) => step.and_then(|step| self.step(step)),
                 None => {
                     // A Recording that ends inside an update: what it changed so far.
                     self.done = true;
-                    if !self.changed.is_empty() {
-                        self.take(self.last_time);
+                    if self.changed.is_empty() {
+                        Ok(())
+                    } else {
+                        self.take(self.last_time)
                     }
                 }
+            };
+            if let Err(e) = taken {
+                self.done = true;
+                return Some(Err(e));
             }
         }
     }

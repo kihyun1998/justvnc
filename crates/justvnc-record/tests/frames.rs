@@ -10,7 +10,8 @@ use justvnc_client::{Event, Framebuffer};
 use justvnc_proto::client_message;
 use justvnc_proto::{DesktopName, PixelFormat, Rect, ServerInit, encoding, server_message};
 use justvnc_record::{
-    Direction, Frame, FrameKind, Frames, FramesConfig, RecordingWriter, Replay, Step, export_frames,
+    Direction, Frame, FrameKind, Frames, FramesConfig, RecordingWriter, Replay, ReplayError, Step,
+    export_frames,
 };
 
 /// The picture's red, green and blue, 8 bits each, written apart from the exporter's own
@@ -227,10 +228,14 @@ struct Script(RecordingWriter<Vec<u8>>);
 
 impl Script {
     fn new() -> Self {
+        Self::starting_in(XRGB)
+    }
+
+    fn starting_in(pixel_format: PixelFormat) -> Self {
         let desktop = ServerInit {
             width: 16,
             height: 16,
-            pixel_format: XRGB,
+            pixel_format,
             name: DesktopName::new(Vec::new()),
         };
         Self(RecordingWriter::new(Vec::new(), &desktop).unwrap())
@@ -493,6 +498,72 @@ fn rebuilds_a_session_in_big_endian_32_bit() {
     // Rows 4-7 hold the green ramp: column 200 is green 200.
     let at = (4 * 256 + 200) * 3;
     assert_eq!(frames[0].rgb[at..at + 3], [0, 200, 0]);
+}
+
+/// 32-bit colour-mapped pixels, with a red shift past the pixel.
+const MAPPED: PixelFormat = PixelFormat {
+    true_colour: false,
+    red_shift: 57,
+    ..XRGB
+};
+
+fn assert_refused(recording: &[u8], expected: PixelFormat) {
+    let mut frames = Frames::new(Replay::new(recording).unwrap(), FramesConfig::default());
+
+    let first = frames.next();
+    assert!(
+        matches!(&first, Some(Err(ReplayError::UnsupportedPixelFormat(f))) if *f == expected),
+        "{first:?}"
+    );
+    assert!(frames.next().is_none());
+}
+
+#[test]
+fn refuses_an_update_in_colour_mapped_pixels() {
+    let mut script = Script::starting_in(MAPPED);
+    script.update(0, rect(0, 0, 16, 16), [1, 2, 3, 0]);
+
+    assert_refused(&script.finish(), MAPPED);
+}
+
+#[test]
+fn refuses_colour_mapped_pixels_when_the_recording_ends_inside_the_update() {
+    let mut script = Script::starting_in(MAPPED);
+    let first = [
+        &server_message::framebuffer_update(2)[..],
+        &server_message::rectangle(rect(1, 1, 2, 2), encoding::RAW),
+        &[5u8, 5, 5, 0].repeat(4),
+    ]
+    .concat();
+    script.shown(0, &first);
+
+    assert_refused(&script.finish(), MAPPED);
+}
+
+#[test]
+fn refuses_an_update_in_a_pixel_format_that_is_not_valid() {
+    let invalid = PixelFormat {
+        true_colour: true,
+        ..MAPPED
+    };
+    let mut script = Script::starting_in(invalid);
+    // An update of no rectangles: nothing is decoded, but the first keyframe is due.
+    script.shown(0, &server_message::framebuffer_update(0));
+
+    assert_refused(&script.finish(), invalid);
+}
+
+#[test]
+fn takes_the_frames_of_a_colour_mapped_server_once_the_viewer_asked_for_true_colour() {
+    let mut script = Script::starting_in(MAPPED);
+    script.sent(0, &client_message::set_pixel_format(&XRGB));
+    script.update(1, rect(0, 0, 16, 16), [1, 2, 3, 0]);
+    let recording = script.finish();
+
+    let frames = frames(&recording, FramesConfig::default());
+
+    assert_eq!(kinds(&frames), [(1, FrameKind::Keyframe)]);
+    assert_eq!(frames[0].rgb[..3], [3, 2, 1]);
 }
 
 #[test]
