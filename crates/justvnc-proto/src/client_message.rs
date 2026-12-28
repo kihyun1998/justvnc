@@ -1,7 +1,7 @@
 //! Client-to-server messages: encoded for the wire, and framed from it.
 
 use crate::extended_clipboard::ExtendedCutText;
-use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen};
+use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen, fence};
 
 /// One message from the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,8 @@ const FRAMEBUFFER_UPDATE_REQUEST: u8 = 3;
 const KEY_EVENT: u8 = 4;
 const POINTER_EVENT: u8 = 5;
 const CLIENT_CUT_TEXT: u8 = 6;
+const ENABLE_CONTINUOUS_UPDATES: u8 = 150;
+const CLIENT_FENCE: u8 = 248;
 const SET_DESKTOP_SIZE: u8 = 251;
 
 impl ClientMessageReader {
@@ -207,6 +209,33 @@ pub fn set_desktop_size(width: u16, height: u16, screens: &[Screen]) -> Vec<u8> 
     for screen in screens {
         out.extend_from_slice(&screen.to_bytes());
     }
+    out
+}
+
+/// EnableContinuousUpdates (message type 150), for a server that has sent EndOfContinuousUpdates:
+/// updates of `area` come without being asked for, or only when asked for.
+pub fn enable_continuous_updates(enable: bool, area: Rect) -> [u8; 10] {
+    let mut out = [0; 10];
+    out[..2].copy_from_slice(&[ENABLE_CONTINUOUS_UPDATES, u8::from(enable)]);
+    out[2..].copy_from_slice(&area.to_bytes());
+    out
+}
+
+/// ClientFence (message type 248), with flags from [`fence`].
+///
+/// # Panics
+///
+/// If the payload is longer than [`fence::MAX_PAYLOAD`].
+pub fn client_fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= fence::MAX_PAYLOAD,
+        "a fence carries at most {} bytes",
+        fence::MAX_PAYLOAD
+    );
+    let mut out = vec![CLIENT_FENCE, 0, 0, 0];
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.push(payload.len() as u8);
+    out.extend_from_slice(payload);
     out
 }
 

@@ -8,6 +8,8 @@ pub const DESKTOP_SIZE: i32 = -223;
 pub const LAST_RECT: i32 = -224;
 pub const CURSOR: i32 = -239;
 pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+pub const FENCE: i32 = -312;
+pub const CONTINUOUS_UPDATES: i32 = -313;
 pub const CURSOR_WITH_ALPHA: i32 = -314;
 pub const EXTENDED_CLIPBOARD: i32 = 0xC0A1_E5CE_u32 as i32;
 /// JPEG quality levels run from this (level 0, lowest) to -23 (level 9, highest).

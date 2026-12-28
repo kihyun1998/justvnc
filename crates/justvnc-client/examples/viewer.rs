@@ -1,5 +1,6 @@
 //! A minimal VNC viewer: shows a Target's screen in a window, draws its cursor at the mouse,
-//! forwards keyboard, mouse and clipboard, and asks the Target for the window's size.
+//! forwards keyboard, mouse and clipboard, and asks the Target for the window's size. Updates come
+//! without being asked for one by one where the Target has continuous updates.
 //!
 //! cargo run -p justvnc-client --features tls,rsa-aes --example viewer -- HOST:PORT
 //!
@@ -184,6 +185,7 @@ async fn run_connection(
         .await
         .map_err(|e| e.to_string())?;
     let mut painted = false;
+    let mut continuous = false;
     loop {
         tokio::select! {
             event = connection.next_event() => {
@@ -210,6 +212,28 @@ async fn run_connection(
                                 return Ok(());
                             }
                         }
+                        if !continuous {
+                            connection
+                                .request_update(true, whole(&framebuffer))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Event::ServerHasContinuousUpdates => {
+                        continuous = true;
+                        connection
+                            .enable_continuous_updates(whole(&framebuffer))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Event::DesktopResized { .. } if continuous => {
+                        connection
+                            .enable_continuous_updates(whole(&framebuffer))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Event::ContinuousUpdatesEnded => {
+                        continuous = false;
                         connection
                             .request_update(true, whole(&framebuffer))
                             .await

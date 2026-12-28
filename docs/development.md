@@ -50,7 +50,7 @@ JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
   cargo test -p justvnc-proxy --features tokio --test interop -- --ignored --test-threads=1
 ```
 
-The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`) inside the container, and `JUSTVNC_TIGERVNC_RSA_EXEC` the same for the one with an RSA key.
+The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`, `xlogo`, `xdotool`) inside the container, and `JUSTVNC_TIGERVNC_RSA_EXEC` the same for the one with an RSA key.
 
 The container takes `GEOMETRY` (default `1024x768`) and `XVNC_ARGS`; `-retro` draws a known stipple the frame test checks.
 

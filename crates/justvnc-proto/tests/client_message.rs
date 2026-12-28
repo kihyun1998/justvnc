@@ -184,3 +184,29 @@ fn encodes_each_message_as_the_reader_frames_it() {
         assert_eq!(client_message::encode(&message), bytes, "{message:?}");
     }
 }
+
+#[test]
+fn encodes_continuous_updates_and_fences_as_rfbproto_lays_them_out() {
+    let area = Rect {
+        x: 1,
+        y: 2,
+        width: 300,
+        height: 400,
+    };
+
+    assert_eq!(
+        client_message::enable_continuous_updates(true, area),
+        [150, 1, 0, 1, 0, 2, 0x01, 0x2c, 0x01, 0x90]
+    );
+    assert_eq!(client_message::enable_continuous_updates(false, area)[1], 0);
+    assert_eq!(
+        client_message::client_fence(0x8000_0003, &[0x11, 0x22]),
+        [248, 0, 0, 0, 0x80, 0, 0, 3, 2, 0x11, 0x22]
+    );
+}
+
+#[test]
+#[should_panic(expected = "at most 64 bytes")]
+fn encodes_no_fence_with_a_payload_over_64_bytes() {
+    client_message::client_fence(0, &[0; 65]);
+}

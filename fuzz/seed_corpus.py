@@ -21,6 +21,10 @@ ASKS = extended_cut_text(0x02000001) + extended_cut_text(0x04000000)
 LIBVNCSERVER_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 1 << 20))
 SMALL_SIZE_CAPS = extended_cut_text(0x17000001, struct.pack(">I", 8))
 
+# What no recording holds: EndOfContinuousUpdates, and a ServerFence with Request and BlockBefore
+# set and one byte of payload, as TigerVNC sends them.
+CONTINUOUS_UPDATES = b"\x96" + struct.pack(">B3xIB", 248, 0x80000001, 1) + b"\x01"
+
 
 def write(target, name, data):
     path = CORPUS / target
@@ -93,6 +97,12 @@ def main():
         for offered in (0, 1, 3, 7, 15):
             write("server_messages", f"{name}-{offered}", b[init + 4:init + 20] + b[init:init + 4]
                   + bytes([offered]) + b[end:])
+        if name == "tigervnc-3.8-none-copyrect":
+            write("server_messages", f"{name}-continuous", b[init + 4:init + 20] + b[init:init + 4]
+                  + bytes([63]) + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
+            for chunk in (0, 7):
+                write("client_session", f"{name}-{chunk}-continuous", bytes([64, chunk]) + b[:end]
+                      + CONTINUOUS_UPDATES + b[end:] + CONTINUOUS_UPDATES)
         if "extended-desktop-size" in name:
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-asks", bytes([32, chunk]) + b)

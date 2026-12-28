@@ -1,0 +1,181 @@
+mod common;
+
+use common::{connected, drain_events, drain_transmit};
+use justvnc_client::{ClientConfig, Error, Event, MessageError};
+
+const BELL: &[u8] = &[2];
+
+const BLOCK_BEFORE: u32 = 1;
+const BLOCK_AFTER: u32 = 2;
+const SYNC_NEXT: u32 = 4;
+const REQUEST: u32 = 0x8000_0000;
+
+/// A fence as rfbproto lays it out, the same both ways: type 248, 3 bytes of padding, the flags,
+/// the payload's length and the payload.
+fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u8;
+    [
+        &[248, 0, 0, 0][..],
+        &flags.to_be_bytes(),
+        &[length],
+        payload,
+    ]
+    .concat()
+}
+
+#[test]
+fn answers_a_fence_with_its_payload_and_the_flags_it_keeps_to() {
+    let cases = [
+        (REQUEST, 0),
+        (REQUEST | BLOCK_BEFORE, BLOCK_BEFORE),
+        (REQUEST | BLOCK_AFTER, BLOCK_AFTER),
+        (0xffff_ffff, BLOCK_BEFORE | BLOCK_AFTER),
+        (REQUEST | SYNC_NEXT, 0),
+    ];
+    for (asked, kept) in cases {
+        for payload in [&[][..], &[1], &[9; 64]] {
+            let mut session = connected(ClientConfig::default());
+
+            session.receive(&fence(asked, payload)).unwrap();
+
+            assert_eq!(
+                drain_transmit(&mut session),
+                fence(kept, payload),
+                "flags {asked:#x}"
+            );
+            assert_eq!(drain_events(&mut session), []);
+        }
+    }
+}
+
+#[test]
+fn answers_a_fence_only_once_the_host_has_taken_every_event_before_it() {
+    let mut session = connected(ClientConfig::default());
+    let messages = [
+        BELL,
+        BELL,
+        &fence(REQUEST, b"first"),
+        &fence(REQUEST, b"second"),
+        BELL,
+        &fence(REQUEST, b"third"),
+    ];
+    session.receive(&messages.concat()).unwrap();
+    session.receive(BELL).unwrap();
+
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(
+        drain_transmit(&mut session),
+        [fence(0, b"first"), fence(0, b"second")].concat()
+    );
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(0, b"third"));
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(session.poll_event(), None);
+    assert_eq!(drain_transmit(&mut session), []);
+
+    session.receive(&fence(REQUEST, b"fourth")).unwrap();
+    assert_eq!(drain_transmit(&mut session), fence(0, b"fourth"));
+}
+
+#[test]
+fn ignores_a_fence_that_asks_for_nothing() {
+    let mut session = connected(ClientConfig::default());
+
+    session.receive(&fence(BLOCK_BEFORE, b"answer")).unwrap();
+
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(drain_events(&mut session), []);
+}
+
+#[test]
+fn ends_the_session_at_a_payload_over_64_bytes() {
+    let mut session = connected(ClientConfig::default());
+
+    let result = session.receive(&fence(REQUEST, &[0; 65]));
+
+    assert_eq!(
+        result,
+        Err(Error::Message(MessageError::LimitExceeded {
+            field: "fence-length",
+            length: 65,
+            max: 64
+        }))
+    );
+}
+
+/// rfbproto Extended Clipboard *peek*, which the session answers by itself with a *notify* that
+/// lists nothing while the host has given it no text.
+const PEEK: &[u8] = &[3, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0x04, 0, 0, 0];
+const NOTIFY_OF_NOTHING: &[u8] = &[6, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0x08, 0, 0, 0];
+
+#[test]
+fn answers_what_comes_after_a_fence_after_the_fence() {
+    let mut session = connected(ClientConfig::default());
+    let fence_asked = fence(REQUEST | BLOCK_AFTER, b"wait");
+
+    session
+        .receive(&[BELL, PEEK, &fence_asked, PEEK].concat())
+        .unwrap();
+
+    assert_eq!(drain_transmit(&mut session), NOTIFY_OF_NOTHING);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(
+        drain_transmit(&mut session),
+        [&fence(BLOCK_AFTER, b"wait"), NOTIFY_OF_NOTHING].concat()
+    );
+}
+
+#[test]
+fn answers_what_comes_after_a_fence_without_block_after_ahead_of_the_hosts_next_text() {
+    for asked in [REQUEST, REQUEST | BLOCK_BEFORE] {
+        let mut session = connected(ClientConfig::default());
+
+        session
+            .receive(&[BELL, &fence(asked, b"ping"), PEEK].concat())
+            .unwrap();
+        session.send_cut_text("new").unwrap();
+
+        // RFC 6143 section 7.5.6, ClientCutText.
+        let new_text = &[6, 0, 0, 0, 0, 0, 0, 3, b'n', b'e', b'w'];
+        assert_eq!(
+            drain_transmit(&mut session),
+            [NOTIFY_OF_NOTHING, new_text].concat(),
+            "flags {asked:#x}"
+        );
+        assert_eq!(session.poll_event(), Some(Event::Bell));
+        assert_eq!(
+            drain_transmit(&mut session),
+            fence(asked & !REQUEST, b"ping")
+        );
+    }
+}
+
+#[test]
+fn answers_what_comes_after_several_fences_after_the_last_with_block_after() {
+    let mut session = connected(ClientConfig::default());
+    let messages = [
+        BELL,
+        &fence(REQUEST | BLOCK_AFTER, b"first"),
+        BELL,
+        &fence(REQUEST | BLOCK_AFTER, b"last"),
+        BELL,
+        &fence(REQUEST, b"ping"),
+        PEEK,
+    ];
+
+    session.receive(&messages.concat()).unwrap();
+
+    assert_eq!(drain_transmit(&mut session), []);
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(BLOCK_AFTER, b"first"));
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(
+        drain_transmit(&mut session),
+        [&fence(BLOCK_AFTER, b"last"), NOTIFY_OF_NOTHING].concat()
+    );
+    assert_eq!(session.poll_event(), Some(Event::Bell));
+    assert_eq!(drain_transmit(&mut session), fence(0, b"ping"));
+}

@@ -3,8 +3,8 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ClientConfig, ClientSession, CutTextError, DesktopSizeError, Error, Event, PixelFormat, Rect,
-    ServerInit,
+    ClientConfig, ClientSession, ContinuousUpdatesError, CutTextError, DesktopSizeError, Error,
+    Event, PixelFormat, Rect, ServerInit,
 };
 
 #[cfg(feature = "rsa-aes")]
@@ -62,6 +62,15 @@ pub enum SendCutTextError {
 pub enum RequestDesktopSizeError {
     /// Nothing was sent, and the connection goes on.
     NotSent(DesktopSizeError),
+    Connection(ConnectError),
+}
+
+/// Why [`Connection::enable_continuous_updates`] or [`Connection::disable_continuous_updates`]
+/// failed.
+#[derive(Debug)]
+pub enum SetContinuousUpdatesError {
+    /// Nothing was sent, and the connection goes on.
+    NotSent(ContinuousUpdatesError),
     Connection(ConnectError),
 }
 
@@ -150,7 +159,36 @@ where
             .map_err(RequestDesktopSizeError::Connection)
     }
 
-    /// Waits for the session's next event, reading from the server and answering it as needed.
+    /// Lets the server send updates of `area` without being asked for each, as
+    /// [`ClientSession::enable_continuous_updates`] does. Call it again with the new area after
+    /// [`Event::DesktopResized`].
+    pub async fn enable_continuous_updates(
+        &mut self,
+        area: Rect,
+    ) -> Result<(), SetContinuousUpdatesError> {
+        self.session
+            .enable_continuous_updates(area)
+            .map_err(SetContinuousUpdatesError::NotSent)?;
+        flush(&mut self.stream, &mut self.session)
+            .await
+            .map_err(SetContinuousUpdatesError::Connection)
+    }
+
+    /// Goes back to updates that are asked for one by one, as
+    /// [`ClientSession::disable_continuous_updates`] does. Updates may still come until
+    /// [`Event::ContinuousUpdatesEnded`].
+    pub async fn disable_continuous_updates(&mut self) -> Result<(), SetContinuousUpdatesError> {
+        self.session
+            .disable_continuous_updates()
+            .map_err(SetContinuousUpdatesError::NotSent)?;
+        flush(&mut self.stream, &mut self.session)
+            .await
+            .map_err(SetContinuousUpdatesError::Connection)
+    }
+
+    /// Waits for the session's next event, reading from the server and answering it as needed. A
+    /// server's fence is answered by the first call after the one that gave the last event before
+    /// it, so a host that is slow to call again slows the server down.
     /// Cancel-safe: a cancelled call loses no bytes and no events, and the next call on the
     /// connection first sends what is left of an answer cut short.
     pub async fn next_event(&mut self) -> Result<Event, ConnectError> {
@@ -269,6 +307,24 @@ impl std::fmt::Display for RequestDesktopSizeError {
 }
 
 impl std::error::Error for RequestDesktopSizeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotSent(e) => e.source(),
+            Self::Connection(e) => e.source(),
+        }
+    }
+}
+
+impl std::fmt::Display for SetContinuousUpdatesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) => e.fmt(f),
+            Self::Connection(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SetContinuousUpdatesError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotSent(e) => e.source(),

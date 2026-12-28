@@ -66,16 +66,25 @@ async fn next_matching<S: AsyncRead + AsyncWrite + Unpin>(
     connection: &mut Connection<S>,
     wanted: impl Fn(&Event) -> bool,
 ) -> Event {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    matching_within(Duration::from_secs(10), connection, wanted)
+        .await
+        .expect("event did not arrive in time")
+}
+
+async fn matching_within<S: AsyncRead + AsyncWrite + Unpin>(
+    limit: Duration,
+    connection: &mut Connection<S>,
+    wanted: impl Fn(&Event) -> bool,
+) -> Option<Event> {
+    let matching = async {
         loop {
             let event = connection.next_event().await.unwrap();
             if wanted(&event) {
                 return event;
             }
         }
-    })
-    .await
-    .expect("event did not arrive in time")
+    };
+    tokio::time::timeout(limit, matching).await.ok()
 }
 
 #[tokio::test]
@@ -439,22 +448,32 @@ async fn ask_for_size(
     }
 }
 
+/// Runs `test` and then `clean_up`, also where `test` panicked.
+async fn then_clean_up(
+    test: impl Future<Output = ()> + Send + 'static,
+    clean_up: impl Future<Output = ()>,
+) {
+    let outcome = tokio::spawn(test).await;
+    clean_up.await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
 /// Runs `test` and then gives the server the size it had before, also where `test` panicked.
 async fn with_the_size_put_back(test: impl Future<Output = ()> + Send + 'static) {
     let before = connect_to_tigervnc().await.desktop().clone();
 
-    let outcome = tokio::spawn(test).await;
-
-    let mut connection = connect_to_tigervnc_with(desktop_size_config()).await;
-    let after = connection.desktop().clone();
-    if (after.width, after.height) != (before.width, before.height) {
-        wait_until_it_takes_a_size(&mut connection).await;
-        let (_, answer) = ask_for_size(&mut connection, before.width, before.height).await;
-        assert_eq!(answer, DesktopSizeAnswer::Done, "the size was not put back");
-    }
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
+    then_clean_up(test, async {
+        let mut connection = connect_to_tigervnc_with(desktop_size_config()).await;
+        let after = connection.desktop().clone();
+        if (after.width, after.height) != (before.width, before.height) {
+            wait_until_it_takes_a_size(&mut connection).await;
+            let (_, answer) = ask_for_size(&mut connection, before.width, before.height).await;
+            assert_eq!(answer, DesktopSizeAnswer::Done, "the size was not put back");
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -502,6 +521,62 @@ async fn is_told_that_tigervnc_prohibits_a_size() {
         assert_eq!(answer, DesktopSizeAnswer::Prohibited);
         let after = connect_to_tigervnc().await.desktop().clone();
         assert_eq!((after.width, after.height), (before.width, before.height));
+    })
+    .await;
+}
+
+/// Runs `test` with a 40x40 window in the container's top left corner, which `move_window` moves, and
+/// then closes the window, also where `test` panicked.
+async fn with_a_window(test: impl Future<Output = ()> + Send + 'static) {
+    exec_in_container(
+        "(timeout 60 xlogo -geometry 40x40+8+8 >/dev/null 2>&1 &); \
+         timeout 10 xdotool search --sync --onlyvisible --class xlogo",
+    );
+
+    then_clean_up(test, async {
+        exec_in_container(
+            "xdotool search --class xlogo windowkill; \
+             for i in $(seq 50); do xdotool search --class xlogo || exit 0; sleep 0.1; done; exit 1",
+        );
+    })
+    .await;
+}
+
+fn move_window(x: u16) {
+    exec_in_container(&format!(
+        "xdotool search --onlyvisible --class xlogo windowmove {x} 8"
+    ));
+}
+
+async fn no_update_comes(connection: &mut Connection<TcpStream>) {
+    let limit = Duration::from_secs(1);
+    let update = matching_within(limit, connection, |e| *e == Event::UpdateComplete).await;
+    assert_eq!(update, None, "an update nobody asked for");
+}
+
+#[tokio::test]
+#[ignore = "needs TigerVNC; set JUSTVNC_TIGERVNC_ADDR and JUSTVNC_TIGERVNC_EXEC"]
+async fn receives_updates_from_tigervnc_without_asking_while_they_are_continuous() {
+    with_a_window(async {
+        let mut connection = connect_to_tigervnc().await;
+        let area = whole_screen(connection.desktop().width, connection.desktop().height);
+        next_matching(&mut connection, |e| *e == Event::ServerHasContinuousUpdates).await;
+        full_frame(&mut connection).await;
+        move_window(60);
+        no_update_comes(&mut connection).await;
+
+        connection.enable_continuous_updates(area).await.unwrap();
+        for x in [120, 180, 240] {
+            move_window(x);
+            next_matching(&mut connection, |e| *e == Event::UpdateComplete).await;
+        }
+
+        connection.disable_continuous_updates().await.unwrap();
+        next_matching(&mut connection, |e| *e == Event::ContinuousUpdatesEnded).await;
+        move_window(300);
+        no_update_comes(&mut connection).await;
+        connection.request_update(true, area).await.unwrap();
+        next_matching(&mut connection, |e| *e == Event::UpdateComplete).await;
     })
     .await;
 }

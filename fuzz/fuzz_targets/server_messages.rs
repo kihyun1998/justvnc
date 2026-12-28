@@ -2,7 +2,8 @@
 //!
 //! Input: PIXEL_FORMAT (16 bytes), framebuffer width and height (U16 each), a flags byte (bit 0:
 //! LastRect offered; bit 1: Extended Clipboard offered; bit 2: Cursor and Cursor With Alpha
-//! offered; bit 3: ExtendedDesktopSize offered), then the message stream.
+//! offered; bit 3: ExtendedDesktopSize offered; bit 4: Fence offered; bit 5: ContinuousUpdates
+//! offered), then the message stream.
 #![no_main]
 
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
@@ -27,6 +28,12 @@ fn reader(head: &[u8; HEAD]) -> ServerMessageReader {
     }
     if head[20] & 8 != 0 {
         reader = reader.with_extended_desktop_size();
+    }
+    if head[20] & 16 != 0 {
+        reader = reader.with_fence();
+    }
+    if head[20] & 32 != 0 {
+        reader = reader.with_continuous_updates();
     }
     reader
 }

@@ -1,10 +1,13 @@
 //! RFB client role.
 
 mod clipboard;
+mod continuous_updates;
 mod desktop_size;
+mod fence;
 mod framebuffer;
 mod session;
 
+pub use continuous_updates::ContinuousUpdatesError;
 pub use desktop_size::{DesktopSizeAnswer, DesktopSizeError};
 pub use framebuffer::Framebuffer;
 pub use justvnc_decode::DecodeError;

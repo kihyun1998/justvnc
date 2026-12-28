@@ -11,12 +11,16 @@ use justvnc_proto::{
 };
 
 use crate::clipboard::Clipboard;
+use crate::continuous_updates::{ContinuousUpdates, ContinuousUpdatesError};
 use crate::desktop_size::{DesktopSize, DesktopSizeAnswer, DesktopSizeError};
+use crate::fence::Fences;
 
-const PSEUDO_ENCODINGS: [i32; 3] = [
+const PSEUDO_ENCODINGS: [i32; 5] = [
     encoding::DESKTOP_SIZE,
     encoding::LAST_RECT,
     encoding::EXTENDED_CLIPBOARD,
+    encoding::FENCE,
+    encoding::CONTINUOUS_UPDATES,
 ];
 
 const CURSOR_ENCODINGS: [i32; 2] = [encoding::CURSOR_WITH_ALPHA, encoding::CURSOR];
@@ -179,6 +183,14 @@ pub enum Event {
     /// requests. Where it changed the size, [`Event::DesktopResized`] comes first. A server may
     /// never answer.
     DesktopSizeAnswered(DesktopSizeAnswer),
+    /// The server has continuous updates: from now on
+    /// [`ClientSession::enable_continuous_updates`] does not fail. Comes at most once, and turns
+    /// nothing on.
+    ServerHasContinuousUpdates,
+    /// The server has stopped sending updates that were not asked for, usually because
+    /// [`ClientSession::disable_continuous_updates`] told it to. What was on its way has been
+    /// reported. From now on updates come only for [`ClientSession::request_update`].
+    ContinuousUpdatesEnded,
     /// The cursor to draw at the host's own mouse position from now on, or `None` to draw none.
     /// `None` is not an error: often the server draws the pointer into the framebuffer itself for
     /// now. A server without this feature never sends the event and always draws the pointer
@@ -254,6 +266,8 @@ pub struct ClientSession {
     encodings: Vec<i32>,
     clipboard: Clipboard,
     desktop_size: DesktopSize,
+    continuous_updates: ContinuousUpdates,
+    fences: Fences,
     events: VecDeque<Event>,
     transmit: VecDeque<u8>,
     unsent: VecDeque<u8>,
@@ -308,6 +322,8 @@ impl ClientSession {
             encodings,
             clipboard: Clipboard::default(),
             desktop_size: DesktopSize::default(),
+            continuous_updates: ContinuousUpdates::default(),
+            fences: Fences::default(),
             events: VecDeque::new(),
             transmit: VecDeque::new(),
             unsent: VecDeque::new(),
@@ -425,6 +441,35 @@ impl ClientSession {
             .request(width, height, &self.limits, &mut self.transmit)
     }
 
+    /// Lets the server send updates of `area` as the screen changes, without being asked for each.
+    /// With a long round trip that brings many more of them. Called again, it replaces the area.
+    /// Fails, sending nothing, where the server has not said that it has continuous updates
+    /// ([`Event::ServerHasContinuousUpdates`]).
+    ///
+    /// While they are on, the server ignores incremental requests and still answers full ones.
+    /// The area stays as it is when the desktop changes its size: after
+    /// [`Event::DesktopResized`], call this again with the new one. A host that takes its events
+    /// slowly gets fewer updates instead of a growing backlog, because the session answers the
+    /// server's fences only as the host takes them.
+    pub fn enable_continuous_updates(&mut self, area: Rect) -> Result<(), ContinuousUpdatesError> {
+        self.continuous_updates
+            .switch(true, area, &mut self.transmit)
+    }
+
+    /// Goes back to updates that are asked for one by one. Updates may still come until
+    /// [`Event::ContinuousUpdatesEnded`]; from then on ask with [`ClientSession::request_update`].
+    /// Fails, sending nothing, where [`ClientSession::enable_continuous_updates`] does.
+    pub fn disable_continuous_updates(&mut self) -> Result<(), ContinuousUpdatesError> {
+        let nothing = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        self.continuous_updates
+            .switch(false, nothing, &mut self.transmit)
+    }
+
     /// The pixel format rectangles arrive in, once the handshake has completed.
     pub fn pixel_format(&self) -> Option<PixelFormat> {
         match &self.phase {
@@ -453,9 +498,13 @@ impl ClientSession {
         &mut self.unsent
     }
 
-    /// Next event for the host, if any.
+    /// Next event for the host, if any. Taking one can give [`ClientSession::poll_transmit`] more to
+    /// send, the answer to a server's fence that came after it, so send what there is before waiting
+    /// for the server again.
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+        let event = self.events.pop_front()?;
+        self.fences.event_taken(&mut self.transmit);
+        Some(event)
     }
 
     fn process(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -501,7 +550,9 @@ impl ClientSession {
         self.transmit.extend(given_during_login);
         let mut reader = ServerMessageReader::new(&format, init.width, init.height, self.limits)
             .with_last_rect()
-            .with_extended_clipboard();
+            .with_extended_clipboard()
+            .with_fence()
+            .with_continuous_updates();
         if self.encodings.contains(&encoding::CURSOR) {
             reader = reader.with_cursor();
         }
@@ -584,9 +635,10 @@ impl ClientSession {
                 Framed::CutText(text) => self.clipboard.receive_latin1(&text),
                 Framed::ExtendedCutText(message) => {
                     let max = self.limits.max_cut_text_length;
+                    let transmit = self.fences.transmit_after(&mut self.transmit);
                     let event = self
                         .clipboard
-                        .receive(&message, max, &mut self.transmit)
+                        .receive(&message, max, transmit)
                         .map_err(Error::Decode)?;
                     let Some(event) = event else { continue };
                     event
@@ -597,6 +649,12 @@ impl ClientSession {
                         continue;
                     };
                     event
+                }
+                Framed::EndOfContinuousUpdates => self.continuous_updates.receive_end(),
+                Framed::Fence { flags, payload } => {
+                    self.fences
+                        .receive(flags, &payload, self.events.len(), &mut self.transmit);
+                    continue;
                 }
             };
             self.events.push_back(event);

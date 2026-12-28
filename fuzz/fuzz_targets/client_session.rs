@@ -3,13 +3,14 @@
 //! Input: a flags byte, a chunk size (0: all at once), then the server's bytes. Flags: bit 0, a
 //! password is set; bit 1, no JPEG quality is asked for; bits 2 and 3, the pixel format asked for
 //! (the server's own, 16-bit, 8-bit, or 32-bit big-endian); bit 4, the host sends clipboard text
-//! after each chunk; bit 5, the host turns desktop size requests on and makes one after each chunk.
+//! after each chunk; bit 5, the host turns desktop size requests on and makes one after each chunk;
+//! bit 6, the host turns continuous updates on after each chunk.
 //!
 //! None of the host's text may be sent before the session reports that it is connected.
 #![no_main]
 
 use justvnc_client::{ClientConfig, ClientSession, Event};
-use justvnc_proto::{Password, PixelFormat};
+use justvnc_proto::{Password, PixelFormat, Rect};
 use libfuzzer_sys::fuzz_target;
 
 fn true_colour(bits_per_pixel: u8, big_endian: bool, max: [u16; 3], shift: [u8; 3]) -> PixelFormat {
@@ -61,6 +62,14 @@ fuzz_target!(|data: &[u8]| {
         }
         if flags & 32 != 0 {
             let _ = session.request_desktop_size(640, 480);
+        }
+        if flags & 64 != 0 {
+            let _ = session.enable_continuous_updates(Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            });
         }
         while let Some(sent) = session.poll_transmit() {
             assert!(

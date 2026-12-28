@@ -105,19 +105,22 @@ impl<R: Read> Replay<R> {
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => Event::CutText(text.to_string()),
                 Framed::Cursor { .. } => {
-                    return Err(ReplayError::Message(MessageError::Malformed(
-                        "a Recording holds no cursor shapes",
-                    )));
+                    return Err(not_recorded("a Recording holds no cursor shapes"));
                 }
                 Framed::ExtendedDesktopSize { .. } | Framed::DesktopSizeNotSet { .. } => {
-                    return Err(ReplayError::Message(MessageError::Malformed(
+                    return Err(not_recorded(
                         "a Recording holds no ExtendedDesktopSize rectangles",
-                    )));
+                    ));
                 }
                 Framed::ExtendedCutText(_) | Framed::OversizedExtendedCutText { .. } => {
-                    return Err(ReplayError::Message(MessageError::Malformed(
+                    return Err(not_recorded(
                         "a Recording holds no Extended Clipboard messages",
-                    )));
+                    ));
+                }
+                Framed::EndOfContinuousUpdates | Framed::Fence { .. } => {
+                    return Err(not_recorded(
+                        "a Recording holds no ContinuousUpdates or Fence messages",
+                    ));
                 }
             });
         }
@@ -170,6 +173,10 @@ impl<R: Read> Iterator for Replay<R> {
         self.failed = step.is_err();
         Some(step)
     }
+}
+
+fn not_recorded(what: &'static str) -> ReplayError {
+    ReplayError::Message(MessageError::Malformed(what))
 }
 
 /// An entry holds exactly one message.

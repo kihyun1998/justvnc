@@ -8,13 +8,13 @@ Right after ServerInit, before the host can ask for anything: SetPixelFormat, wh
 
 SetEncodings names, in this order:
 
-1. DesktopSize, LastRect and Extended Clipboard, always. The session handles all three by itself, so they are not a choice, and a desktop resize is reported whatever was chosen.
+1. DesktopSize, LastRect, Extended Clipboard, Fence and ContinuousUpdates, always. The session handles all five by itself, so they are not a choice, and a desktop resize is reported whatever was chosen. Offering the last two starts nothing (see "Continuous updates").
 2. ExtendedDesktopSize, when `ClientConfig::desktop_size_requests` is on, which it is not by default (see "Asking for a desktop size").
 3. Cursor With Alpha and Cursor, when `ClientConfig::cursor` is on, which it is by default (see "The cursor").
 4. `ClientConfig::encodings`, in the host's order. The default is CopyRect, Tight, ZRLE, Raw. An empty list is allowed; the server then answers in Raw.
 5. One JPEG quality level, with the `jpeg` feature, when `ClientConfig::jpeg_quality` is set and the list holds Tight. The level belongs to Tight, so it is not sent without it.
 
-From then on the session also answers the server's Extended Clipboard messages without the host asking (see `input-and-clipboard.md`).
+From then on the session also answers the server's Extended Clipboard messages (see `input-and-clipboard.md`) and its fences (see "Continuous updates") without the host asking.
 
 An encoding the session learns to decode later needs a value in `Encoding` and a place in the default list, or no server will send it by default.
 
@@ -90,6 +90,38 @@ The example Viewer asks once its window has kept one size for 0.5 s, TigerVNC Vi
 
 Not run: QEMU and UltraVNC. QEMU's source (`ui/vnc.c`) answers "forwarded" (4), or 3 where the guest's display cannot be told of a size. UltraVNC's is described above.
 
+## Continuous updates
+
+A host that asks for each update gets at most one per round trip, whatever the bandwidth. With rfbproto's ContinuousUpdates (-313) the server sends updates as the screen changes, and paces itself with Fence (-312): it sends a fence, and the time until the answer tells it how far behind the client is. What the session knows of the first is in `justvnc-client`'s `continuous_updates.rs`, and the answers that wait are in `fence.rs`.
+
+Updates per second from TigerVNC 1.13.1 in the interop container, 1024x768, Raw only, through a relay that adds delay and does not limit the rate, 5 s a case, one run each (#47, a Python client):
+
+| | 0 ms round trip | 100 ms | 200 ms |
+|---|---|---|---|
+| a 48x48 window moving, next update asked for at the end of each | 62.5 | 9.3 | 4.8 |
+| the same, asked for at the start of each | 62.5 | 9.2 | 4.6 |
+| the same, continuous updates | 62.5 | 62.5 | 57.8 |
+| an 800x600 window moving, asked for at the end | 43.3 | 8.1 | 4.1 |
+| the same, continuous updates | 37.5 | 13.1 | 5.8 |
+
+The Tokio driver, measured the same way through a relay of its own, went from 6.0 to 63.2 updates per second at 100 ms for the small window, and from 6.0 to 12.8 for the large one. That relay held even the 0 ms case to 15.8 when each update was asked for, so its figures compare only with each other.
+
+- **The host turns them on** (maintainer's call, #47), since only it knows the area and whether it wants every change. The server's first EndOfContinuousUpdates says that it has the extension (`Event::ServerHasContinuousUpdates`); rfbproto forbids EnableContinuousUpdates before that, so the session refuses to send it. Each later one is their end (`Event::ContinuousUpdatesEnded`). A host that never turns them on goes on asking for each update.
+- **The area is the host's**, so the session does not follow a desktop resize. The host turns them on again for the new area; rfbproto has the new one replace the old.
+- **While they are on, a server ignores incremental requests** and answers full ones (rfbproto). After their end nothing comes until the host asks.
+- **A fence is answered once the host has taken every event reported before it** (maintainer's call, #47). That slows the server when the host falls behind. With an 800x600 window moving and the client stalled for 4 s, TigerVNC sent 196 updates (369 MB) where fences were answered at once, 3 (5.9 MB) where the answers were held, and 4 (8.6 MB) where the client stopped reading. A session fed for 4 s without an event being taken got 4 (7.9 MB). The cost: a slow host looks to the server like a slow link, and gets less. This holds without continuous updates too, because TigerVNC sends fences to every client that offers them.
+- **The answer is made when the last event before the fence is taken**, not when the host asks for one more, so with no event left no answer waits. The Tokio driver flushes before it takes an event and reads only when there is none, so it never reads with an answer unsent, which would leave a server that waits for the answer and a client that waits for the server.
+- **What the session answers by itself after a fence with BlockAfter goes out after the fence's answer.** The session reads ahead of the host, and a clipboard answer would otherwise overtake it, which BlockAfter forbids. After any other fence the clipboard answer goes out at once, which rfbproto allows. Held back, an answer with the host's old text could follow the notice of a newer text the host gave meanwhile, and TigerVNC would then paste the old one (read in `SConnection.cxx`, not run). That can still happen after a fence with BlockAfter, which TigerVNC does not send: its fences have Request, with or without BlockBefore (`VNCSConnectionST.cxx`). The host's own messages are never held, or a Ctrl+V sent right after a text would overtake it.
+- **The answer keeps the payload, and BlockBefore and BlockAfter of the flags**, which this order satisfies. The rest are cleared, as rfbproto asks for flags a client does not support. SyncNext among them: the session does not make the message after a fence atomic. A fence without Request answers one of the client's, which it never sends, and is ignored.
+- **Waiting answers are bounded by what the host feeds the session** without taking events, as the events are: a fence of 9 bytes or more gives an answer as long as itself. The Tokio driver reads at most 64 KiB, and not again before every event is taken and every answer written.
+- **Framing accepts the two messages only where they were offered** (`ServerMessageReader::with_fence` and `with_continuous_updates`), as with LastRect and the cursor. The Proxy takes both pseudo-encodings out of the Viewer's SetEncodings, so neither it nor a Recording sees them, and a session through a Proxy asks for each update.
+
+Who has it, read in their source on 2026-12-28: TigerVNC (`79a35c5`), which refuses ContinuousUpdates to a client without Fence, and neatvnc (`851a569`), used by wayvnc. Not found in QEMU (`90f5102`), libvncserver (`583c971`) and x11vnc (`e2b726a`). Not checked: RealVNC, UltraVNC, TightVNC and macOS Screen Sharing. TigerVNC's viewer and noVNC turn it on when the server announces it.
+
+Asking for the next update when one starts, as TigerVNC's viewer does (`framebufferUpdateStart` in `CConnection.cxx`), gained nothing above, where the rate was not limited. On a slow link it could save the transfer time: not measured.
+
+The example Viewer turns continuous updates on where the server has them, again after a resize, and asks for each update elsewhere.
+
 ## Untrusted sizes
 
 Everything is checked before the bytes it announces are waited for:
@@ -97,6 +129,7 @@ Everything is checked before the bytes it announces are waited for:
 - the framebuffer size from ServerInit, DesktopSize and ExtendedDesktopSize, against `max_framebuffer_width` / `max_framebuffer_height`. The default of 8192 is vnc-rs's limit too.
 - the rectangle count, against `max_rectangles_per_update`. The default of 16384 is **not measured**: no real server's rectangle counts have been recorded. Revisit it once Hextile- or tile-based servers are recorded.
 - every Raw and ZRLE rectangle, and both sides of every CopyRect, lies inside the current framebuffer.
+- a fence's payload, against rfbproto's 64 bytes.
 - a cursor's width and height, against `max_cursor_side`. The default of 256 is TigerVNC's `maxCursorSize`. Without it a 65535x65535 cursor would make the reader wait for 17 GB.
 - the ZRLE length, against `max_compressed_length` (default 64 MiB, vnc-rs's figure).
 - what one ZRLE rectangle inflates to. Inflating stops with `Corrupt` past the most a valid rectangle can need: every tile a 127-colour palette, and then every pixel either a raw CPIXEL or a one-pixel run (one CPIXEL and one length byte). A few compressed bytes can otherwise inflate to gigabytes. A run that goes past its tile, or a palette index outside the palette, is also `Corrupt`. Without this check, a single 65535x65535 rectangle would make the reader wait for 17 GB.

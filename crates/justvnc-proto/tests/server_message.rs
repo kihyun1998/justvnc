@@ -185,6 +185,79 @@ fn frames_extended_desktop_size_only_when_it_was_offered() {
 }
 
 #[test]
+fn frames_the_end_of_continuous_updates_only_when_it_was_offered() {
+    let bytes = [150, 2];
+    let mut with =
+        ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_continuous_updates();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_fence();
+
+    assert_eq!(
+        with.next(&bytes),
+        Ok(Some((Framed::EndOfContinuousUpdates, 1)))
+    );
+    assert_eq!(
+        without.next(&bytes),
+        Err(MessageError::UnsupportedMessage { message_type: 150 })
+    );
+}
+
+/// ServerFence as rfbproto lays it out: type 248, 3 bytes of padding, the flags, the payload's
+/// length and the payload.
+fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u8;
+    [
+        &[248, 0xaa, 0xbb, 0xcc][..],
+        &flags.to_be_bytes(),
+        &[length],
+        payload,
+    ]
+    .concat()
+}
+
+#[test]
+fn frames_a_fence_only_when_it_was_offered() {
+    let bytes = fence(0x8000_0005, &[0x11, 0x22]);
+    let mut with = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_fence();
+    let mut without =
+        ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_continuous_updates();
+
+    for end in 0..bytes.len() {
+        assert_eq!(with.next(&bytes[..end]), Ok(None), "cut at {end}");
+    }
+    let framed = Framed::Fence {
+        flags: 0x8000_0005,
+        payload: vec![0x11, 0x22],
+    };
+    assert_eq!(
+        with.next(&[&bytes[..], &[2]].concat()),
+        Ok(Some((framed, 11)))
+    );
+    assert_eq!(
+        without.next(&bytes),
+        Err(MessageError::UnsupportedMessage { message_type: 248 })
+    );
+}
+
+#[test]
+fn refuses_a_fence_payload_over_64_bytes_before_it_arrives() {
+    let mut reader = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_fence();
+
+    let longest = Framed::Fence {
+        flags: 0,
+        payload: vec![7; 64],
+    };
+    assert_eq!(reader.next(&fence(0, &[7; 64])), Ok(Some((longest, 73))));
+    assert_eq!(
+        reader.next(&fence(0, &[7; 65])[..9]),
+        Err(MessageError::LimitExceeded {
+            field: "fence-length",
+            length: 65,
+            max: 64
+        })
+    );
+}
+
+#[test]
 fn encodes_bell_and_server_cut_text_as_they_are_framed() {
     let text = justvnc_proto::CutText::from_latin1(b"caf\xe9".to_vec());
     let mut bytes = justvnc_proto::server_message::bell().to_vec();

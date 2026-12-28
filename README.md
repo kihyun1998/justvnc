@@ -23,7 +23,7 @@ Nothing is on by default. Turn on the roles you use:
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape and requests for another desktop size in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size and continuous updates in the client role.
 
 ## Client
 
@@ -58,6 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 The server's cursor comes as `Event::Cursor`, an RGBA image to draw at the user's own mouse position, so that the pointer does not wait for the network. The server then leaves the pointer out of the screen: a program that does not draw the cursor sets `cursor: false`.
 
 With `desktop_size_requests: true` a program can ask the server for another desktop size, such as its window's. `Event::ServerTakesDesktopSize` says that the server knows the request, `request_desktop_size(width, height)` makes it, and `Event::DesktopSizeAnswered` says what came of it, though a server may never answer. It is off by default because servers then answer a full update request with the size, and TigerVNC with no pixels until the next incremental request.
+
+A program that asks for each update gets at most one per round trip. Where the server has continuous updates (TigerVNC and wayvnc do), `Event::ServerHasContinuousUpdates` says so, and after `enable_continuous_updates(area)` the server sends updates as the screen changes, without being asked. Call it again with the new area after `Event::DesktopResized`. `disable_continuous_updates()` ends them, and after `Event::ContinuousUpdatesEnded` the program asks for each update again. A program that takes its events slowly gets fewer updates, not a growing backlog.
 
 ### Encryption
 

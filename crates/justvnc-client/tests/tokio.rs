@@ -1,10 +1,17 @@
 //! The client role's tokio adapter over an in-memory stream.
 #![cfg(feature = "tokio")]
 
+mod common;
+
 use std::time::Duration;
 
-use justvnc_client::tokio::{Connection, RequestDesktopSizeError, SendCutTextError, connect};
-use justvnc_client::{ClientConfig, CutTextError, DesktopSizeError, Event};
+use common::in_time;
+use justvnc_client::tokio::{
+    Connection, RequestDesktopSizeError, SendCutTextError, SetContinuousUpdatesError, connect,
+};
+use justvnc_client::{
+    ClientConfig, ContinuousUpdatesError, CutTextError, DesktopSizeError, Event, Rect,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const TIGERVNC: &[u8] = include_bytes!("fixtures/tigervnc-3.8-none.server.bin");
@@ -167,4 +174,119 @@ async fn a_desktop_size_is_sent_once_the_server_takes_one() {
             0, 0, 0, 0
         ]
     );
+}
+
+/// rfbproto ServerFence with Request and BlockBefore set and an 8-byte payload, and its answer.
+const SERVER_FENCE: [u8; 17] = [248, 0, 0, 0, 0x80, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+const CLIENT_FENCE: [u8; 17] = [248, 0, 0, 0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+const BELL: [u8; 1] = [2];
+
+#[tokio::test]
+async fn waiting_for_the_next_event_sends_a_fences_answer() {
+    let (mut connection, mut server) = connected(1024).await;
+    let server = async {
+        for _ in 0..2 {
+            // Nothing more comes until the answer is there.
+            server.write_all(&BELL).await.unwrap();
+            server.write_all(&SERVER_FENCE).await.unwrap();
+            assert_eq!(read(&mut server).await, CLIENT_FENCE);
+        }
+        server.write_all(&SERVER_FENCE).await.unwrap();
+        assert_eq!(read(&mut server).await, CLIENT_FENCE);
+        server.write_all(&BELL).await.unwrap();
+    };
+    let host = async {
+        for _ in 0..3 {
+            assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+        }
+    };
+
+    tokio::join!(server, host);
+}
+
+#[tokio::test]
+async fn a_fence_waits_until_the_host_waits_for_the_event_after_it() {
+    let (mut connection, mut server) = connected(1024).await;
+    server
+        .write_all(&[&BELL[..], &BELL, &SERVER_FENCE].concat())
+        .await
+        .unwrap();
+
+    let mut unanswered = [0; 1];
+    for _ in 0..2 {
+        assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+        let early = tokio::time::timeout(Duration::from_millis(50), server.read(&mut unanswered));
+        assert!(early.await.is_err(), "answered early: {unanswered:?}");
+    }
+
+    let waiting = tokio::time::timeout(Duration::from_millis(50), connection.next_event());
+    assert!(waiting.await.is_err(), "an event nobody sent");
+    assert_eq!(read(&mut server).await, CLIENT_FENCE);
+}
+
+#[tokio::test]
+async fn a_cancelled_wait_loses_no_byte_of_a_fences_answer() {
+    let (mut connection, mut server) = connected(IN_FLIGHT).await;
+    let send = async {
+        server
+            .write_all(&[&BELL[..], &SERVER_FENCE].concat())
+            .await
+            .unwrap();
+    };
+    let take = async {
+        assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+        // More of the fence than fits in the stream at once may still be on its way.
+        let cut = tokio::time::timeout(Duration::from_millis(50), connection.next_event());
+        assert!(cut.await.is_err(), "the answer was not cut short");
+    };
+    tokio::join!(send, take);
+
+    let answered = async {
+        assert_eq!(read(&mut server).await, CLIENT_FENCE);
+        server.write_all(&BELL).await.unwrap();
+    };
+    let (event, ()) = tokio::join!(in_time(connection.next_event()), answered);
+
+    assert_eq!(event.unwrap(), Event::Bell);
+}
+
+#[tokio::test]
+async fn continuous_updates_are_switched_once_the_server_has_them() {
+    let (mut connection, mut server) = connected(1024).await;
+    let area = Rect {
+        x: 1,
+        y: 2,
+        width: 300,
+        height: 400,
+    };
+
+    for refused in [
+        connection.enable_continuous_updates(area).await,
+        connection.disable_continuous_updates().await,
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(SetContinuousUpdatesError::NotSent(
+                    ContinuousUpdatesError::Unsupported
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+    // EndOfContinuousUpdates.
+    server.write_all(&[150]).await.unwrap();
+    assert_eq!(
+        in_time(connection.next_event()).await.unwrap(),
+        Event::ServerHasContinuousUpdates
+    );
+
+    connection.enable_continuous_updates(area).await.unwrap();
+    // Nothing was sent for the refused calls, so these are the first bytes.
+    assert_eq!(
+        read(&mut server).await,
+        [150, 1, 0, 1, 0, 2, 0x01, 0x2c, 0x01, 0x90]
+    );
+    connection.disable_continuous_updates().await.unwrap();
+    assert_eq!(read(&mut server).await, [150, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }

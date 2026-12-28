@@ -2,7 +2,7 @@
 //! and encoded for it.
 
 use crate::extended_clipboard::ExtendedCutText;
-use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen, encoding, tight};
+use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen, encoding, fence, tight};
 
 /// One framed piece of the server's message stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,11 @@ pub enum Framed {
     /// next `left` bytes of the stream are the rest of it, for the caller to drop as they come
     /// before it frames anything else.
     OversizedExtendedCutText { flags: u32, left: u32 },
+    /// EndOfContinuousUpdates: the server has the extension, or has stopped sending updates that were
+    /// not asked for.
+    EndOfContinuousUpdates,
+    /// ServerFence, with its flags as they came ([`fence`]).
+    Fence { flags: u32, payload: Vec<u8> },
 }
 
 /// Frames the server's messages after ServerInit, one piece at a time.
@@ -65,6 +70,8 @@ pub struct ServerMessageReader {
     extended_clipboard: bool,
     cursor: bool,
     extended_desktop_size: bool,
+    continuous_updates: bool,
+    fence: bool,
     rectangles: Rectangles,
     /// Bytes per pixel and per TPIXEL, and LastRect, to take from the next message on.
     next_format: Option<(usize, usize)>,
@@ -85,10 +92,13 @@ enum Rectangles {
 const FRAMEBUFFER_UPDATE: u8 = 0;
 const BELL: u8 = 2;
 const SERVER_CUT_TEXT: u8 = 3;
+const END_OF_CONTINUOUS_UPDATES: u8 = 150;
+const SERVER_FENCE: u8 = 248;
 
 const UPDATE_HEADER: usize = 4;
 const RECT_HEADER: usize = 12;
 const CUT_TEXT_HEADER: usize = 8;
+const FENCE_HEADER: usize = 9;
 const COPY_RECT_DATA: usize = 4;
 const EXTENDED_CUT_TEXT_ALLOWANCE: u32 = 1024;
 
@@ -105,6 +115,8 @@ impl ServerMessageReader {
             extended_clipboard: false,
             cursor: false,
             extended_desktop_size: false,
+            continuous_updates: false,
+            fence: false,
             rectangles: Rectangles::None,
             next_format: None,
             next_last_rect: None,
@@ -134,6 +146,19 @@ impl ServerMessageReader {
     /// Accepts the ExtendedDesktopSize pseudo-encoding, for a client that offered it.
     pub fn with_extended_desktop_size(mut self) -> Self {
         self.extended_desktop_size = true;
+        self
+    }
+
+    /// Accepts EndOfContinuousUpdates, for a client that offered the ContinuousUpdates
+    /// pseudo-encoding.
+    pub fn with_continuous_updates(mut self) -> Self {
+        self.continuous_updates = true;
+        self
+    }
+
+    /// Accepts ServerFence, for a client that offered the Fence pseudo-encoding.
+    pub fn with_fence(mut self) -> Self {
+        self.fence = true;
         self
     }
 
@@ -200,6 +225,10 @@ impl ServerMessageReader {
             FRAMEBUFFER_UPDATE => self.read_update_header(buf),
             BELL => Ok(Some((Framed::Bell, 1))),
             SERVER_CUT_TEXT => self.read_cut_text(buf),
+            END_OF_CONTINUOUS_UPDATES if self.continuous_updates => {
+                Ok(Some((Framed::EndOfContinuousUpdates, 1)))
+            }
+            SERVER_FENCE if self.fence => read_fence(buf),
             _ => Err(MessageError::UnsupportedMessage { message_type }),
         }
     }
@@ -483,6 +512,28 @@ impl ServerMessageReader {
         };
         Ok(Some((framed, end)))
     }
+}
+
+fn read_fence(buf: &[u8]) -> Result<Option<(Framed, usize)>, MessageError> {
+    let Some(&[_, _, _, _, a, b, c, d, length]) = buf.first_chunk::<FENCE_HEADER>() else {
+        return Ok(None);
+    };
+    if usize::from(length) > fence::MAX_PAYLOAD {
+        return Err(MessageError::LimitExceeded {
+            field: "fence-length",
+            length: u32::from(length),
+            max: fence::MAX_PAYLOAD as u32,
+        });
+    }
+    let end = FENCE_HEADER + usize::from(length);
+    let Some(payload) = buf.get(FENCE_HEADER..end) else {
+        return Ok(None);
+    };
+    let framed = Framed::Fence {
+        flags: u32::from_be_bytes([a, b, c, d]),
+        payload: payload.to_vec(),
+    };
+    Ok(Some((framed, end)))
 }
 
 /// The header of a FramebufferUpdate holding `count` rectangles.

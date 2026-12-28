@@ -9,8 +9,10 @@
 
 use std::error::Error;
 
-use justvnc::client::tokio::{ConnectError, RequestDesktopSizeError, SendCutTextError};
-use justvnc::client::{CutTextError, DesktopSizeError};
+use justvnc::client::tokio::{
+    ConnectError, RequestDesktopSizeError, SendCutTextError, SetContinuousUpdatesError,
+};
+use justvnc::client::{ContinuousUpdatesError, CutTextError, DesktopSizeError};
 use justvnc::decode::DecodeError;
 use justvnc::proto::{CutText, HandshakeError, MessageError, PixelFormat, ProtocolVersion, Rect};
 use justvnc::proxy::tokio::ProxyError;
@@ -31,6 +33,8 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<SendCutTextError>();
     is_error::<DesktopSizeError>();
     is_error::<RequestDesktopSizeError>();
+    is_error::<ContinuousUpdatesError>();
+    is_error::<SetContinuousUpdatesError>();
     is_error::<justvnc::server::Error>();
     is_error::<ServeError>();
     is_error::<justvnc::proxy::Error>();
@@ -245,6 +249,10 @@ fn says_what_happened() {
             "the desktop size is above the limit of 8192x4096",
         ),
         (
+            Box::new(ContinuousUpdatesError::Unsupported),
+            "the server has not said that it has continuous updates",
+        ),
+        (
             Box::new(DecodeError::UnsupportedEncoding { encoding: 2 }),
             "no decoder for encoding 2",
         ),
@@ -337,6 +345,16 @@ fn a_wrapper_that_adds_nothing_shows_the_error_it_wraps() {
     assert_eq!(empty.to_string(), DesktopSizeError::Empty.to_string());
     assert_eq!(
         RequestDesktopSizeError::Connection(ConnectError::Closed).to_string(),
+        "the server closed the connection"
+    );
+
+    let unsupported = SetContinuousUpdatesError::NotSent(ContinuousUpdatesError::Unsupported);
+    assert_eq!(
+        unsupported.to_string(),
+        ContinuousUpdatesError::Unsupported.to_string()
+    );
+    assert_eq!(
+        SetContinuousUpdatesError::Connection(ConnectError::Closed).to_string(),
         "the server closed the connection"
     );
 
