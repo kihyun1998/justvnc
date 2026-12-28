@@ -120,7 +120,7 @@ Who has it, read in their source on 2026-12-28: TigerVNC (`79a35c5`), which refu
 
 Asking for the next update when one starts, as TigerVNC's viewer does (`framebufferUpdateStart` in `CConnection.cxx`), gained nothing above, where the rate was not limited. On a slow link it could save the transfer time: not measured.
 
-The example Viewer turns continuous updates on where the server has them, again after a resize, and asks for each update elsewhere.
+The example Viewer turns continuous updates on where the server has them, again after a resize, and asks for each update elsewhere. It keeps only the newest picture its window has not taken yet. Its connection takes events whether or not the window draws, so the fences are answered and the server is not slowed: with the window's thread stopped for 8 s at 1024x768, a queue of every picture grew the process from 12 MB to 1565 MB, and with only the newest it stayed under 16 MB.
 
 ## Untrusted sizes
 
