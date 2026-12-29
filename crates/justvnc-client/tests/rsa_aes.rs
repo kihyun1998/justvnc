@@ -8,7 +8,7 @@ use common::rsa_aes::{
     ScriptedServer, client_key, encrypts_session, key_message,
 };
 use common::{
-    INPUT, VERSION_3_8, config, drain_events, drain_transmit, give_input, receive,
+    INPUT, VERSION_3_8, bytes, config, drain_events, drain_transmit, give_input, offering, receive,
     requiring_encryption, server_init, without_set_encodings,
 };
 use justvnc_client::{
@@ -58,21 +58,8 @@ const AES_256: Answers = Answers {
     client_init: "00016d240e90f414029c28cbb16af429b2b73e",
 };
 
-fn bytes(hex: &str) -> Vec<u8> {
-    let (digits, _) = hex.as_bytes().as_chunks::<2>();
-    digits
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect()
-}
-
 fn with_password() -> ClientConfig {
     config(None, Some("justvnc-secret"))
-}
-
-fn offering(security_types: &[u8]) -> Vec<u8> {
-    let count = u8::try_from(security_types.len()).unwrap();
-    [VERSION_3_8, &[count], security_types].concat()
 }
 
 /// A session that waits for the answer about the key of a server that offers `security_type` alone.

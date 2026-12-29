@@ -88,10 +88,8 @@ fn run(flags: u8, before_answer: &[u8], rest: &[u8], size: usize) -> Outcome {
         handshake = handshake.with_server_keys();
     }
     if flags & MS_LOGON != 0 {
-        handshake = handshake.with_ms_logon(|bytes| bytes.fill(0xa5));
-    }
-    if flags & MS_LOGON_II != 0 {
-        handshake = handshake.allowing_ms_logon_ii();
+        let allow_ii = flags & MS_LOGON_II != 0;
+        handshake = handshake.with_ms_logon(|bytes| bytes.fill(0xa5), allow_ii);
     }
     let mut transmit = Vec::new();
     let mut result = Ok(None);

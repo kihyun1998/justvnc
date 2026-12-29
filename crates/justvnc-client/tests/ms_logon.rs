@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{VERSION_3_8, config, drain_transmit, receive, requiring_encryption};
+use common::{VERSION_3_8, config, drain_transmit, offering, receive, requiring_encryption};
 use justvnc_client::{ClientConfig, ClientSession, HandshakeError};
 
 const USERNAME: &str = "EXAMPLE\\jürgen";
@@ -18,11 +18,6 @@ fn allowing_ii(config: ClientConfig) -> ClientConfig {
         allow_ms_logon_ii: true,
         ..config
     }
-}
-
-fn offering(security_types: &[u8]) -> Vec<u8> {
-    let count = u8::try_from(security_types.len()).unwrap();
-    [VERSION_3_8, &[count], security_types].concat()
 }
 
 /// What UltraVNC 1.8.3.2 and later, 1.8.2.6 to 1.8.3.1, and 1.6.1.0 offer, and then a list that holds
@@ -81,7 +76,7 @@ mod with_the_feature {
     use justvnc_client::{Encoding, Event, Host};
 
     use super::*;
-    use crate::common::{drain_events, server_init, without_set_encodings};
+    use crate::common::{bytes, drain_events, server_init, without_set_encodings};
 
     /// One login of [`USERNAME`] with [`PASSWORD`]: what the server sends once its type is chosen, and
     /// the client's answer, computed by pycryptodome, cryptography and hashlib
@@ -165,14 +160,6 @@ mod with_the_feature {
     };
 
     const EXCHANGES: [Exchange; 4] = [II, II_OF_64_BITS, III, IV];
-
-    fn bytes(hex: &str) -> Vec<u8> {
-        let (digits, _) = hex.as_bytes().as_chunks::<2>();
-        digits
-            .iter()
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect()
-    }
 
     fn counting(bytes: &mut [u8]) {
         for (i, byte) in bytes.iter_mut().enumerate() {

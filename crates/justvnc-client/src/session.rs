@@ -322,7 +322,7 @@ impl ClientSession {
             getrandom::fill(bytes).expect("the system has random numbers");
         });
         #[cfg(not(feature = "ms-logon"))]
-        Self::start(config, host, |handshake| handshake)
+        Self::start(config, host)
     }
 
     /// As [`ClientSession::with_host`], with the host's own random source for MS-Logon: `random`
@@ -330,21 +330,13 @@ impl ClientSession {
     /// it has to be fit for cryptography.
     #[cfg(feature = "ms-logon")]
     pub fn with_host_and_random(config: ClientConfig, host: Host, random: fn(&mut [u8])) -> Self {
-        let allow_ii = config.allow_ms_logon_ii;
-        Self::start(config, host, |handshake| {
-            let handshake = handshake.with_ms_logon(random);
-            if allow_ii {
-                handshake.allowing_ms_logon_ii()
-            } else {
-                handshake
-            }
-        })
+        Self::start(config, host, random)
     }
 
     fn start(
         config: ClientConfig,
         host: Host,
-        with_more_logins: impl FnOnce(ClientHandshake) -> ClientHandshake,
+        #[cfg(feature = "ms-logon")] random: fn(&mut [u8]),
     ) -> Self {
         let encodings = EncodingList::new(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
@@ -361,8 +353,12 @@ impl ClientSession {
         if host.server_keys {
             handshake = handshake.with_server_keys();
         }
+        #[cfg(feature = "ms-logon")]
+        {
+            handshake = handshake.with_ms_logon(random, config.allow_ms_logon_ii);
+        }
         Self {
-            phase: Phase::Handshake(with_more_logins(handshake)),
+            phase: Phase::Handshake(handshake),
             channel: Channel::default(),
             requested_format: config.pixel_format,
             limits: config.limits,

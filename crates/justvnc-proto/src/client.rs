@@ -55,7 +55,7 @@ enum State {
     #[cfg(feature = "rsa-aes")]
     RsaAes(Box<rsa_aes::Login>),
     #[cfg(feature = "ms-logon")]
-    MsLogon(ms_logon::Login),
+    MsLogon(ms_logon::Kind),
     VncAuthChallenge,
     SecurityResult,
     ServerInit,
@@ -257,16 +257,16 @@ impl ClientHandshake {
         }
         #[cfg(feature = "ms-logon")]
         if !self.encryption_required
-            && let Some(login) = self.choose_ms_logon(offered)?
+            && let Some(kind) = self.choose_ms_logon(offered)?
         {
-            self.start_ms_logon(login);
+            self.start_ms_logon(kind);
             return Ok(Some(used));
         }
         let types: Vec<u32> = offered.iter().map(|&t| u32::from(t)).collect();
         let Some(chosen) = self.choose_unencrypted(&types)? else {
             #[cfg(feature = "ms-logon")]
-            if let Some(login) = self.choose_last_ms_logon(offered)? {
-                self.start_ms_logon(login);
+            if let Some(kind) = self.choose_last_ms_logon(offered)? {
+                self.start_ms_logon(kind);
                 return Ok(Some(used));
             }
             return Err(HandshakeError::NoSupportedSecurityType {

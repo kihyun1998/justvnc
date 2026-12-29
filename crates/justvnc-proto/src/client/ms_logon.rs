@@ -19,7 +19,7 @@ const USERNAME_LEN: usize = 256;
 const PASSWORD_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Two,
     Three,
     Four,
@@ -42,42 +42,27 @@ pub(super) struct Settings {
     allow_ii: bool,
 }
 
-pub(super) struct Login {
-    kind: Kind,
-    random: fn(&mut [u8]),
-    username: Zeroizing<Vec<u8>>,
-    password: Zeroizing<Vec<u8>>,
-}
+type Fields = [Zeroizing<Vec<u8>>; 2];
 
 impl ClientHandshake {
     /// Lets the handshake choose MS-Logon IV and III, UltraVNC's logins with a Windows account,
     /// where it has a user name and a password. `random` overwrites the bytes it is given with
     /// random ones. The client's private key comes from it, so it has to be fit for cryptography.
-    pub fn with_ms_logon(mut self, random: fn(&mut [u8])) -> Self {
-        self.ms_logon = Some(Settings {
-            random,
-            allow_ii: false,
-        });
+    ///
+    /// With `allow_ii` the handshake may choose II as well, where the server offers no other login it
+    /// can use. Anyone who can read the network traffic can work out the password from it.
+    pub fn with_ms_logon(mut self, random: fn(&mut [u8]), allow_ii: bool) -> Self {
+        self.ms_logon = Some(Settings { random, allow_ii });
         self
     }
 
-    /// Lets a handshake that has MS-Logon ([`ClientHandshake::with_ms_logon`]) choose II as well,
-    /// where the server offers no other login it can use. Anyone who can read the network traffic
-    /// can work out the password from it.
-    pub fn allowing_ms_logon_ii(mut self) -> Self {
-        if let Some(settings) = &mut self.ms_logon {
-            settings.allow_ii = true;
-        }
-        self
-    }
-
-    pub(super) fn choose_ms_logon(&self, offered: &[u8]) -> Result<Option<Login>, HandshakeError> {
+    pub(super) fn choose_ms_logon(&self, offered: &[u8]) -> Result<Option<Kind>, HandshakeError> {
         let Some(settings) = &self.ms_logon else {
             return Ok(None);
         };
         match settings.strongest(offered) {
             Some(kind) if kind != Kind::Two && self.missing_credentials().is_none() => {
-                self.ms_logon_login(kind, settings).map(Some)
+                self.fitting_credentials().map(|_| Some(kind))
             }
             _ => Ok(None),
         }
@@ -86,13 +71,13 @@ impl ClientHandshake {
     pub(super) fn choose_last_ms_logon(
         &self,
         offered: &[u8],
-    ) -> Result<Option<Login>, HandshakeError> {
+    ) -> Result<Option<Kind>, HandshakeError> {
         let Some(settings) = &self.ms_logon else {
             return Ok(None);
         };
         match (settings.strongest(offered), self.missing_credentials()) {
             (Some(_), Some(missing)) => Err(missing),
-            (Some(kind), None) => self.ms_logon_login(kind, settings).map(Some),
+            (Some(kind), None) => self.fitting_credentials().map(|_| Some(kind)),
             (None, _) if offered.contains(&Kind::Two.security_type()) => {
                 Err(HandshakeError::MsLogonIINotAllowed)
             }
@@ -105,52 +90,57 @@ impl ClientHandshake {
         (username || password).then_some(HandshakeError::CredentialsRequired { username, password })
     }
 
-    fn ms_logon_login(&self, kind: Kind, settings: &Settings) -> Result<Login, HandshakeError> {
+    fn fitting_credentials(&self) -> Result<(&[u8], &[u8]), HandshakeError> {
         let username = self.username.as_deref().unwrap_or_default().as_bytes();
         let password = self.password_bytes();
-        let fill = match kind {
-            Kind::Two | Kind::Three => settings.random,
-            Kind::Four => |_: &mut [u8]| {},
-        };
-        let (Some(username_field), Some(password_field)) = (
-            field(username, USERNAME_LEN, fill),
-            field(password, PASSWORD_LEN, fill),
-        ) else {
-            return Err(HandshakeError::CredentialsTooLong {
-                username: username.len() >= USERNAME_LEN,
-                password: password.len() >= PASSWORD_LEN,
-            });
-        };
-        Ok(Login {
-            kind,
-            random: settings.random,
-            username: username_field,
-            password: password_field,
-        })
+        let too_long = (
+            username.len() >= USERNAME_LEN,
+            password.len() >= PASSWORD_LEN,
+        );
+        match too_long {
+            (false, false) => Ok((username, password)),
+            (username, password) => Err(HandshakeError::CredentialsTooLong { username, password }),
+        }
     }
 
-    pub(super) fn start_ms_logon(&mut self, login: Login) {
-        self.transmit.push(login.kind.security_type());
-        self.state = State::MsLogon(login);
+    fn fields(&self, fill: fn(&mut [u8])) -> Result<Fields, HandshakeError> {
+        let (username, password) = self.fitting_credentials()?;
+        Ok([
+            field(username, USERNAME_LEN, fill),
+            field(password, PASSWORD_LEN, fill),
+        ])
+    }
+
+    pub(super) fn start_ms_logon(&mut self, kind: Kind) {
+        self.transmit.push(kind.security_type());
+        self.state = State::MsLogon(kind);
     }
 
     pub(super) fn read_ms_logon(&mut self) -> Result<Option<usize>, HandshakeError> {
-        let State::MsLogon(login) = &mut self.state else {
+        let (State::MsLogon(kind), Some(settings)) = (&self.state, &self.ms_logon) else {
             return Ok(None);
         };
-        let used = match login.kind {
+        let (kind, random) = (*kind, settings.random);
+        let used = match kind {
             Kind::Two => {
                 let Some(values) = self.received.first_chunk::<24>() else {
                     return Ok(None);
                 };
-                login.answer_ii(values, &mut self.transmit)?;
+                let fields = self.fields(random)?;
+                answer_ii(values, fields, random, &mut self.transmit)?;
                 values.len()
             }
             Kind::Three | Kind::Four => {
                 let Some(key) = self.received.first_chunk::<32>() else {
                     return Ok(None);
                 };
-                login.answer_x25519(*key, &mut self.transmit)?;
+                let fill = if kind == Kind::Four {
+                    |_: &mut [u8]| {}
+                } else {
+                    random
+                };
+                let fields = self.fields(fill)?;
+                answer_x25519(kind, *key, fields, random, &mut self.transmit)?;
                 key.len()
             }
         };
@@ -167,88 +157,87 @@ impl Settings {
     }
 }
 
-impl Login {
-    fn answer_ii(
-        &mut self,
-        values: &[u8; 24],
-        transmit: &mut Vec<u8>,
-    ) -> Result<(), HandshakeError> {
-        let number = |at: usize| {
-            u64::from_be_bytes(*values[at..].first_chunk().expect("24 bytes hold 3 numbers"))
-        };
-        let (generator, modulus, server_public) = (number(0), number(8), number(16));
-        if modulus == 0 {
-            return Err(HandshakeError::InvalidMsLogonKey);
-        }
-        let mut private = Zeroizing::new([0; 8]);
-        (self.random)(&mut *private);
-        let private = Zeroizing::new(u64::from_be_bytes(*private));
-        let public = power(generator, *private, modulus);
-        let secret = Zeroizing::new(power(server_public, *private, modulus).to_be_bytes());
-        transmit.extend(public.to_be_bytes());
-        self.send_in_des(&secret, transmit);
-        Ok(())
+fn answer_ii(
+    values: &[u8; 24],
+    fields: Fields,
+    random: fn(&mut [u8]),
+    transmit: &mut Vec<u8>,
+) -> Result<(), HandshakeError> {
+    let number = |at: usize| {
+        u64::from_be_bytes(*values[at..].first_chunk().expect("24 bytes hold 3 numbers"))
+    };
+    let (generator, modulus, server_public) = (number(0), number(8), number(16));
+    if modulus == 0 {
+        return Err(HandshakeError::InvalidMsLogonKey);
     }
+    let mut private = Zeroizing::new([0; 8]);
+    random(&mut *private);
+    let private = Zeroizing::new(u64::from_be_bytes(*private));
+    let public = power(generator, *private, modulus);
+    let secret = Zeroizing::new(power(server_public, *private, modulus).to_be_bytes());
+    transmit.extend(public.to_be_bytes());
+    send_in_des(&secret, fields, transmit);
+    Ok(())
+}
 
-    fn answer_x25519(
-        &mut self,
-        server_key: [u8; 32],
-        transmit: &mut Vec<u8>,
-    ) -> Result<(), HandshakeError> {
-        let mut private = Zeroizing::new([0; 32]);
-        (self.random)(&mut *private);
-        let private = StaticSecret::from(*private);
-        let secret = private.diffie_hellman(&PublicKey::from(server_key));
-        if !secret.was_contributory() {
-            return Err(HandshakeError::InvalidMsLogonKey);
-        }
-        transmit.extend(PublicKey::from(&private).as_bytes());
-        if self.kind == Kind::Four {
-            self.send_in_xchacha20(&secret, transmit);
-        } else {
-            let mut hash = Zeroizing::new([0; 32]);
-            FixedOutput::finalize_into(
-                Sha256::new_with_prefix(secret.as_bytes()),
-                (&mut *hash).into(),
-            );
-            let key = hash.first_chunk().expect("SHA-256 gives 32 bytes");
-            self.send_in_des(key, transmit);
-        }
-        Ok(())
+fn answer_x25519(
+    kind: Kind,
+    server_key: [u8; 32],
+    fields: Fields,
+    random: fn(&mut [u8]),
+    transmit: &mut Vec<u8>,
+) -> Result<(), HandshakeError> {
+    let mut private = Zeroizing::new([0; 32]);
+    random(&mut *private);
+    let private = StaticSecret::from(*private);
+    let secret = private.diffie_hellman(&PublicKey::from(server_key));
+    if !secret.was_contributory() {
+        return Err(HandshakeError::InvalidMsLogonKey);
     }
-
-    fn send_in_des(&mut self, secret: &[u8; 8], transmit: &mut Vec<u8>) {
-        for field in [&mut self.username[..], &mut self.password[..]] {
-            encrypt_des_cbc(secret, field);
-            transmit.extend_from_slice(field);
-        }
+    transmit.extend(PublicKey::from(&private).as_bytes());
+    if kind == Kind::Four {
+        send_in_xchacha20(&secret, fields, transmit);
+    } else {
+        let mut hash = Zeroizing::new([0; 32]);
+        FixedOutput::finalize_into(
+            Sha256::new_with_prefix(secret.as_bytes()),
+            (&mut *hash).into(),
+        );
+        let key = hash.first_chunk().expect("SHA-256 gives 32 bytes");
+        send_in_des(key, fields, transmit);
     }
+    Ok(())
+}
 
-    fn send_in_xchacha20(&mut self, secret: &SharedSecret, transmit: &mut Vec<u8>) {
-        let mut key = Zeroizing::new([0; 32]);
-        derive::<U32>(secret, b"uvnc-mslogon4-key", (&mut *key).into());
-        let cipher = XChaCha20Poly1305::new((&*key).into());
-        for (field, text) in [
-            (&mut self.username[..], &b"uvnc-mslogon4-user"[..]),
-            (&mut self.password[..], b"uvnc-mslogon4-passwd"),
-        ] {
-            let mut nonce = Array::default();
-            derive::<U24>(secret, text, &mut nonce);
-            let tag = cipher
-                .encrypt_inout_detached(&nonce, &[], (&mut *field).into())
-                .expect("XChaCha20-Poly1305 takes far more than one field");
-            transmit.extend_from_slice(field);
-            transmit.extend_from_slice(&tag);
-        }
+fn send_in_des(secret: &[u8; 8], fields: Fields, transmit: &mut Vec<u8>) {
+    for mut field in fields {
+        encrypt_des_cbc(secret, &mut field);
+        transmit.extend_from_slice(&field);
     }
 }
 
-fn field(text: &[u8], len: usize, fill: fn(&mut [u8])) -> Option<Zeroizing<Vec<u8>>> {
+fn send_in_xchacha20(secret: &SharedSecret, fields: Fields, transmit: &mut Vec<u8>) {
+    let mut key = Zeroizing::new([0; 32]);
+    derive::<U32>(secret, b"uvnc-mslogon4-key", (&mut *key).into());
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let texts = [&b"uvnc-mslogon4-user"[..], b"uvnc-mslogon4-passwd"];
+    for (mut field, text) in fields.into_iter().zip(texts) {
+        let mut nonce = Array::default();
+        derive::<U24>(secret, text, &mut nonce);
+        let tag = cipher
+            .encrypt_inout_detached(&nonce, &[], field.as_mut_slice().into())
+            .expect("XChaCha20-Poly1305 takes far more than one field");
+        transmit.extend_from_slice(&field);
+        transmit.extend_from_slice(&tag);
+    }
+}
+
+fn field(text: &[u8], len: usize, fill: fn(&mut [u8])) -> Zeroizing<Vec<u8>> {
     let mut field = Zeroizing::new(vec![0; len]);
-    let (start, rest) = field.split_at_mut_checked(text.len() + 1)?;
+    let (start, rest) = field.split_at_mut(text.len() + 1);
     start[..text.len()].copy_from_slice(text);
     fill(rest);
-    Some(field)
+    field
 }
 
 fn power(base: u64, exponent: u64, modulus: u64) -> u64 {
@@ -288,12 +277,4 @@ where
         .expect("BLAKE2b takes a key of 32 bytes")
         .chain(text)
         .finalize_into(out);
-}
-
-impl std::fmt::Debug for Login {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Login")
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
-    }
 }

@@ -13,6 +13,20 @@ use justvnc_client::{
 
 pub const VERSION_3_8: &[u8] = b"RFB 003.008\n";
 
+/// What a 3.8 server sends up to the end of its list of security types.
+pub fn offering(security_types: &[u8]) -> Vec<u8> {
+    let count = u8::try_from(security_types.len()).unwrap();
+    [VERSION_3_8, &[count], security_types].concat()
+}
+
+pub fn bytes(hex: &str) -> Vec<u8> {
+    let (digits, _) = hex.as_bytes().as_chunks::<2>();
+    digits
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
 /// What TigerVNC sent up to the end of ServerInit: a 48x24 desktop, 32 bits per pixel,
 /// little-endian, red, green and blue at shifts 16, 8 and 0.
 const HANDSHAKE: &[u8] = include_bytes!("../fixtures/tigervnc-3.8-none-retro-update.server.bin")
