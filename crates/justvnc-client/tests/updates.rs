@@ -327,7 +327,6 @@ fn reports_the_start_of_an_update_without_rectangles_and_of_none_it_refuses() {
     assert_eq!(session.poll_event(), Err(refused));
 }
 
-/// Takes what [`ONE_PIXEL`] is reported as and then `more`, and then `error` from every call.
 fn assert_gives_one_pixel_and_then(session: &mut ClientSession, more: &[Event], error: Error) {
     for event in one_pixel_events().into_iter().chain(more.iter().cloned()) {
         assert_eq!(session.poll_event(), Ok(Some(event)));
