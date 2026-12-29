@@ -29,6 +29,8 @@ tls = [
 ]
 # RSA-AES logins: encryption with nothing but a key the server has, in pure Rust.
 rsa-aes = ["dep:getrandom", "justvnc-proto/rsa-aes", "tokio?/rt"]
+# MS-Logon II, III and IV: UltraVNC's logins with a Windows account, in pure Rust.
+ms-logon = ["dep:getrandom", "justvnc-proto/ms-logon"]
 # Tight JPEG: decodes it and asks for it (ClientConfig::jpeg_quality).
 jpeg = ["justvnc-decode/jpeg"]
 

@@ -153,14 +153,24 @@ fn says_what_happened() {
                 username: false,
                 password: true,
             }),
-            "the password is longer than the 255 bytes the login takes",
+            "the password is longer than the login takes: 255 bytes in RSA-AES, 63 in MS-Logon",
         ),
         (
             Box::new(HandshakeError::CredentialsTooLong {
                 username: true,
                 password: true,
             }),
-            "the user name and the password are longer than the 255 bytes the login takes",
+            "the user name and the password are longer than the login takes: 255 bytes of a user \
+             name, and of a password 255 in RSA-AES and 63 in MS-Logon",
+        ),
+        (
+            Box::new(HandshakeError::MsLogonIINotAllowed),
+            "the only login the server offers that is supported is MS-Logon II, from which anyone \
+             who can read the network traffic can work out the password, and it is not allowed",
+        ),
+        (
+            Box::new(HandshakeError::InvalidMsLogonKey),
+            "the server's numbers for MS-Logon give no key to encrypt with",
         ),
         (
             Box::new(HandshakeError::UnsupportedServerKeySize { bits: 512 }),

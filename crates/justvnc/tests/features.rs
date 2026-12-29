@@ -71,6 +71,22 @@ fn rsa_aes_reaches_the_client_role() {
     assert_eq!(session.poll_transmit().unwrap(), b"RFB 003.008\n\x81");
 }
 
+#[cfg(all(feature = "client", feature = "ms-logon"))]
+#[test]
+fn ms_logon_reaches_the_client_role() {
+    use justvnc::client::{ClientConfig, ClientSession};
+
+    let mut session = ClientSession::new(ClientConfig {
+        username: Some("justvnc".into()),
+        password: Some("justvnc-secret".into()),
+        ..ClientConfig::default()
+    });
+    // A server that offers security types 2 (VNC authentication) and 119.
+    session.receive(b"RFB 003.008\n\x02\x02\x77").unwrap();
+
+    assert_eq!(session.poll_transmit().unwrap(), b"RFB 003.008\n\x77");
+}
+
 #[cfg(all(feature = "client", feature = "tls"))]
 #[tokio::test]
 async fn tls_reaches_the_client_roles_tokio_driver() {

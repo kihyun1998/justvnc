@@ -19,11 +19,12 @@ Nothing is on by default. Turn on the roles you use:
 | `tokio` | the Tokio drivers of whichever roles are on |
 | `tls` | TLS for the client role's Tokio driver, with rustls; includes that driver |
 | `rsa-aes` | RSA-AES (RA2) logins for the client role, for servers with an RSA key and no certificate, in pure Rust |
+| `ms-logon` | MS-Logon II, III and IV logins for the client role, for UltraVNC servers that take a Windows account, in pure Rust |
 | `jpeg` | Tight JPEG for the client role and the decoder, in pure Rust |
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256); Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain), RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256) and UltraVNC's MS-Logon II, III and IV; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
 
 ## Client
 
@@ -115,6 +116,12 @@ With the `rsa-aes` feature, `connect_tls` also logs in to a server that has an R
 - The types RA2ne and RA2ne_256 protect the login alone. They are taken only where the server offers neither of the other two nor, with `connect_tls`, VeNCrypt, and not where you set no password and the server offers a login without one; `is_encrypted` is `false` after them, and `Encryption::Require` refuses them.
 - RSA-AES has no forward secrecy: whoever records a session and later gets hold of both private keys, the server's and the client's, can read it. The client makes a new key for each connection and drops it after the login.
 - A dev build decrypts at about 4 MB/s, which full-screen updates exceed: use a release build for them.
+
+An UltraVNC server can be set to log people in with their Windows account (MS-Logon), and then takes no VNC password. With the `ms-logon` feature the client role logs in to it, through `connect` as well, where `username` and `password` are set. The user name may hold a domain (`DOMAIN\user`).
+
+- MS-Logon protects the login alone. The session after it is not encrypted and nothing proves which server it is: `is_encrypted` is `false`, and `Encryption::Require` refuses it before a credential is sent.
+- There are three versions. IV (UltraVNC 1.8.3.2 and later) protects the password well and III (1.8.2.3 and later) less. Both are used without a setting, IV first, and before a login with a VNC password or without one.
+- II, the only one older servers have, hardly protects it: anyone who can read the network traffic can work out the Windows password. It is refused with `HandshakeError::MsLogonIINotAllowed` unless you set `allow_ms_logon_ii: true`, and is used only where the server offers nothing else. Ask your user before you set it.
 
 ## Server
 

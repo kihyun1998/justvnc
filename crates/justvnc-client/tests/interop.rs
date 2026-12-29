@@ -713,7 +713,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedStream<S> {
 }
 
 /// What `login` ended with, and what the client had sent over its [`ObservedStream`] by then.
-#[cfg(any(feature = "tls", feature = "rsa-aes"))]
+#[cfg(any(feature = "tls", feature = "rsa-aes", feature = "ms-logon"))]
 async fn result_and_sent<T>(login: impl Future<Output = T>, sent: &Mutex<Vec<u8>>) -> (T, Vec<u8>) {
     let result = tokio::time::timeout(Duration::from_secs(20), login)
         .await
@@ -1101,5 +1101,124 @@ mod rsa_aes {
         assert_eq!(error, HandshakeError::EncryptionUnavailable { offered });
         assert!(!attempt.asked);
         assert_eq!(attempt.sent, b"RFB 003.008\n");
+    }
+}
+
+/// MS-Logon, against UltraVNC servers with `MSLogonRequired=1`: JUSTVNC_ULTRAVNC_IV_ADDR is one of
+/// 1.8.3.2 or later, JUSTVNC_ULTRAVNC_III_ADDR one of 1.8.2.3 to 1.8.3.1, and
+/// JUSTVNC_ULTRAVNC_II_ADDR an older one. JUSTVNC_ULTRAVNC_USERNAME and JUSTVNC_ULTRAVNC_PASSWORD are
+/// a Windows account that may log in to all of them.
+#[cfg(feature = "ms-logon")]
+mod ultravnc {
+    use justvnc_client::tokio::ConnectError;
+    use justvnc_client::{Error, HandshakeError};
+
+    use super::*;
+
+    fn account(variable: &str) -> String {
+        std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"))
+    }
+
+    async fn log_in(
+        server: &str,
+        password: &str,
+    ) -> (Result<Connection<ObservedStream>, ConnectError>, Option<u8>) {
+        let stream = ObservedStream::new(server_at(server).await);
+        let sent = stream.sent.clone();
+        let config = ClientConfig {
+            username: Some(account("JUSTVNC_ULTRAVNC_USERNAME")),
+            password: Some(password.into()),
+            allow_ms_logon_ii: true,
+            ..ClientConfig::default()
+        };
+        let (result, sent) = result_and_sent(connect(stream, config), &sent).await;
+        (result, sent.get(12).copied())
+    }
+
+    async fn receives_a_picture(server: &str, security_type: u8) {
+        let password = account("JUSTVNC_ULTRAVNC_PASSWORD");
+
+        let (result, chosen) = log_in(server, &password).await;
+
+        let mut connection = result.unwrap();
+        assert_eq!(chosen, Some(security_type));
+        assert!(!connection.is_encrypted());
+        let desktop = connection.desktop().clone();
+        let (width, height) = (usize::from(desktop.width), usize::from(desktop.height));
+        connection
+            .request_update(false, whole_screen(desktop.width, desktop.height))
+            .await
+            .unwrap();
+        let mut missing = vec![true; width * height];
+        let picture = async {
+            while missing.contains(&true) {
+                match connection.next_event().await.unwrap() {
+                    Event::Rectangle(r) => {
+                        let (x, y) = (usize::from(r.rect.x), usize::from(r.rect.y));
+                        for row in y..y + usize::from(r.rect.height) {
+                            missing[row * width + x..][..usize::from(r.rect.width)].fill(false);
+                        }
+                    }
+                    Event::UpdateComplete => connection
+                        .request_update(true, whole_screen(desktop.width, desktop.height))
+                        .await
+                        .unwrap(),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), picture)
+            .await
+            .expect("no full picture in time");
+    }
+
+    async fn reports_a_wrong_password(server: &str, security_type: u8) {
+        let (result, chosen) = log_in(server, "wrong-pw").await;
+
+        assert_eq!(chosen, Some(security_type));
+        let Err(ConnectError::Protocol(Error::Handshake(HandshakeError::SecurityFailed {
+            reason: Some(reason),
+        }))) = result
+        else {
+            panic!("expected a refusal with a reason, got {result:?}");
+        };
+        println!("the server's reason: {reason}");
+        assert!(!reason.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC 1.8.3.2 or later; set JUSTVNC_ULTRAVNC_IV_ADDR and the account"]
+    async fn receives_a_picture_with_iv() {
+        receives_a_picture("JUSTVNC_ULTRAVNC_IV_ADDR", 119).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC 1.8.2.3 to 1.8.3.1; set JUSTVNC_ULTRAVNC_III_ADDR and the account"]
+    async fn receives_a_picture_with_iii() {
+        receives_a_picture("JUSTVNC_ULTRAVNC_III_ADDR", 118).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC before 1.8.2.3; set JUSTVNC_ULTRAVNC_II_ADDR and the account"]
+    async fn receives_a_picture_with_ii() {
+        receives_a_picture("JUSTVNC_ULTRAVNC_II_ADDR", 113).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC 1.8.3.2 or later; set JUSTVNC_ULTRAVNC_IV_ADDR and the account"]
+    async fn reports_a_wrong_password_with_iv() {
+        reports_a_wrong_password("JUSTVNC_ULTRAVNC_IV_ADDR", 119).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC 1.8.2.3 to 1.8.3.1; set JUSTVNC_ULTRAVNC_III_ADDR and the account"]
+    async fn reports_a_wrong_password_with_iii() {
+        reports_a_wrong_password("JUSTVNC_ULTRAVNC_III_ADDR", 118).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UltraVNC before 1.8.2.3; set JUSTVNC_ULTRAVNC_II_ADDR and the account"]
+    async fn reports_a_wrong_password_with_ii() {
+        reports_a_wrong_password("JUSTVNC_ULTRAVNC_II_ADDR", 113).await;
     }
 }

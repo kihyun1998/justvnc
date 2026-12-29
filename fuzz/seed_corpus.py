@@ -8,6 +8,7 @@ import struct
 
 FIXTURES = pathlib.Path(__file__).parent.parent / "crates/justvnc-client/tests/fixtures"
 CORPUS = pathlib.Path(__file__).parent / "corpus"
+SERVER_INIT = (FIXTURES / "tigervnc-3.8-none-retro-update.server.bin").read_bytes()[18:54]
 
 
 def extended_cut_text(flags, data=b""):
@@ -63,14 +64,13 @@ def write_vencrypt_handshake(fixture, name):
 def write_rsa_aes_handshakes():
     """RSA-AES logins to a server that the target plays from its key on, raw bytes there, and each
     type beside None for a client without a password."""
-    init = (FIXTURES / "tigervnc-3.8-none-retro-update.server.bin").read_bytes()[18:54]
     # Any odd number of 1024 bits is taken for a modulus.
     key = struct.pack(">I", 1024) + b"\xc1" * 128 + (65537).to_bytes(128, "big")
     refused = b"\0\0\0\1\0\0\0\2no"
     for security_type in (5, 129, 6, 130):
         clear = b"RFB 003.008\n\x02\x02" + bytes([security_type]) + key
         for asks in (1, 2):
-            for end, result in (("init", b"\0\0\0\0" + init), ("refused", refused)):
+            for end, result in (("init", b"\0\0\0\0" + SERVER_INIT), ("refused", refused)):
                 contents = bytes([1, asks, len(result)]) + result
                 for chunk in (0, 7):
                     for encryption in (0, 8):
@@ -81,9 +81,32 @@ def write_rsa_aes_handshakes():
         write("client_handshake", f"rsa-aes-{security_type}-raw",
               struct.pack(">BBH", 1 | 16, 0, len(clear)) + clear + b"\1\0" + b"\x5a" * 400)
         beside_none = b"RFB 003.008\n\x02\x01" + bytes([security_type])
-        for name, rest in (("key", key), ("init", b"\0\0\0\0" + init)):
+        for name, rest in (("key", key), ("init", b"\0\0\0\0" + SERVER_INIT)):
             write("client_handshake", f"rsa-aes-{security_type}-beside-none-{name}",
                   struct.pack(">BBH", 16, 0, len(beside_none + rest)) + beside_none + rest)
+
+
+def write_ms_logon_handshakes():
+    """MS-Logon II, III and IV, up to ServerInit or a refusal, with server values that give no key,
+    and each beside other logins for a client that lacks a credential or may not choose II."""
+    refused = b"\0\0\0\1\0\0\0\x17authentication rejected"
+    x25519 = bytes(range(1, 33))
+    ii = struct.pack(">QQQ", 1103515245, 2147483647, 1719550680)
+    for security_type, values, no_key in (
+        (113, ii, ii[:8] + bytes(8) + ii[16:]), (118, x25519, bytes(32)), (119, x25519, bytes(32))):
+        offer = b"RFB 003.008\n\x01" + bytes([security_type])
+        for end, rest in (("init", values + b"\0\0\0\0" + SERVER_INIT), ("refused", values + refused),
+                          ("no-key", no_key)):
+            for chunk in (0, 7):
+                for encryption in (0, 8):
+                    write("client_handshake",
+                          f"ms-logon-{security_type}-{end}-{chunk}-{encryption}",
+                          bytes([1 | 2 | 64 | 128 | encryption, chunk]) + offer + rest)
+        beside = b"RFB 003.008\n\x03\x02\x01" + bytes([security_type])
+        for credentials in (0, 1, 2, 3):
+            for name, server in (("alone", offer), ("beside", beside)):
+                write("client_handshake", f"ms-logon-{security_type}-{name}-{credentials}",
+                      bytes([credentials | 64, 0]) + server)
 
 
 def main():
@@ -143,6 +166,7 @@ def main():
                       bytes([16, chunk]) + b[:end] + SMALL_SIZE_CAPS + ASKS)
 
     write_rsa_aes_handshakes()
+    write_ms_logon_handshakes()
 
     for fixture in sorted(FIXTURES.glob("*.client.bin")):
         b = fixture.read_bytes()

@@ -250,6 +250,33 @@ fn tells_the_viewer_when_the_target_refuses_the_password() {
 }
 
 #[test]
+fn never_chooses_ms_logon() {
+    // UltraVNC servers with 113 (II), 118 (III) and 119 (IV), and one that takes a VNC password too.
+    for offered in [&[17, 117, 119, 118][..], &[17, 117, 118, 113], &[113]] {
+        let mut run = authenticated(VIEWER);
+        run.proxy
+            .connect_target(Some(Password::new("justvnc-secret")));
+
+        run.target(&[b"RFB 003.008\n", &[offered.len() as u8][..], offered].concat());
+
+        assert_eq!(run.to_target, b"RFB 003.008\n");
+        assert_eq!(
+            run.error,
+            Some(Error::TargetHandshake(
+                HandshakeError::NoSupportedSecurityType {
+                    offered: offered.to_vec()
+                }
+            ))
+        );
+    }
+    let mut run = authenticated(VIEWER);
+    run.proxy
+        .connect_target(Some(Password::new("justvnc-secret")));
+    run.target(b"RFB 003.008\n\x02\x77\x02");
+    assert_eq!(run.to_target, b"RFB 003.008\n\x02");
+}
+
+#[test]
 fn tells_the_viewer_when_the_host_cannot_reach_the_target() {
     let mut run = authenticated(VIEWER);
 

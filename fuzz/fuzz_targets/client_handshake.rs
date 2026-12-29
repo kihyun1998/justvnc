@@ -11,8 +11,12 @@
 //! length and its content. The first is encrypted, and the ones after it only where the security
 //! type encrypts the session.
 //!
+//! With bit 6 the handshake knows MS-Logon, its random numbers fixed, and with bit 7 as well it may
+//! choose II.
+//!
 //! Without a password the handshake must not choose a login that only protects one (130 and 6)
-//! where the server offers None as well.
+//! where the server offers None as well. It must not choose MS-Logon where it does not know it or
+//! where encryption is required, nor II (113) where it may not.
 #![no_main]
 
 #[path = "../../crates/justvnc-client/tests/common/rsa_aes/crypto.rs"]
@@ -34,6 +38,8 @@ const TLS: u8 = 4;
 const ENCRYPTION_REQUIRED: u8 = 8;
 const SERVER_KEYS: u8 = 16;
 const PLAYS_SERVER: u8 = 32;
+const MS_LOGON: u8 = 64;
+const MS_LOGON_II: u8 = 128;
 
 const CLIENT_RANDOM: [u8; 32] = [0xa5; 32];
 const SERVER_RANDOM: [u8; 32] = [0x5a; 32];
@@ -81,6 +87,12 @@ fn run(flags: u8, before_answer: &[u8], rest: &[u8], size: usize) -> Outcome {
     if flags & SERVER_KEYS != 0 {
         handshake = handshake.with_server_keys();
     }
+    if flags & MS_LOGON != 0 {
+        handshake = handshake.with_ms_logon(|bytes| bytes.fill(0xa5));
+    }
+    if flags & MS_LOGON_II != 0 {
+        handshake = handshake.allowing_ms_logon_ii();
+    }
     let mut transmit = Vec::new();
     let mut result = Ok(None);
     let mut rest = rest.to_vec();
@@ -117,6 +129,15 @@ fn run(flags: u8, before_answer: &[u8], rest: &[u8], size: usize) -> Outcome {
             transmit.extend(sent);
         }
         transmit.extend(handshake.take_transmit());
+    }
+    // A 3.3 client sends no security type.
+    if !transmit.starts_with(b"RFB 003.003\n") {
+        let ms_logon = flags & MS_LOGON != 0 && flags & ENCRYPTION_REQUIRED == 0;
+        match transmit.get(12) {
+            Some(118 | 119) => assert!(ms_logon, "chose MS-Logon"),
+            Some(113) => assert!(ms_logon && flags & MS_LOGON_II != 0, "chose MS-Logon II"),
+            _ => {}
+        }
     }
     if flags & ENCRYPTION_REQUIRED != 0 && matches!(result, Ok(Some(_))) {
         assert!(handshake.is_encrypted(), "logged in unencrypted");

@@ -6,7 +6,7 @@ How a session gets from TCP connect to ServerInit. Client side: `justvnc_proto::
 
 - **Versions.** Only 3.3, 3.7 and 3.8 exist. Anything else a server reports (Apple's 3.889, RealVNC's 4.x/5.x, the miswritten 3.5) is interpreted as 3.3 (RFC 6143 §7.1.1, Appendix A; vnc-rs does the same). The client answers with the server's version when it is 3.7 or 3.8, and with 3.3 otherwise. It never asks for more than the server offered.
 - **Security type in 3.3.** The server decides and sends a U32: 0 (refused, followed by a reason), 1 (None) or 2 (VNC authentication). The client sends no security-type byte. Any other value is a protocol violation (`UnexpectedSecurityType`).
-- **Security type in 3.7 and 3.8.** The server lists types; the client takes the first one, in the server's order, that it can do. VNC authentication counts only when a password is configured. If VNC authentication was offered and nothing usable was, the error is `PasswordRequired`, not `NoSupportedSecurityType`. A host that can do TLS or judge a server's key changes the first rule: "VeNCrypt" and "RSA-AES", below.
+- **Security type in 3.7 and 3.8.** The server lists types; the client takes the first one, in the server's order, that it can do. VNC authentication counts only when a password is configured. If VNC authentication was offered and nothing usable was, the error is `PasswordRequired`, not `NoSupportedSecurityType`. A host that can do TLS or judge a server's key changes the first rule, and so does MS-Logon: "VeNCrypt", "RSA-AES" and "MS-Logon", below.
 - **SecurityResult after None.** In 3.8 the server sends SecurityResult (U32) even for security type None. In 3.3 and 3.7 it does not, and goes straight to ServerInit. Getting this wrong reads the first four bytes of ServerInit as a status and desynchronises silently.
 - **Failed authentication.** Only 3.8 follows a failed SecurityResult with a reason. 3.3 and 3.7 send the status and close, so waiting for a reason there waits forever. `SecurityFailed { reason }` is therefore an `Option`.
 - **Refusal before security.** A zero security-type count (3.7, 3.8) or a zero security type (3.3) is followed by a U32 reason length and the reason; the server then closes.
@@ -27,7 +27,7 @@ The server sends its version (two bytes), the client answers 0.2, and the server
 - **SecurityResult.** After None in VeNCrypt's list it follows the rule above: sent under 3.8, not under 3.7. After X509None it is sent under 3.7 too. Both were measured on TigerVNC (`tigervnc-3.7-vencrypt-none`, `tigervnc-3.7-vencrypt-x509none`).
 - **X509Plain.** U32 user name length, U32 password length, then both. A wrong password gives a SecurityResult of 1 with the reason "Authentication failure: invalid password or username".
 - **Bytes before TLS.** After the server's last byte in clear it waits for the client's ClientHello, so anything more is an error (`DataBeforeTls`): read as if it had come inside TLS, bytes put there by somebody on the network would count as the server's.
-- **Requiring encryption.** Every login without TLS or RSA-AES is chosen in `choose_unencrypted`, in every version and from either list, and that is where `requiring_encryption` refuses. RSA-AES that leaves the session unencrypted (6 and 130) is passed over before that.
+- **Requiring encryption.** Every login without TLS or RSA-AES is chosen in `choose_unencrypted`, in every version and from either list, and that is where `requiring_encryption` refuses. RSA-AES that leaves the session unencrypted (6 and 130) and MS-Logon are passed over before that.
 
 TigerVNC's default is `TLSVnc,VncAuth`: it lists security types 19 and 2, and subtypes 258 and 2 inside VeNCrypt. With no certificate subtype in there the session is unencrypted, and `Require` fails with `EncryptionUnavailable { offered: [258, 2] }`.
 
@@ -38,7 +38,7 @@ Security types 5 (RA2), 129 (RA2_256), 6 (RA2ne) and 130 (RA2ne_256), behind the
 The server sends its RSA key. The client answers with its own key and a random number encrypted to the server's, and the server with a random number encrypted to the client's. Both derive one AES key for each direction. From then on every message is a U16 length, the content in AES-EAX, and a 16-byte code. Each side sends a hash over both RSA keys, the server says which credentials it wants, and the client sends them. For 6 and 130 encryption ends there, in both directions, before the SecurityResult.
 
 - **When it is taken.** Only by a host that said it can judge a server's key (`with_server_keys`; `Host::server_keys` in the client role). Without the feature or without that, the client sends the bytes it sent before RSA-AES was known.
-- **Order of preference (maintainer's call, #25).** 129, 5, then VeNCrypt where the host can do TLS, then 130, 6, then the unencrypted types, whatever the server's order. The maintainer was shown what it costs: a server with a certificate the operating system trusts now has its key put to the caller, and RSA-AES has no forward secrecy. The other order costs more: VeNCrypt's list may hold no certificate subtype, which is seen only once VeNCrypt is chosen, and the login is then unencrypted, or fails where encryption is required.
+- **Order of preference (maintainer's call, #25).** 129, 5, then VeNCrypt where the host can do TLS, then 130, 6, then the unencrypted types, whatever the server's order. Where MS-Logon goes among the last is under "MS-Logon". The maintainer was shown what it costs: a server with a certificate the operating system trusts now has its key put to the caller, and RSA-AES has no forward secrecy. The other order costs more: VeNCrypt's list may hold no certificate subtype, which is seen only once VeNCrypt is chosen, and the login is then unencrypted, or fails where encryption is required.
 - **Without a password, 130 and 6 are passed over where the same list holds None (maintainer's call, #25).** They always ask for a password, so the login would fail, and there is no session encryption to lose. 129 and 5 are still taken: failing there keeps a session from losing its encryption silently.
 - **6 and 130 leave the session unencrypted.** `is_encrypted` stays `false`, and `requiring_encryption` passes them over before anything is sent. They still go before VNC authentication, because they keep the password from the network.
 - **The random numbers** are 16 bytes for 5 and 6 and 32 bytes for 129 and 130. rfbproto does not say the latter; with 16 bytes TigerVNC closed the connection.
@@ -73,6 +73,43 @@ That is why the tokio driver makes the key on Tokio's blocking threads (`spawn_b
 The expected bytes in `crates/justvnc-client/tests/rsa_aes.rs` come from pycryptodome (`interop/rsa_aes_answers.py`). With both random numbers fixed, every encrypted message is fixed but the two hashes, which depend on the RSA keys; those are made when the tests run.
 
 RealVNC's own server was not tried. It gives its version as 4.x or 5.x, which counts as 3.3 here ("Versions", above), and 3.3 has no list to choose RSA-AES from.
+
+## MS-Logon
+
+Security types 113 (II), 118 (III) and 119 (IV), UltraVNC's logins with a Windows account, behind the feature `ms-logon` (#39). A server with `MSLogonRequired=1` offers no other login the session knows. II is in rfbproto ("MSLogonII Authentication"); III and IV were read in UltraVNC's server and viewer source at `1c98bda`, for behaviour only, since it is GPL. The login is in `justvnc_proto::client` (`client/ms_logon.rs`).
+
+**No real UltraVNC server has been tried.** The bytes come from the source and from another implementation of the cryptography (`interop/ms_logon_answers.py`), so a wrong reading of the source would not show. The tests against a server are written and run by hand (`docs/development.md`, "UltraVNC"); the versions tried and the results go here.
+
+What a server with MS-Logon on offers, read in the source by tag:
+
+| UltraVNC server | MS-Logon types offered |
+|---|---|
+| 1.4.3.6, 1.6.1.0 | II |
+| 1.8.2.6, 1.8.2.8, 1.8.3.0, 1.8.3.1 | III, II |
+| 1.8.3.2, 1.8.3.3, 1.8.3.4 and `1c98bda` | IV, III |
+
+The release notes give 1.8.2.3 as the first version with III. From 1.8.3.2 on, a client that picks II although it is not offered is taken through the exchange and then always refused. The lists also name types 17 and 117, which are not supported.
+
+On the wire, after the client's security type:
+
+- **The fields.** The user name has 256 bytes and the password 64: the text in UTF-8, a zero byte, and then random bytes in II and III, as rfbproto says for II, and zeros in IV. UltraVNC's own viewer sends zeros in all three; its servers read up to the zero byte.
+- **II.** The server sends generator, modulus and public value, 8 bytes each, big-endian. The client sends its public value and the two fields in DES-CBC. The key is the shared secret with the bits of each byte reversed, as in VNC authentication, and the initialisation vector is the shared secret as it is, for each field anew.
+- **III.** The server sends an X25519 public key, and the client its own and the two fields, encrypted as in II with the first 8 bytes of the SHA-256 of the shared secret in place of II's. UltraVNC's release notes speak of AES-256-GCM; the source of 1.8.2.6, 1.8.3.1, 1.8.3.4 and `1c98bda` uses DES.
+- **IV.** The same keys. Each field goes in XChaCha20-Poly1305 without associated data, its 16-byte tag after it. The key (32 bytes) and the two nonces (24 bytes) are BLAKE2b hashes of those lengths, keyed with the shared secret, over `uvnc-mslogon4-key`, `uvnc-mslogon4-user` and `uvnc-mslogon4-passwd`.
+- **SecurityResult** follows as after VNC authentication. Where the server has no reason of its own it sends "authentication rejected".
+
+What the client does with it:
+
+- **When it is taken.** Only by a handshake that was given random numbers for it (`with_ms_logon`), which only `ClientSession` does. The Proxy does not, so its bytes and errors stay the same even where another crate turns the feature on.
+- **II only where the host allows it (maintainer's call, #39).** `ClientConfig::allow_ms_logon_ii` is off by default. rfbproto says that II's 64-bit key exchange "can be cracked by modern computers immediately", and UltraVNC keeps its numbers below 2^31. Whoever records the login can get the Windows password from it. Where II is the only login left and is off, the error is `MsLogonIINotAllowed`, also where credentials are missing: a host that asked for them first would ask its user for a password it may not use. III and IV need no setting.
+- **Order (maintainer's call, #39).** After every login that encrypts the session and after 130 and 6: IV, III, then VNC authentication and None in the server's order, then II.
+- **Without a user name or a password** they are passed over where another login can be used. Where none can, the error is `CredentialsRequired`, or `PasswordRequired` where the server offers VNC authentication as well.
+- **Nothing is cut.** A user name over 255 bytes or a password over 63 is `CredentialsTooLong` before a security type is sent. UltraVNC's viewer cuts them without a word, and the server then checks a password nobody typed.
+- **Server numbers that give no key** end the login with `InvalidMsLogonKey` before the client answers: an X25519 key whose shared secret is zero, which UltraVNC's viewer refuses too, and in II a modulus of 0.
+- **Nothing says which server it is**, and the session after the login is not encrypted: `is_encrypted` is `false`, and `requiring_encryption` refuses all three.
+- **The random numbers** come as a function that fills a buffer, not as a random number generator, so that `justvnc-proto` keeps no random source and needs no trait for one. `ClientSession` gives it the operating system's (`getrandom`), and `with_host_and_random` is for a host that has its own, and for tests.
+
+Not known yet, both to be seen with a real server: whether a user name or a password outside ASCII is taken (part of UltraVNC's server converts the name with the C library's locale instead of UTF-8), and whether a client learns that its account may only watch (in the source the server turns that client's input off without a message).
 
 ## What the host gives during the login
 

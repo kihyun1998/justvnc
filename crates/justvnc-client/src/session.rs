@@ -69,12 +69,21 @@ pub struct Host {
 pub struct ClientConfig {
     /// Ask the server to leave other clients connected (ClientInit shared-flag).
     pub shared: bool,
-    /// Password for VNC authentication, which is never chosen without one, and for X509Plain and
-    /// RSA-AES, which give it to the server as it is, encrypted.
+    /// Password for VNC authentication, which is never chosen without one, and for X509Plain,
+    /// RSA-AES and MS-Logon, which give it to the server as it is, encrypted. For MS-Logon it is the
+    /// Windows account's, in UTF-8 and at most 63 bytes long.
     pub password: Option<Password>,
-    /// User name for a server that asks for one with the password, over TLS (VeNCrypt's X509Plain)
-    /// or in RSA-AES.
+    /// User name for a server that asks for one with the password, over TLS (VeNCrypt's X509Plain),
+    /// in RSA-AES or in MS-Logon. For MS-Logon it is the Windows account's, with its domain where it
+    /// has one (`DOMAIN\user`).
     pub username: Option<String>,
+    /// Log in with MS-Logon II where the server offers no other login the session can use, as
+    /// UltraVNC did before 1.8.2.3. Off by default, because anyone who can read the network traffic
+    /// can work out the Windows password from it. Off, such a server is refused with
+    /// [`HandshakeError::MsLogonIINotAllowed`]: a host can then explain the risk to its user, and
+    /// connect again with this on. MS-Logon III and IV need no setting. Without the feature
+    /// `ms-logon` the session knows none of the three, and this changes nothing.
+    pub allow_ms_logon_ii: bool,
     /// Whether the session has to be encrypted.
     pub encryption: Encryption,
     /// Pixel format to ask the server for. Without one, the server's own format is used.
@@ -117,6 +126,7 @@ impl Default for ClientConfig {
             shared: true,
             password: None,
             username: None,
+            allow_ms_logon_ii: false,
             encryption: Encryption::Prefer,
             pixel_format: None,
             limits: Limits::default(),
@@ -301,7 +311,41 @@ impl ClientSession {
     /// server's order, it takes RSA-AES that encrypts the session (security types 129 and 5) before
     /// VeNCrypt, and VeNCrypt before RSA-AES that encrypts the login alone (130 and 6). It passes
     /// those last two over where it has no password and the server offers None as well.
+    ///
+    /// The logins that leave the session unencrypted come after these: with the feature `ms-logon`
+    /// MS-Logon IV and III, where the session has a user name and a password, then VNC
+    /// authentication and None, and MS-Logon II last, where [`ClientConfig::allow_ms_logon_ii`] is
+    /// on.
     pub fn with_host(config: ClientConfig, host: Host) -> Self {
+        #[cfg(feature = "ms-logon")]
+        return Self::with_host_and_random(config, host, |bytes| {
+            getrandom::fill(bytes).expect("the system has random numbers");
+        });
+        #[cfg(not(feature = "ms-logon"))]
+        Self::start(config, host, |handshake| handshake)
+    }
+
+    /// As [`ClientSession::with_host`], with the host's own random source for MS-Logon: `random`
+    /// overwrites the bytes it is given with random ones. The client's private key comes from it, so
+    /// it has to be fit for cryptography.
+    #[cfg(feature = "ms-logon")]
+    pub fn with_host_and_random(config: ClientConfig, host: Host, random: fn(&mut [u8])) -> Self {
+        let allow_ii = config.allow_ms_logon_ii;
+        Self::start(config, host, |handshake| {
+            let handshake = handshake.with_ms_logon(random);
+            if allow_ii {
+                handshake.allowing_ms_logon_ii()
+            } else {
+                handshake
+            }
+        })
+    }
+
+    fn start(
+        config: ClientConfig,
+        host: Host,
+        with_more_logins: impl FnOnce(ClientHandshake) -> ClientHandshake,
+    ) -> Self {
         let encodings = EncodingList::new(&config);
         let mut handshake = ClientHandshake::new(config.shared, config.password, config.limits);
         if let Some(username) = config.username {
@@ -318,7 +362,7 @@ impl ClientSession {
             handshake = handshake.with_server_keys();
         }
         Self {
-            phase: Phase::Handshake(handshake),
+            phase: Phase::Handshake(with_more_logins(handshake)),
             channel: Channel::default(),
             requested_format: config.pixel_format,
             limits: config.limits,
@@ -379,8 +423,8 @@ impl ClientSession {
         matches!(&self.phase, Phase::Handshake(handshake) if handshake.server_key().is_some())
     }
 
-    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after an RSA-AES login
-    /// that protected the credentials alone (security types 6 and 130).
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after a login that
+    /// protected the credentials alone: RSA-AES of security types 6 and 130, and MS-Logon.
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
     }
@@ -388,6 +432,10 @@ impl ClientSession {
     /// Feeds bytes received from the server. After an error, every later call returns it again, and
     /// [`ClientSession::poll_event`] returns it once the events before it are taken. A rectangle that
     /// cannot be decoded is not an error here yet: it shows when its event is taken.
+    ///
+    /// # Panics
+    ///
+    /// If the system's random number source fails, in an MS-Logon login (feature `ms-logon`).
     pub fn receive(&mut self, data: &[u8]) -> Result<(), Error> {
         if let Some(error) = &self.failed {
             return Err(error.clone());

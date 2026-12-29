@@ -1,5 +1,7 @@
 //! The client role's side of the handshake.
 
+#[cfg(feature = "ms-logon")]
+mod ms_logon;
 #[cfg(feature = "rsa-aes")]
 mod rsa_aes;
 
@@ -29,6 +31,8 @@ pub struct ClientHandshake {
     tls: bool,
     #[cfg(feature = "rsa-aes")]
     server_keys: bool,
+    #[cfg(feature = "ms-logon")]
+    ms_logon: Option<ms_logon::Settings>,
     encryption_required: bool,
     encrypted: bool,
     limits: Limits,
@@ -50,6 +54,8 @@ enum State {
     StartTls(X509),
     #[cfg(feature = "rsa-aes")]
     RsaAes(Box<rsa_aes::Login>),
+    #[cfg(feature = "ms-logon")]
+    MsLogon(ms_logon::Login),
     VncAuthChallenge,
     SecurityResult,
     ServerInit,
@@ -65,6 +71,8 @@ impl ClientHandshake {
             tls: false,
             #[cfg(feature = "rsa-aes")]
             server_keys: false,
+            #[cfg(feature = "ms-logon")]
+            ms_logon: None,
             encryption_required: false,
             encrypted: false,
             limits,
@@ -83,8 +91,8 @@ impl ClientHandshake {
         self
     }
 
-    /// The user name for the logins that take one (VeNCrypt's X509Plain, and RSA-AES where the server
-    /// asks for one).
+    /// The user name for the logins that take one (VeNCrypt's X509Plain, RSA-AES where the server asks
+    /// for one, and MS-Logon).
     pub fn with_username(mut self, username: impl Into<String>) -> Self {
         self.username = Some(username.into());
         self
@@ -114,6 +122,8 @@ impl ClientHandshake {
                 State::StartTls(_) => return Err(HandshakeError::DataBeforeTls),
                 #[cfg(feature = "rsa-aes")]
                 State::RsaAes(_) => self.read_rsa_aes()?,
+                #[cfg(feature = "ms-logon")]
+                State::MsLogon(_) => self.read_ms_logon()?,
                 State::VncAuthChallenge => self.read_vnc_auth_challenge(),
                 State::SecurityResult => self.read_security_result()?,
                 State::ServerInit => match self.read_server_init()? {
@@ -167,8 +177,8 @@ impl ClientHandshake {
         };
     }
 
-    /// Whether the session is encrypted: inside TLS, or by RSA-AES. A login that RSA-AES protected
-    /// alone (security types 6 and 130) leaves it `false`.
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. A login that was protected alone
+    /// (RSA-AES of security types 6 and 130, and MS-Logon) leaves it `false`.
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
     }
@@ -245,8 +255,20 @@ impl ClientHandshake {
             self.start_rsa_aes(kind);
             return Ok(Some(used));
         }
+        #[cfg(feature = "ms-logon")]
+        if !self.encryption_required
+            && let Some(login) = self.choose_ms_logon(offered)?
+        {
+            self.start_ms_logon(login);
+            return Ok(Some(used));
+        }
         let types: Vec<u32> = offered.iter().map(|&t| u32::from(t)).collect();
         let Some(chosen) = self.choose_unencrypted(&types)? else {
+            #[cfg(feature = "ms-logon")]
+            if let Some(login) = self.choose_last_ms_logon(offered)? {
+                self.start_ms_logon(login);
+                return Ok(Some(used));
+            }
             return Err(HandshakeError::NoSupportedSecurityType {
                 offered: offered.to_vec(),
             });

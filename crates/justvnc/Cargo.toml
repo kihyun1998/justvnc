@@ -31,6 +31,8 @@ tokio = ["justvnc-client?/tokio", "justvnc-server?/tokio", "justvnc-proxy?/tokio
 tls = ["justvnc-client?/tls"]
 # RSA-AES in the client role, in pure Rust.
 rsa-aes = ["justvnc-client?/rsa-aes"]
+# MS-Logon, UltraVNC's login with a Windows account, in the client role, in pure Rust.
+ms-logon = ["justvnc-client?/ms-logon"]
 # Tight JPEG, for the client role and the decoder.
 jpeg = ["justvnc-client?/jpeg", "justvnc-decode?/jpeg"]
 

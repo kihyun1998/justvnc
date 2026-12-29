@@ -230,8 +230,8 @@ impl<S> Connection<S> {
         &self.desktop
     }
 
-    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after an RSA-AES login
-    /// that protected the credentials alone (security types 6 and 130).
+    /// Whether the session is encrypted. A login can protect the credentials and leave the session
+    /// unencrypted: [`ClientSession::is_encrypted`] names those that do.
     pub fn is_encrypted(&self) -> bool {
         self.session.is_encrypted()
     }

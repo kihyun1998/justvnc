@@ -19,12 +19,22 @@ pub enum HandshakeError {
     UnexpectedSecurityType { value: u32 },
     /// None of the security types the server offered is one this session accepts.
     NoSupportedSecurityType { offered: Vec<u8> },
-    /// The server requires a user name and a password (VeNCrypt's X509Plain, or RSA-AES that asks
-    /// for both). The fields say which of them no value was configured for.
+    /// The server requires a user name and a password (VeNCrypt's X509Plain, RSA-AES that asks for
+    /// both, or MS-Logon). The fields say which of them no value was configured for.
     CredentialsRequired { username: bool, password: bool },
-    /// RSA-AES takes at most 255 bytes of a user name and of a password. The fields say which of
-    /// them is longer. No credential was sent. Only the feature `rsa-aes` gives this.
+    /// The login takes at most 255 bytes of a user name, and of a password 255 in RSA-AES and 63 in
+    /// MS-Logon. The fields say which of them is longer. No credential was sent. Only the features
+    /// `rsa-aes` and `ms-logon` give this.
     CredentialsTooLong { username: bool, password: bool },
+    /// The only login left is MS-Logon II, which this session was not allowed to use: anyone who can
+    /// read the network traffic can work out the Windows password from it. No security type and no
+    /// credential was sent. A caller whose user agrees to that connects again with it allowed. Only
+    /// the feature `ms-logon` gives this.
+    MsLogonIINotAllowed,
+    /// The server's numbers in an MS-Logon login give no key to encrypt with: a public key whose
+    /// shared secret is zero whatever the client's is (III and IV), or a modulus of 0 (II). No
+    /// credential was sent. Only the feature `ms-logon` gives this.
+    InvalidMsLogonKey,
     /// Encryption is required, and the server offered no encrypted login this session can do.
     /// `offered` holds the server's security types, or its VeNCrypt subtypes where it was asked for
     /// them. No credential was sent.
@@ -134,13 +144,24 @@ impl std::fmt::Display for HandshakeError {
                     "the server requires a user name and a password, and {missing} set"
                 )
             }
-            Self::CredentialsTooLong { username, password } => {
-                let what = match (username, password) {
-                    (true, true) => "the user name and the password are",
-                    (true, false) => "the user name is",
-                    _ => "the password is",
-                };
-                write!(f, "{what} longer than the 255 bytes the login takes")
+            Self::CredentialsTooLong { username, password } => f.write_str(match (username, password) {
+                (true, true) => {
+                    "the user name and the password are longer than the login takes: 255 bytes of a \
+                     user name, and of a password 255 in RSA-AES and 63 in MS-Logon"
+                }
+                (true, false) => "the user name is longer than the 255 bytes the login takes",
+                _ => {
+                    "the password is longer than the login takes: 255 bytes in RSA-AES, 63 in \
+                     MS-Logon"
+                }
+            }),
+            Self::MsLogonIINotAllowed => f.write_str(
+                "the only login the server offers that is supported is MS-Logon II, from which \
+                 anyone who can read the network traffic can work out the password, and it is not \
+                 allowed",
+            ),
+            Self::InvalidMsLogonKey => {
+                f.write_str("the server's numbers for MS-Logon give no key to encrypt with")
             }
             Self::EncryptionUnavailable { offered } => write!(
                 f,

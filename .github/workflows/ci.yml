@@ -21,10 +21,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace
-      - name: The Proxy carries no zlib, JPEG, TLS or RSA-AES library
+      - name: The Proxy carries no zlib, JPEG, TLS, RSA-AES or MS-Logon library
         run: |
           deps=$(cargo tree -p justvnc-proxy --all-features -e normal --prefix none)
-          ! echo "$deps" | grep -E '^(flate2|miniz_oxide|zune-jpeg|justvnc-decode|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2) '
+          ! echo "$deps" | grep -E '^(flate2|miniz_oxide|zune-jpeg|justvnc-decode|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2|x25519-dalek|curve25519-dalek|chacha20poly1305|chacha20|poly1305|blake2) '
 
   wasm:
     runs-on: ubuntu-latest
@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p justvnc-proto --target wasm32-unknown-unknown
       - run: cargo build -p justvnc-proto --target wasm32-unknown-unknown --features rsa-aes
+      - run: cargo build -p justvnc-proto --target wasm32-unknown-unknown --features ms-logon
 
   features:
     runs-on: ubuntu-latest
@@ -50,6 +51,7 @@ jobs:
       - run: cargo test -p justvnc --features decode,jpeg --test features
       - run: cargo test -p justvnc --features client,tls --test features
       - run: cargo test -p justvnc --features client,rsa-aes --test features
+      - run: cargo test -p justvnc --features client,ms-logon --test features
 
   i686:
     runs-on: ubuntu-latest
