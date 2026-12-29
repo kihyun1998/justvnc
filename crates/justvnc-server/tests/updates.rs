@@ -537,10 +537,13 @@ fn announces_a_new_size_then_sends_the_whole_framebuffer() {
             .iter()
             .filter(|e| !matches!(e, ClientEvent::UpdateComplete))
             .collect::<Vec<_>>(),
-        [&ClientEvent::DesktopResized {
-            width: 80,
-            height: 20
-        }],
+        [
+            &ClientEvent::UpdateStarted,
+            &ClientEvent::DesktopResized {
+                width: 80,
+                height: 20
+            }
+        ],
         "the DesktopSize update holds nothing else"
     );
 

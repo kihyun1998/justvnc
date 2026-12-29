@@ -61,12 +61,16 @@ fn asks_tigervnc_for_sizes_and_reports_what_came_of_each() {
     session.request_update(false, whole(48, 24));
     assert_eq!(
         next_update(&mut session, &mut server),
-        [Event::ServerTakesDesktopSize, Event::UpdateComplete]
+        [
+            Event::UpdateStarted,
+            Event::ServerTakesDesktopSize,
+            Event::UpdateComplete
+        ]
     );
     session.request_update(true, whole(48, 24));
     assert_eq!(
         next_update(&mut session, &mut server),
-        [Event::UpdateComplete]
+        [Event::UpdateStarted, Event::UpdateComplete]
     );
 
     session.request_desktop_size(64, 32).unwrap();
@@ -74,6 +78,7 @@ fn asks_tigervnc_for_sizes_and_reports_what_came_of_each() {
     assert_eq!(
         next_update(&mut session, &mut server),
         [
+            Event::UpdateStarted,
             Event::DesktopResized {
                 width: 64,
                 height: 32
@@ -82,12 +87,16 @@ fn asks_tigervnc_for_sizes_and_reports_what_came_of_each() {
             Event::UpdateComplete
         ]
     );
-    assert_eq!(update(&mut session, &mut server), [Event::UpdateComplete]);
+    assert_eq!(
+        update(&mut session, &mut server),
+        [Event::UpdateStarted, Event::UpdateComplete]
+    );
 
     session.request_desktop_size(20000, 600).unwrap();
     assert_eq!(
         update(&mut session, &mut server),
         [
+            Event::UpdateStarted,
             Event::DesktopSizeAnswered(DesktopSizeAnswer::Prohibited),
             Event::UpdateComplete
         ]
@@ -97,6 +106,7 @@ fn asks_tigervnc_for_sizes_and_reports_what_came_of_each() {
     assert_eq!(
         update(&mut session, &mut server),
         [
+            Event::UpdateStarted,
             Event::DesktopSizeAnswered(DesktopSizeAnswer::InvalidLayout),
             Event::UpdateComplete
         ]
@@ -159,7 +169,11 @@ fn told_of(screens: &[[u8; 16]]) -> ClientSession {
         .unwrap();
     assert_eq!(
         drain_events(&mut session),
-        [Event::ServerTakesDesktopSize, Event::UpdateComplete]
+        [
+            Event::UpdateStarted,
+            Event::ServerTakesDesktopSize,
+            Event::UpdateComplete
+        ]
     );
     session
 }
@@ -175,6 +189,7 @@ fn takes_a_size_set_for_a_request_it_never_made_as_a_change_by_the_server() {
     assert_eq!(
         drain_events(&mut session),
         [
+            Event::UpdateStarted,
             Event::ServerTakesDesktopSize,
             Event::DesktopResized {
                 width: 64,
@@ -213,6 +228,7 @@ fn reports_one_answer_for_each_request_it_sent() {
     assert_eq!(
         drain_events(&mut session),
         [
+            Event::UpdateStarted,
             resized(64, 32),
             Event::DesktopSizeAnswered(DesktopSizeAnswer::Done),
             resized(32, 16),
@@ -250,7 +266,11 @@ fn reports_why_a_size_was_not_set_and_keeps_nothing_from_the_rectangle() {
 
         assert_eq!(
             drain_events(&mut session),
-            [Event::DesktopSizeAnswered(answer), Event::UpdateComplete]
+            [
+                Event::UpdateStarted,
+                Event::DesktopSizeAnswered(answer),
+                Event::UpdateComplete
+            ]
         );
         session.request_desktop_size(64, 32).unwrap();
         assert_eq!(
@@ -284,7 +304,11 @@ fn says_that_the_server_takes_a_size_even_where_the_first_rectangle_is_a_refusal
 
     assert_eq!(
         drain_events(&mut session),
-        [Event::ServerTakesDesktopSize, Event::UpdateComplete]
+        [
+            Event::UpdateStarted,
+            Event::ServerTakesDesktopSize,
+            Event::UpdateComplete
+        ]
     );
 }
 
@@ -303,6 +327,7 @@ fn takes_any_reason_but_its_own_request_as_a_change_by_the_server() {
             assert_eq!(
                 drain_events(&mut session),
                 [
+                    Event::UpdateStarted,
                     Event::DesktopResized {
                         width: 64,
                         height: 32
@@ -343,6 +368,7 @@ fn reports_a_size_only_when_it_differs_from_the_current_one() {
     assert_eq!(
         drain_events(&mut session),
         [
+            Event::UpdateStarted,
             done.clone(),
             resized(64, 24),
             resized(64, 32),
@@ -372,6 +398,7 @@ fn refuses_a_size_over_the_limits_before_its_screens_arrive() {
                 max: 8192,
             });
             assert_eq!(result, Err(too_large.clone()), "{reason:?}");
+            assert_eq!(session.poll_event(), Ok(Some(Event::UpdateStarted)));
             assert_eq!(session.poll_event(), Err(too_large));
         }
     }
@@ -506,7 +533,7 @@ fn gives_the_same_events_wherever_the_bytes_are_split() {
         drain_events(&mut session)
     };
     let expected = events_split_at(0);
-    assert_eq!(expected.len(), 8);
+    assert_eq!(expected.len(), 11);
 
     for at in 0..bytes.len() {
         assert_eq!(events_split_at(at), expected, "split at {at}");

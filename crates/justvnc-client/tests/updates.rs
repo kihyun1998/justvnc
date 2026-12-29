@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    ONE_PIXEL, SERVER_CAPS, UNDECODABLE, UNSUPPORTED, connected, drain_events, drain_transmit,
-    one_pixel_events, undecodable, unsupported,
+    BELL, CUT_TEXT, ONE_PIXEL, REQUEST, SERVER_CAPS, UNDECODABLE, UNSUPPORTED, connected,
+    drain_events, drain_transmit, fence, one_pixel_events, undecodable, unsupported,
 };
 use justvnc_client::{
     ClientConfig, ClientSession, Encoding, Error, Event, Framebuffer, Limits, MessageError,
@@ -163,6 +163,7 @@ fn resizes_on_desktop_size_and_keeps_the_top_left() {
     assert_eq!(
         events,
         [
+            Event::UpdateStarted,
             Event::DesktopResized {
                 width: 16,
                 height: 8
@@ -282,9 +283,53 @@ fn stops_at_a_server_message_it_does_not_handle_and_stays_stopped() {
     assert_eq!(session.poll_event(), Err(unsupported()));
 }
 
-/// Takes what [`ONE_PIXEL`] is reported as, and then `error` from every call.
-fn assert_gives_one_pixel_and_then(session: &mut ClientSession, error: Error) {
-    for event in one_pixel_events() {
+#[test]
+fn reports_an_updates_start_with_its_header_and_not_with_the_message_before_it() {
+    for (before, reported) in [
+        (&fence(REQUEST, b"")[..], vec![]),
+        (BELL, vec![Event::Bell]),
+        (CUT_TEXT, vec![Event::CutText("hi".into())]),
+    ] {
+        let mut session = connected(ClientConfig::default());
+        let mut events_after = |bytes: &[u8]| {
+            session.receive(bytes).unwrap();
+            drain_events(&mut session)
+        };
+        let (_, rectangle) = ONE_PIXEL.split_at(4);
+        let [_, pixel, complete] = one_pixel_events();
+
+        assert_eq!(events_after(before), reported);
+        assert_eq!(events_after(&[0, 0, 0]), []);
+        assert_eq!(events_after(&[2]), [Event::UpdateStarted]);
+        assert_eq!(events_after(&rectangle[..15]), []);
+        assert_eq!(events_after(&rectangle[15..]), std::slice::from_ref(&pixel));
+        assert_eq!(events_after(rectangle), [pixel, complete]);
+        assert_eq!(
+            events_after(&[before, ONE_PIXEL, before].concat()),
+            [&reported[..], &one_pixel_events(), &reported].concat(),
+            "in one read"
+        );
+    }
+}
+
+#[test]
+fn reports_the_start_of_an_update_without_rectangles_and_of_none_it_refuses() {
+    let mut session = connected(ClientConfig::default());
+
+    session.receive(&[0, 0, 0, 0]).unwrap();
+    assert_eq!(
+        drain_events(&mut session),
+        [Event::UpdateStarted, Event::UpdateComplete]
+    );
+
+    // 16385 rectangles, one more than the limit.
+    let refused = session.receive(&[0, 0, 0x40, 1]).unwrap_err();
+    assert_eq!(session.poll_event(), Err(refused));
+}
+
+/// Takes what [`ONE_PIXEL`] is reported as and then `more`, and then `error` from every call.
+fn assert_gives_one_pixel_and_then(session: &mut ClientSession, more: &[Event], error: Error) {
+    for event in one_pixel_events().into_iter().chain(more.iter().cloned()) {
         assert_eq!(session.poll_event(), Ok(Some(event)));
     }
     for _ in 0..3 {
@@ -300,7 +345,7 @@ fn gives_the_events_before_a_rectangle_it_cannot_decode_and_from_then_on_the_err
     let received = session.receive(&[ONE_PIXEL, UNDECODABLE, ONE_PIXEL].concat());
 
     assert_eq!(received, Ok(()));
-    assert_gives_one_pixel_and_then(&mut session, undecodable());
+    assert_gives_one_pixel_and_then(&mut session, &[Event::UpdateStarted], undecodable());
 }
 
 #[test]
@@ -310,7 +355,7 @@ fn gives_the_events_before_a_message_it_cannot_frame_and_from_then_on_the_error(
     let received = session.receive(&[ONE_PIXEL, UNSUPPORTED].concat());
 
     assert_eq!(received, Err(unsupported()));
-    assert_gives_one_pixel_and_then(&mut session, unsupported());
+    assert_gives_one_pixel_and_then(&mut session, &[], unsupported());
 }
 
 #[test]
@@ -320,7 +365,7 @@ fn keeps_to_the_error_it_gave_first_where_a_waiting_rectangle_cannot_be_decoded_
     let received = session.receive(&[ONE_PIXEL, UNDECODABLE, UNSUPPORTED].concat());
 
     assert_eq!(received, Err(unsupported()));
-    assert_gives_one_pixel_and_then(&mut session, unsupported());
+    assert_gives_one_pixel_and_then(&mut session, &[Event::UpdateStarted], unsupported());
 }
 
 #[test]
@@ -329,6 +374,7 @@ fn reports_nothing_after_an_error_where_the_clipboard_is_turned_on_again() {
     session.receive(&SERVER_CAPS).unwrap();
     assert_eq!(drain_events(&mut session), [Event::ServerTakesUtf8]);
     session.receive(UNDECODABLE).unwrap();
+    assert_eq!(session.poll_event(), Ok(Some(Event::UpdateStarted)));
     assert_eq!(session.poll_event(), Err(undecodable()));
 
     session.set_clipboard(false);

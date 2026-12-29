@@ -9,7 +9,8 @@
 //! another JPEG quality after each chunk.
 //!
 //! None of the host's text may be sent before the session reports that it is connected, and no
-//! clipboard event reported while the clipboard is off. An error, from `receive` or from
+//! clipboard event reported while the clipboard is off. An update's start is reported before anything
+//! the update holds and before its end, and once. An error, from `receive` or from
 //! `poll_event`, is what both return from then on.
 #![no_main]
 
@@ -57,6 +58,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut connected = false;
     let mut clipboard = true;
+    let mut updating = false;
     for (count, piece) in server.chunks(size).enumerate() {
         let received = session.receive(piece);
         let failed = loop {
@@ -74,6 +76,23 @@ fuzz_target!(|data: &[u8]| {
                 clipboard || !about_clipboard,
                 "reported {event:?} while the clipboard is off"
             );
+            match event {
+                Event::UpdateStarted => {
+                    assert!(!updating, "an update started inside another");
+                    updating = true;
+                }
+                Event::Rectangle(_)
+                | Event::Copy { .. }
+                | Event::DesktopResized { .. }
+                | Event::ServerTakesDesktopSize
+                | Event::DesktopSizeAnswered(_)
+                | Event::Cursor(_)
+                | Event::UpdateComplete => {
+                    assert!(updating, "reported {event:?} before its update's start");
+                    updating = event != Event::UpdateComplete;
+                }
+                _ => {}
+            }
         };
         if received.is_err() {
             assert_eq!(received.err(), failed, "the errors differ");

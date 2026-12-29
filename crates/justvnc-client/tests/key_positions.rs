@@ -45,7 +45,10 @@ fn takes_the_rectangle_only_where_it_was_offered() {
     offered.receive(&SERVER_TAKES_POSITIONS).unwrap();
     let refused = not_offered.receive(&SERVER_TAKES_POSITIONS);
 
-    assert_eq!(drain_events(&mut offered), [Event::UpdateComplete]);
+    assert_eq!(
+        drain_events(&mut offered),
+        [Event::UpdateStarted, Event::UpdateComplete]
+    );
     assert_eq!(drain_transmit(&mut offered), []);
     assert_eq!(
         refused,
@@ -325,7 +328,10 @@ fn goes_on_after_a_later_list_brings_the_rectangle_again() {
     assert!(list.contains(&QEMU_EXTENDED_KEY_EVENT), "{list:?}");
     session.receive(&SERVER_TAKES_POSITIONS).unwrap();
 
-    assert_eq!(drain_events(&mut session), [Event::UpdateComplete]);
+    assert_eq!(
+        drain_events(&mut session),
+        [Event::UpdateStarted, Event::UpdateComplete]
+    );
     session.key_event_with_position(false, HANGUL.0, HANGUL.1);
     assert_eq!(
         drain_transmit(&mut session),

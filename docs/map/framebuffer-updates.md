@@ -59,6 +59,20 @@ So a host that wants Raw pixels from TigerVNC, to spend bandwidth instead of CPU
 - **Colour-mapped formats** are refused (`UnsupportedPixelFormat`), whether configured or the server's own. They need SetColourMapEntries, which is not handled.
 - **Invalid formats** are refused the same way. `PixelFormat::is_valid` holds rfbproto's rules: 8, 16 or 32 bits per pixel, depth no larger, each max one less than a power of two, and each colour inside the pixel once shifted. The last is not spelled out in rfbproto; it follows from "shift right by red-shift, AND with red-max". A server's ServerInit is untrusted, and the `client_session` fuzz target found that a blue-shift of 38 in a 32-bit pixel made Tight's TPIXEL conversion panic on shift overflow (`fuzz-tight-blue-shift-38.server.bin`). `Decoder::decode` checks the same rule, so a caller who uses the decoder without the session gets `Unsupported` instead of a panic. Depth is not checked against the sum of the max bits, since rfbproto notes servers that send depth equal to bits-per-pixel.
 
+## When an update starts
+
+`Event::UpdateStarted` says that a FramebufferUpdate has started to arrive. The session reports it once for each update, as soon as the 4 bytes of its header are there and before its first rectangle, always and with no setting (maintainer's call, #51). No other message brings it.
+
+It is for a host that picks a JPEG quality by itself from how long an update takes to arrive. Before #51 the session reported nothing until the first whole rectangle was there, so such a host counted from the first bytes after its request, and those can be a fence, which the session answers without telling it. The wait for the picture then counted as transfer. Against a stand-in server that sent a fence and then a 104 KB picture 60, 100 or 300 ms later, one host went from level 8 to 6 in 8 of 8 runs, and stayed at 8 where Fence was not offered (#51).
+
+- **Only the client session has the header framed by itself** (`ServerMessageReader::with_update_start`). Without that the header belongs to the first rectangle's piece. The Proxy forwards whole pieces and a Recording keeps an entry for each (`recording-sessions.md`), so neither turns it on.
+- **A refused header reports no start**: the count is checked first. An update of no rectangles has a start and an end.
+- **A pixel format or LastRect given between the header and the first rectangle waits for the next message**, as it does anywhere inside an update.
+- **It is an event like the others**, so the answer to a later fence waits until the host has taken it too ("Continuous updates").
+- **It carries no time**, since the session has no clock (ADR-0001). The event's own documentation says how a host places it in time. The Tokio driver reads only when no event waits, so it gives the start before it reads on.
+
+TigerVNC's viewer does the same: `CMsgReader::readFramebufferUpdate` calls `framebufferUpdateStart` once the header is read, and `CConn` notes the time and its place in the stream there (`79a35c5`).
+
 ## When a rectangle is decoded
 
 **A rectangle waits as the server sent it, and is decoded when the host takes its event** (`ClientSession::poll_event`, `event_queue.rs` in `justvnc-client`; maintainer's call, #53). Before that, `receive` decoded every rectangle it completed and queued the pixels. What a server sends is small and the pixels are not, and `Limits` bounds one rectangle, not their sum. Now the queue grows with the bytes received, and the session makes one rectangle's pixels at a time, which the host then owns. What a host keeps of the events it has taken is its own.
@@ -67,11 +81,11 @@ What one `receive` of 64 KB, the most the Tokio driver reads at once, left alloc
 
 | Rectangles | Screen | Decoded in `receive` | Decoded when taken |
 |---|---|---|---|
-| 4095 Tight fills, 8192 wide | 8192x4 | 537 MB | 0.47 MB |
-| 4095 Tight fills, 2048 wide | 2048x4 | 134 MB | 0.47 MB |
+| 4095 Tight fills, 8192 wide | 8192x4 | 537 MB | 0.80 MB |
+| 4095 Tight fills, 2048 wide | 2048x4 | 134 MB | 0.80 MB |
 | 1872 of ZRLE solid tiles | 2048x64 | 981 MB | 0.33 MB |
 
-Measured on 64-bit Windows, 2026-12-28, with an allocator that counts. While the queue grew it held up to 0.7 MB. `tests/memory.rs` in `justvnc-client` repeats the three cases. The work is spread out too. In one run of a release build, `receive` took under 1 ms for the ZRLE rectangles, and decoding them 1.0 s in all, at most 3.4 ms for one event.
+Measured on 64-bit Windows, 2026-12-28, with an allocator that counts; the last column again on 2026-12-29, when an update's start became an event (#51). That event is the 4097th of the fills' updates and doubles their queue, which held 0.47 MB before. While the queue grew it held up to 1.2 MB. `tests/memory.rs` in `justvnc-client` repeats the three cases. The work is spread out too. In one run of a release build, `receive` took under 1 ms for the ZRLE rectangles, and decoding them 1.0 s in all, at most 3.4 ms for one event.
 
 - **An event has a fixed cost in the queue**, 80 bytes, however short its message is. The queue doubles as it grows. The worst case found is 64 KB of Bells, one byte each: 5.4 MB, and 8.1 MB while the queue grew. That was so before too.
 - **Cursors and clipboard text are still decoded in `receive`.** A cursor's image is at most four times its data. Text is compressed, so it is not bounded that way: 62 Extended Clipboard messages of 1 MiB of text each fit 64 KB, and left 65 MB in the queue. Each is within `max_cut_text_length`; nothing bounds their sum.

@@ -130,7 +130,12 @@ fn decodes_a_fill_wider_than_2048() {
     session.receive(&[0x80, 1, 2, 3]).unwrap();
 
     let events = common::drain_events(&mut session);
-    let [Event::Rectangle(fill), Event::UpdateComplete] = &events[..] else {
+    let [
+        Event::UpdateStarted,
+        Event::Rectangle(fill),
+        Event::UpdateComplete,
+    ] = &events[..]
+    else {
         panic!("expected one rectangle, got {} events", events.len());
     };
     let rect = Rect {

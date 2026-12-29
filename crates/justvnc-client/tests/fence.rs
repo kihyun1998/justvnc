@@ -1,29 +1,14 @@
 mod common;
 
 use common::{
-    ONE_PIXEL, UNDECODABLE, connected, drain_events, drain_transmit, one_pixel_events, undecodable,
+    BELL, CUT_TEXT, ONE_PIXEL, REQUEST, UNDECODABLE, connected, drain_events, drain_transmit,
+    fence, one_pixel_events, undecodable,
 };
 use justvnc_client::{ClientConfig, Error, Event, MessageError};
-
-const BELL: &[u8] = &[2];
 
 const BLOCK_BEFORE: u32 = 1;
 const BLOCK_AFTER: u32 = 2;
 const SYNC_NEXT: u32 = 4;
-const REQUEST: u32 = 0x8000_0000;
-
-/// A fence as rfbproto lays it out, the same both ways: type 248, 3 bytes of padding, the flags,
-/// the payload's length and the payload.
-fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
-    let length = payload.len() as u8;
-    [
-        &[248, 0, 0, 0][..],
-        &flags.to_be_bytes(),
-        &[length],
-        payload,
-    ]
-    .concat()
-}
 
 #[test]
 fn answers_a_fence_with_its_payload_and_the_flags_it_keeps_to() {
@@ -98,6 +83,7 @@ fn never_answers_a_fence_after_a_rectangle_it_cannot_decode() {
         assert_eq!(session.poll_event(), Ok(Some(event)));
     }
     assert_eq!(drain_transmit(&mut session), fence(0, b"before"));
+    assert_eq!(session.poll_event(), Ok(Some(Event::UpdateStarted)));
     for _ in 0..3 {
         assert_eq!(session.poll_event(), Err(undecodable()));
         assert_eq!(drain_transmit(&mut session), []);
@@ -220,9 +206,6 @@ fn sends_only_the_fences_answer_where_the_clipboard_was_turned_off_meanwhile() {
     assert_eq!(session.poll_event(), Ok(Some(Event::Bell)));
     assert_eq!(drain_transmit(&mut session), fence(BLOCK_AFTER, b"wait"));
 }
-
-/// RFC 6143 section 7.6.4, ServerCutText.
-const CUT_TEXT: &[u8] = &[3, 0, 0, 0, 0, 0, 0, 2, b'h', b'i'];
 
 #[test]
 fn answers_a_fence_without_waiting_for_the_events_turning_the_clipboard_off_dropped() {

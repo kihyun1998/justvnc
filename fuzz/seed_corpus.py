@@ -106,25 +106,26 @@ def main():
             continue
         head = b[init + 4:init + 20] + b[init:init + 4]
         for offered in (0, 1, 3, 7, 15):
-            write("server_messages", f"{name}-{offered}", head + bytes([offered]) + b[end:])
+            write("server_messages", f"{name}-{offered}", head + bytes([offered, 0]) + b[end:])
+        write("server_messages", f"{name}-15-update-start", head + bytes([15, 1]) + b[end:])
         if name == "tigervnc-3.8-none-copyrect":
             for suffix, offered, flags, extra in (
                 ("continuous", 63, 64, CONTINUOUS_UPDATES),
                 ("key-positions", 128, 32, TAKES_KEY_POSITIONS),
             ):
                 write("server_messages", f"{name}-{suffix}",
-                      head + bytes([offered]) + extra + b[end:] + extra)
+                      head + bytes([offered, 0]) + extra + b[end:] + extra)
                 for chunk in (0, 7):
                     write("client_session", f"{name}-{chunk}-{suffix}",
                           bytes([flags, chunk]) + b[:end] + extra + b[end:] + extra)
             write("server_messages", f"{name}-wide-fill",
-                  head[:16] + WIDE_SCREEN + bytes([0]) + WIDE_FILL)
+                  head[:16] + WIDE_SCREEN + bytes([0, 0]) + WIDE_FILL)
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-wide-fill",
                       bytes([0, chunk]) + b[:init] + WIDE_SCREEN + b[init + 4:end] + WIDE_FILL)
         if "cut-text-and-bell" in name:
             write("server_messages", f"{name}-oversized",
-                  head + bytes([64]) + b[end:] + OVERSIZED_CUT_TEXT)
+                  head + bytes([64, 0]) + b[end:] + OVERSIZED_CUT_TEXT)
             for chunk in (0, 7):
                 write("client_session", f"{name}-{chunk}-oversized",
                       bytes([0, chunk]) + b + OVERSIZED_CUT_TEXT)

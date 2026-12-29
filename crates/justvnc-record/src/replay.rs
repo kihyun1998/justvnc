@@ -26,7 +26,8 @@ pub struct Replay<R> {
 /// One recorded message, replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// The Viewer was shown this: the client role's events for one message from the Target.
+    /// The Viewer was shown this: the client role's events for one message from the Target, without
+    /// [`Event::UpdateStarted`].
     Shown { time: Duration, events: Vec<Event> },
     /// The Viewer sent this message to the Target.
     Sent {
@@ -104,6 +105,9 @@ impl<R: Read> Replay<R> {
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => Event::CutText(text.to_string()),
+                Framed::UpdateStart => {
+                    return Err(not_recorded("a Recording holds no update header by itself"));
+                }
                 Framed::Cursor { .. } => {
                     return Err(not_recorded("a Recording holds no cursor shapes"));
                 }

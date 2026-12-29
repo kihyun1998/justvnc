@@ -27,7 +27,7 @@ A Recording may come from anywhere. The reader checks the ServerInit length agai
 
 ## Replay
 
-`Replay` cannot use `ClientSession`: that needs a handshake and keeps one pixel format. It frames with `ServerMessageReader` and decodes with `Decoder`, and applies a recorded SetPixelFormat (format and framing) and SetEncodings (LastRect) at the entry where they appear, the point where the Proxy applied them. Replay is from the start only: Tight and ZRLE carry zlib streams across rectangles.
+`Replay` cannot use `ClientSession`: that needs a handshake and keeps one pixel format. It frames with `ServerMessageReader` and decodes with `Decoder`, and applies a recorded SetPixelFormat (format and framing) and SetEncodings (LastRect) at the entry where they appear, the point where the Proxy applied them. Replay is from the start only: Tight and ZRLE carry zlib streams across rectangles. It reports no `Event::UpdateStarted`: an update's header has no entry, and so no time, of its own.
 
 Each entry must hold exactly one message; one that holds less or more stops replay with an error. A Recording the Proxy wrote always satisfies this; the replay tests, run on the Proxy's own Recordings of TigerVNC, would fail otherwise.
 

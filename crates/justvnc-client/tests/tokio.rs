@@ -159,10 +159,9 @@ async fn a_desktop_size_is_sent_once_the_server_takes_one() {
         0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 3, 0, 0xff, 0xff, 0xfe, 0xcc, 0, 0, 0, 0,
     ];
     server.write_all(&update).await.unwrap();
-    assert_eq!(
-        connection.next_event().await.unwrap(),
-        Event::ServerTakesDesktopSize
-    );
+    for event in [Event::UpdateStarted, Event::ServerTakesDesktopSize] {
+        assert_eq!(connection.next_event().await.unwrap(), event);
+    }
 
     connection.request_desktop_size(800, 600).await.unwrap();
 
@@ -192,10 +191,9 @@ async fn a_key_is_sent_with_its_position_once_the_server_takes_positions() {
     // One QEMU Extended Key Event rectangle (-258), which has no data.
     let update = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xfe, 0xfe];
     server.write_all(&update).await.unwrap();
-    assert_eq!(
-        in_time(connection.next_event()).await.unwrap(),
-        Event::UpdateComplete
-    );
+    for event in [Event::UpdateStarted, Event::UpdateComplete] {
+        assert_eq!(in_time(connection.next_event()).await.unwrap(), event);
+    }
 
     connection
         .key_event_with_position(true, 0xff31, 0x72)
@@ -404,6 +402,28 @@ async fn another_jpeg_quality_is_asked_for_while_connected() {
     assert_eq!(read_encodings(&mut server).await.last(), Some(&-29));
 }
 
+#[tokio::test]
+async fn the_start_of_an_update_is_reported_while_only_its_header_has_come() {
+    let (mut connection, mut server) = connected(1024).await;
+    let (header, rest) = ONE_PIXEL.split_at(4);
+    let [started, pixel, complete] = one_pixel_events();
+
+    server.write_all(header).await.unwrap();
+    assert_eq!(in_time(connection.next_event()).await.unwrap(), started);
+
+    server.write_all(rest).await.unwrap();
+    for event in [pixel, complete] {
+        assert_eq!(in_time(connection.next_event()).await.unwrap(), event);
+    }
+}
+
+fn bad_data() -> [(&'static [u8], Vec<Event>, Error); 2] {
+    [
+        (UNDECODABLE, vec![Event::UpdateStarted], undecodable()),
+        (UNSUPPORTED, vec![], unsupported()),
+    ]
+}
+
 async fn assert_fails_for_good(connection: &mut Connection<DuplexStream>, expected: &Error) {
     for _ in 0..2 {
         let failed = in_time(connection.next_event()).await;
@@ -416,11 +436,11 @@ async fn assert_fails_for_good(connection: &mut Connection<DuplexStream>, expect
 
 #[tokio::test]
 async fn an_error_comes_after_the_events_before_it_and_then_every_time() {
-    for (bad, expected) in [(UNDECODABLE, undecodable()), (UNSUPPORTED, unsupported())] {
+    for (bad, reported, expected) in bad_data() {
         let (mut connection, mut server) = connected(1024).await;
         server.write_all(&[ONE_PIXEL, bad].concat()).await.unwrap();
 
-        for event in one_pixel_events() {
+        for event in one_pixel_events().into_iter().chain(reported) {
             assert_eq!(in_time(connection.next_event()).await.unwrap(), event);
         }
         assert_fails_for_good(&mut connection, &expected).await;
@@ -429,14 +449,14 @@ async fn an_error_comes_after_the_events_before_it_and_then_every_time() {
 
 #[tokio::test]
 async fn an_answer_a_closed_server_does_not_take_hides_no_event_and_no_error() {
-    for (bad, expected) in [(UNDECODABLE, undecodable()), (UNSUPPORTED, unsupported())] {
+    for (bad, reported, expected) in bad_data() {
         let (mut connection, mut server) = connected(1024).await;
         let sent = [&BELL[..], &SERVER_FENCE, &BELL, bad].concat();
         server.write_all(&sent).await.unwrap();
         drop(server);
 
-        for _ in 0..2 {
-            assert_eq!(in_time(connection.next_event()).await.unwrap(), Event::Bell);
+        for event in [Event::Bell, Event::Bell].into_iter().chain(reported) {
+            assert_eq!(in_time(connection.next_event()).await.unwrap(), event);
         }
         assert_fails_for_good(&mut connection, &expected).await;
     }

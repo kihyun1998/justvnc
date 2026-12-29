@@ -1,17 +1,17 @@
 //! Frames arbitrary bytes as the server's messages after ServerInit.
 //!
-//! Input: PIXEL_FORMAT (16 bytes), framebuffer width and height (U16 each), a flags byte (bit 0:
-//! LastRect offered; bit 1: Extended Clipboard offered; bit 2: Cursor and Cursor With Alpha
-//! offered; bit 3: ExtendedDesktopSize offered; bit 4: Fence offered; bit 5: ContinuousUpdates
-//! offered; bit 6: ServerCutText over the limit accepted; bit 7: QEMU Extended Key Event
-//! offered), then the message stream.
+//! Input: PIXEL_FORMAT (16 bytes), framebuffer width and height (U16 each), two flags bytes, then
+//! the message stream. The first byte's bits: bit 0, LastRect offered; bit 1, Extended Clipboard
+//! offered; bit 2, Cursor and Cursor With Alpha offered; bit 3, ExtendedDesktopSize offered; bit 4,
+//! Fence offered; bit 5, ContinuousUpdates offered; bit 6, ServerCutText over the limit accepted;
+//! bit 7, QEMU Extended Key Event offered. The second's: bit 0, an update's header framed by itself.
 #![no_main]
 
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_proto::{Limits, PixelFormat};
 use libfuzzer_sys::fuzz_target;
 
-const HEAD: usize = PixelFormat::LEN + 2 + 2 + 1;
+const HEAD: usize = PixelFormat::LEN + 2 + 2 + 2;
 
 fn reader(head: &[u8; HEAD]) -> ServerMessageReader {
     let format = PixelFormat::from_bytes(head[..PixelFormat::LEN].try_into().unwrap());
@@ -41,6 +41,9 @@ fn reader(head: &[u8; HEAD]) -> ServerMessageReader {
     }
     if head[20] & 128 != 0 {
         reader = reader.with_qemu_extended_key_event();
+    }
+    if head[21] & 1 != 0 {
+        reader = reader.with_update_start();
     }
     reader
 }

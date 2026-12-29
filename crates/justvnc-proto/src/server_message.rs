@@ -7,6 +7,10 @@ use crate::{CutText, Limits, MessageError, PixelFormat, Rect, Screen, encoding, 
 /// One framed piece of the server's message stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Framed {
+    /// The header of a FramebufferUpdate, whose rectangles come next. Comes only with
+    /// [`ServerMessageReader::with_update_start`]; without it the header belongs to the piece after
+    /// it.
+    UpdateStart,
     /// A rectangle of pixel data, still in its encoding.
     Rectangle {
         rect: Rect,
@@ -82,6 +86,7 @@ pub struct ServerMessageReader {
     qemu_extended_key_event: bool,
     continuous_updates: bool,
     fence: bool,
+    update_start: bool,
     rectangles: Rectangles,
     /// Bytes per pixel and per TPIXEL, and LastRect, to take from the next message on.
     next_format: Option<(usize, usize)>,
@@ -129,6 +134,7 @@ impl ServerMessageReader {
             qemu_extended_key_event: false,
             continuous_updates: false,
             fence: false,
+            update_start: false,
             rectangles: Rectangles::None,
             next_format: None,
             next_last_rect: None,
@@ -185,6 +191,13 @@ impl ServerMessageReader {
     /// Accepts ServerFence, for a client that offered the Fence pseudo-encoding.
     pub fn with_fence(mut self) -> Self {
         self.fence = true;
+        self
+    }
+
+    /// Frames the header of a FramebufferUpdate by itself, as [`Framed::UpdateStart`], as soon as it
+    /// has come, for a caller that has to know when an update starts to arrive.
+    pub fn with_update_start(mut self) -> Self {
+        self.update_start = true;
         self
     }
 
@@ -346,6 +359,9 @@ impl ServerMessageReader {
             }
             Rectangles::Left(count)
         };
+        if self.update_start {
+            return Ok(Some((Framed::UpdateStart, UPDATE_HEADER)));
+        }
         match self.next(&buf[UPDATE_HEADER..]) {
             Ok(Some((framed, used))) => Ok(Some((framed, UPDATE_HEADER + used))),
             other => {

@@ -72,6 +72,66 @@ fn ends_an_update_at_last_rect_only_when_it_was_offered() {
     );
 }
 
+#[test]
+fn frames_the_header_of_an_update_by_itself_only_for_a_caller_that_asked() {
+    let update = [&[0, 0, 0, 1][..], &RAW_1X1, &[1, 2, 3, 0]].concat();
+    let mut with = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_update_start();
+    let mut without = ServerMessageReader::new(&XRGB, 64, 64, Limits::default());
+    let rectangle = Framed::Rectangle {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+        encoding: 0,
+        data: vec![1, 2, 3, 0],
+    };
+
+    for end in 0..4 {
+        assert_eq!(with.next(&update[..end]), Ok(None), "cut at {end}");
+    }
+    assert_eq!(with.next(&update[..4]), Ok(Some((Framed::UpdateStart, 4))));
+    for end in 4..update.len() {
+        assert_eq!(with.next(&update[4..end]), Ok(None), "cut at {end}");
+    }
+    assert_eq!(
+        with.next(&update[4..]),
+        Ok(Some((rectangle.clone(), update.len() - 4)))
+    );
+    assert_eq!(with.next(&[]), Ok(Some((Framed::UpdateEnd, 0))));
+
+    assert_eq!(without.next(&update[..4]), Ok(None));
+    assert_eq!(without.next(&update), Ok(Some((rectangle, update.len()))));
+}
+
+#[test]
+fn frames_the_header_by_itself_whatever_the_update_holds_and_none_it_refuses() {
+    let reader = || ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_update_start();
+    let started = Ok(Some((Framed::UpdateStart, 4)));
+
+    let mut empty = reader();
+    assert_eq!(empty.next(&[0, 0, 0, 0]), started);
+    assert_eq!(empty.next(&[]), Ok(Some((Framed::UpdateEnd, 0))));
+
+    let mut until_last_rect = reader().with_last_rect();
+    assert_eq!(until_last_rect.next(&[0, 0, 0xff, 0xff]), started);
+    assert_eq!(
+        until_last_rect.next(&LAST_RECT),
+        Ok(Some((Framed::UpdateEnd, 12)))
+    );
+
+    // 16385 rectangles, one more than the limit.
+    assert_eq!(
+        reader().next(&[0, 0, 0x40, 1]),
+        Err(MessageError::LimitExceeded {
+            field: "number-of-rectangles",
+            length: 16385,
+            max: 16384
+        })
+    );
+}
+
 const BGR233: PixelFormat = PixelFormat {
     bits_per_pixel: 8,
     depth: 8,
@@ -138,6 +198,29 @@ fn takes_last_rect_from_the_next_message_on() {
             max: 16384
         })
     );
+}
+
+#[test]
+fn takes_no_change_between_a_header_framed_by_itself_and_its_rectangles() {
+    let mut reader = ServerMessageReader::new(&XRGB, 64, 64, Limits::default()).with_update_start();
+    let started = Ok(Some((Framed::UpdateStart, 4)));
+    assert_eq!(reader.next(&[0, 0, 0, 2]), started);
+
+    reader.set_pixel_format(&BGR233);
+    reader.set_last_rect(true);
+
+    let pixel = [&RAW_1X1[..], &[4, 5, 6, 0]].concat();
+    assert!(matches!(reader.next(&pixel), Ok(Some((_, 16)))));
+    assert_eq!(
+        reader.next(&LAST_RECT),
+        Err(MessageError::UnsupportedEncoding { encoding: -224 })
+    );
+    assert!(matches!(reader.next(&pixel), Ok(Some((_, 16)))));
+    assert_eq!(reader.next(&[]), Ok(Some((Framed::UpdateEnd, 0))));
+
+    assert_eq!(reader.next(&[0, 0, 0xff, 0xff]), started);
+    let pixel = [&RAW_1X1[..], &[7]].concat();
+    assert!(matches!(reader.next(&pixel), Ok(Some((_, 13)))));
 }
 
 #[test]

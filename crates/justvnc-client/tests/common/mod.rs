@@ -88,6 +88,26 @@ pub fn undecodable() -> Error {
     Error::Decode(DecodeError::Corrupt("ZRLE zlib stream is invalid"))
 }
 
+pub const BELL: &[u8] = &[2];
+
+/// RFC 6143 section 7.6.4, ServerCutText.
+pub const CUT_TEXT: &[u8] = &[3, 0, 0, 0, 0, 0, 0, 2, b'h', b'i'];
+
+pub const REQUEST: u32 = 0x8000_0000;
+
+/// A fence as rfbproto lays it out, the same both ways: type 248, 3 bytes of padding, the flags,
+/// the payload's length and the payload.
+pub fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u8;
+    [
+        &[248, 0, 0, 0][..],
+        &flags.to_be_bytes(),
+        &[length],
+        payload,
+    ]
+    .concat()
+}
+
 /// SetColourMapEntries (RFC 6143 7.6.2), which the session does not handle.
 pub const UNSUPPORTED: &[u8] = &[1];
 
@@ -102,7 +122,7 @@ pub const SERVER_CAPS: [u8; 16] = [
 
 /// What [`ONE_PIXEL`] is reported as: the fill is red, green, blue, and the pixel 0x00RRGGBB
 /// little-endian.
-pub fn one_pixel_events() -> [Event; 2] {
+pub fn one_pixel_events() -> [Event; 3] {
     let rect = Rect {
         x: 0,
         y: 0,
@@ -111,6 +131,7 @@ pub fn one_pixel_events() -> [Event; 2] {
     };
     let pixels = vec![3, 2, 1, 0];
     [
+        Event::UpdateStarted,
         Event::Rectangle(Rectangle { rect, pixels }),
         Event::UpdateComplete,
     ]

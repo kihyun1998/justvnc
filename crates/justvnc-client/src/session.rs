@@ -153,6 +153,15 @@ pub enum Event {
     ServerKey(ServerKey),
     /// The handshake completed and the server described its desktop.
     Connected(ServerInit),
+    /// The server's next FramebufferUpdate has started to arrive: its header is here, and what it
+    /// holds may still be on its way. Comes once for every update, before everything else the update
+    /// is reported as, and for no other message.
+    ///
+    /// The event carries no time. A host that measures how long an update takes to arrive takes its
+    /// events after every read and notes the time when it gets this one. It counts the bytes of the
+    /// reads after that, up to [`Event::UpdateComplete`]: the read that brought this event may have
+    /// brought other messages too.
+    UpdateStarted,
     /// Pixels for part of the framebuffer.
     Rectangle(Rectangle),
     /// Copy the pixels at (`src_x`, `src_y`), as big as `rect`, to `rect`. The source is read as
@@ -635,7 +644,8 @@ impl ClientSession {
             .with_extended_clipboard()
             .with_oversized_cut_text()
             .with_fence()
-            .with_continuous_updates();
+            .with_continuous_updates()
+            .with_update_start();
         if self.encodings.cursor {
             reader = reader.with_cursor();
         }
@@ -730,6 +740,7 @@ impl ClientSession {
                     encoding,
                     data,
                 } => Event::Cursor(cursor(rect, encoding, &data, format).map_err(Error::Decode)?),
+                Framed::UpdateStart => Event::UpdateStarted,
                 Framed::UpdateEnd => Event::UpdateComplete,
                 Framed::Bell => Event::Bell,
                 Framed::CutText(text) => {

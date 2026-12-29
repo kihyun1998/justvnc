@@ -114,6 +114,7 @@ fn holds_what_one_read_brought_and_not_what_it_decodes_to() {
             held < 32 * ONE_READ,
             "{name}: {held} bytes for {count} rectangles"
         );
+        assert_eq!(session.poll_event(), Ok(Some(Event::UpdateStarted)));
         for _ in 0..3 {
             let (event, taken) = peak_of(|| session.poll_event());
             let Ok(Some(Event::Rectangle(rectangle))) = event else {

@@ -151,6 +151,7 @@ fn takes_a_masked_cursor_in_the_sessions_pixel_format() {
         assert_eq!(
             drain_events(&mut session),
             [
+                Event::UpdateStarted,
                 Event::Cursor(Some(Cursor {
                     width: 10,
                     height: 2,
@@ -258,6 +259,7 @@ fn divides_alpha_out_of_the_colours_of_a_cursor_with_alpha() {
     assert_eq!(
         drain_events(&mut session),
         [
+            Event::UpdateStarted,
             Event::Cursor(Some(Cursor {
                 width: 5,
                 height: 1,
@@ -288,7 +290,7 @@ fn moves_a_hotspot_outside_the_cursor_to_its_nearest_pixel() {
             .unwrap();
 
         let events = drain_events(&mut session);
-        let Some(Event::Cursor(Some(cursor))) = events.first() else {
+        let [Event::UpdateStarted, Event::Cursor(Some(cursor)), ..] = &events[..] else {
             panic!("expected a cursor first, got {events:?}");
         };
         assert_eq!((cursor.hotspot_x, cursor.hotspot_y), expected, "({x}, {y})");
@@ -331,7 +333,7 @@ fn refuses_a_cursor_larger_than_the_limit_before_its_data_arrives() {
             session.receive(&update([0, 0, 256, 256], encoding, &[])),
             Ok(())
         );
-        assert_eq!(session.poll_event(), Ok(None));
+        assert_eq!(drain_events(&mut session), [Event::UpdateStarted]);
     }
 }
 
@@ -369,7 +371,11 @@ fn reports_no_cursor_for_one_without_pixels() {
 
             assert_eq!(
                 drain_events(&mut session),
-                [Event::Cursor(None), Event::UpdateComplete],
+                [
+                    Event::UpdateStarted,
+                    Event::Cursor(None),
+                    Event::UpdateComplete
+                ],
                 "{encoding}, {width}x{height}"
             );
         }
@@ -393,7 +399,7 @@ fn gives_the_same_cursors_wherever_the_bytes_are_split() {
     let mut whole = connected(ClientConfig::default());
     whole.receive(&bytes).unwrap();
     let expected = drain_events(&mut whole);
-    assert_eq!(expected.len(), 8);
+    assert_eq!(expected.len(), 12);
 
     for at in 0..bytes.len() {
         let mut session = connected(ClientConfig::default());
