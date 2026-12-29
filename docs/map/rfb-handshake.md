@@ -78,7 +78,16 @@ RealVNC's own server was not tried. It gives its version as 4.x or 5.x, which co
 
 Security types 113 (II), 118 (III) and 119 (IV), UltraVNC's logins with a Windows account, behind the feature `ms-logon` (#39). A server with `MSLogonRequired=1` offers no other login the session knows. II is in rfbproto ("MSLogonII Authentication"); III and IV were read in UltraVNC's server and viewer source at `1c98bda`, for behaviour only, since it is GPL. The login is in `justvnc_proto::client` (`client/ms_logon.rs`).
 
-**No real UltraVNC server has been tried.** The bytes come from the source and from another implementation of the cryptography (`interop/ms_logon_answers.py`), so a wrong reading of the source would not show. The tests against a server are written and run by hand (`docs/development.md`, "UltraVNC"); the versions tried and the results go here.
+The expected bytes in the tests come from another implementation of the cryptography (`interop/ms_logon_answers.py`). The tests against a server are run by hand (`docs/development.md`, "UltraVNC"). Measured on 2026-12-29 (#39), each server in its own Windows Sandbox (Windows build 26100), with `NewMSLogon=0` and a local account in the allowed group:
+
+| UltraVNC server | Type taken | Login and one full picture | Wrong password |
+|---|---|---|---|
+| 1.8.3.5-dev | IV | yes | "authentication rejected" |
+| 1.8.3.2 | IV | yes | "authentication rejected" |
+| 1.8.3.1 | III | yes | "authentication rejected" |
+| 1.6.1.0 | II | yes, with `EnableDriver=0` | "authentication rejected" |
+
+Without `EnableDriver=0` 1.6.1.0 logged the client in and then mostly sent no picture there. That is not the login or this client: a client written for the check, logged in with a VNC password and asking for Raw alone, got a picture in 2 of 8 connections, and in 5 of 5 with the setting.
 
 What a server with MS-Logon on offers, read in the source by tag:
 
@@ -109,8 +118,9 @@ What the client does with it:
 - **Server numbers that give no key** end the login with `InvalidMsLogonKey` before the client answers: an X25519 key whose shared secret is zero, which UltraVNC's viewer refuses too, and in II a modulus of 0.
 - **Nothing says which server it is**, and the session after the login is not encrypted: `is_encrypted` is `false`, and `requiring_encryption` refuses all three.
 - **The random numbers** come as a function that fills a buffer, not as a random number generator, so that `justvnc-proto` keeps no random source and needs no trait for one. `ClientSession` gives it the operating system's (`getrandom`), and `with_host_and_random` is for a host that has its own, and for tests.
+- **Outside ASCII.** A password with "é비밀" in it was taken by all four servers. The user name "vnctést" was refused by all four and "vnc시험" by the three it was tried on (not 1.8.3.2), although Windows itself took both accounts where that was checked (all but 1.8.3.2). The log of 1.8.3.1, 1.8.3.2 and 1.8.3.5-dev holds the name as the UTF-8 that was sent, and the refusal comes from the account check. In the source of 1.8.3.4 part of that check converts the name with the C library's locale instead of UTF-8, which would explain it. `NewMSLogon=1`, the other check, was not tried.
 
-Not known yet, both to be seen with a real server: whether a user name or a password outside ASCII is taken (part of UltraVNC's server converts the name with the C library's locale instead of UTF-8), and whether a client learns that its account may only watch (in the source the server turns that client's input off without a message).
+Not known yet: whether a client learns that its account may only watch (in the source the server turns that client's input off without a message).
 
 ## What the host gives during the login
 

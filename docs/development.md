@@ -72,7 +72,8 @@ JUSTVNC_ULTRAVNC_USERNAME=vnctest JUSTVNC_ULTRAVNC_PASSWORD=... \
 
 Each address needs its own version: 1.8.3.2 or later for IV, 1.8.2.3 to 1.8.3.1 for III, and an older one, such as 1.6.1.0, for II. To run the tests of one version alone, end the command with `--exact` and its two names, such as `ultravnc::receives_a_picture_with_iv ultravnc::reports_a_wrong_password_with_iv`. The tests print the reason a server gives for a wrong password.
 
-- In the server's `ultravnc.ini`, `MSLogonRequired=1` under `[admin]` turns the login on, and `group1` under `[admin_auth]` names the Windows group that may log in (`VNCACCESS` where nothing is set). `NewMSLogon` under `[admin]` picks between two ways to check the account.
+- In the server's `ultravnc.ini`, `MSLogonRequired=1` under `[admin]` turns the login on, and `group1` under `[admin_auth]` names the Windows group that may log in (`VNCACCESS` where nothing is set). `NewMSLogon` under `[admin]` picks between two ways to check the account. The versions tried read the file in `C:\ProgramData\UltraVNC`.
+- For 1.6.1.0 in Windows Sandbox, set `EnableDriver=0` under `[poll]`. Without it the login works and mostly no picture follows.
 - Make a Windows account for the test, with a password used nowhere else: with II and III it can be read or worked out on a shared network. Remove it and the server afterwards.
 - The server's log says what failed: "credential authentication failed" for IV means that the bytes did not decrypt, and "CheckUserGroupPasswordUni result=0" that they did and Windows refused the account.
 
