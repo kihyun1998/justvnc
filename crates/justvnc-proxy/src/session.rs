@@ -122,6 +122,9 @@ pub enum Error {
     TargetHandshake(HandshakeError),
     /// The host ended the login to the Target ([`ProxySession::fail_target`]).
     TargetLogin(TargetFailure),
+    /// The Viewer sent more than 64 KiB while the session waited for the Target leg
+    /// ([`ProxySession::receive_viewer`]).
+    TooMuchFromViewer,
     /// A message from the Viewer that cannot be framed.
     Viewer(MessageError),
     /// A message from the Target that cannot be framed.
@@ -134,12 +137,14 @@ pub enum Error {
 }
 
 /// Why the host ended the login to a Target. The tokio driver does so before a credential is sent,
-/// except where TLS fails after its handshake.
+/// except where the connection, or TLS after its handshake, fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetFailure {
     /// The Target's name is neither a DNS name nor an IP address, so no certificate can be checked
     /// for it.
     InvalidName,
+    /// The connection failed outside TLS before the login was done, with this reason.
+    Io(String),
     /// TLS failed, with this reason: its handshake, or what came in it before the login was done.
     Tls(String),
     /// The Target's certificate was not accepted.
@@ -151,6 +156,8 @@ pub enum TargetFailure {
 /// The reason a Viewer is given when the Target leg fails during the handshake. The Target's own
 /// reason is not passed on.
 const TARGET_FAILED: &str = "Connection to the Target failed";
+
+const MAX_FROM_WAITING_VIEWER: usize = 64 * 1024;
 
 /// A Proxy between one Viewer and one Target, as a state machine: bytes in from either leg,
 /// bytes out to either leg.
@@ -178,6 +185,7 @@ enum Phase {
         early_target: Vec<u8>,
         /// The Viewer's security is settled and its SecurityResult waits for the Target.
         settled: bool,
+        from_waiting_viewer: usize,
     },
     Relay {
         viewer_reader: ClientMessageReader,
@@ -216,6 +224,7 @@ impl ProxySession {
                 desktop: None,
                 early_target: Vec::new(),
                 settled: false,
+                from_waiting_viewer: 0,
             },
             tap: ForwardAll,
             closed: false,
@@ -258,12 +267,19 @@ impl<T: Tap> ProxySession<T> {
         self.close(CloseReason::ViewerClosed);
     }
 
-    /// Tells the session that the Target closed its connection; [`Event::Closed`] follows.
+    /// Tells the session that the Target closed its connection; [`Event::Closed`] follows. During
+    /// the login to the Target a 3.8 Viewer is told that the connection to the Target failed.
     pub fn target_closed(&mut self) {
+        if self.target_login().is_some() {
+            self.tell_the_viewer_the_target_failed();
+        }
         self.close(CloseReason::TargetClosed);
     }
 
     /// Feeds bytes received from the Viewer. After an error, every later call returns it again.
+    ///
+    /// From [`Event::TargetNeeded`] to [`Event::TargetConnected`] the session keeps what the Viewer
+    /// sends. More than 64 KiB in that time ends it with [`Error::TooMuchFromViewer`].
     pub fn receive_viewer(&mut self, data: &[u8]) -> Result<(), Error> {
         self.guarded(|session| session.viewer_bytes(data))
     }
@@ -345,12 +361,8 @@ impl<T: Tap> ProxySession<T> {
         if self.target_login().is_none() {
             return;
         }
-        let _ = self.guarded(|session| {
-            if let Phase::Handshake { viewer, .. } = &mut session.phase {
-                viewer.reject(TARGET_FAILED);
-            }
-            Err(Error::TargetLogin(failure))
-        });
+        self.tell_the_viewer_the_target_failed();
+        let _ = self.guarded(|_| Err(Error::TargetLogin(failure)));
     }
 
     /// Ends the session before the Target leg is up, telling a 3.8 Viewer `reason`: the host
@@ -393,6 +405,20 @@ impl<T: Tap> ProxySession<T> {
         self.events.pop_front()
     }
 
+    #[cfg(feature = "tokio")]
+    pub(crate) fn target_is_up(&self) -> bool {
+        match &self.phase {
+            Phase::Handshake { desktop, .. } => desktop.is_some(),
+            Phase::Relay { .. } => true,
+        }
+    }
+
+    fn tell_the_viewer_the_target_failed(&mut self) {
+        if let Phase::Handshake { viewer, .. } = &mut self.phase {
+            viewer.reject(TARGET_FAILED);
+        }
+    }
+
     fn target_login(&mut self) -> Option<&mut ClientHandshake> {
         match &mut self.phase {
             Phase::Handshake {
@@ -428,9 +454,22 @@ impl<T: Tap> ProxySession<T> {
     }
 
     fn viewer_bytes(&mut self, data: &[u8]) -> Result<(), Error> {
-        let Phase::Handshake { viewer, .. } = &mut self.phase else {
+        let Phase::Handshake {
+            viewer,
+            desktop,
+            settled,
+            from_waiting_viewer,
+            ..
+        } = &mut self.phase
+        else {
             return self.relay_viewer(data);
         };
+        if *settled && desktop.is_none() {
+            *from_waiting_viewer += data.len();
+            if *from_waiting_viewer > MAX_FROM_WAITING_VIEWER {
+                return Err(Error::TooMuchFromViewer);
+            }
+        }
         match viewer.receive(data).map_err(Error::ViewerHandshake)? {
             Some(Step::Authenticate {
                 challenge,
@@ -720,6 +759,9 @@ impl std::fmt::Display for Error {
             Self::ViewerHandshake(_) => f.write_str("the Viewer's handshake failed"),
             Self::TargetHandshake(_) => f.write_str("the Target's handshake failed"),
             Self::TargetLogin(_) => f.write_str("the login to the Target was ended"),
+            Self::TooMuchFromViewer => {
+                f.write_str("the Viewer sent more than 64 KiB before the Target was connected")
+            }
             Self::Viewer(_) => f.write_str("the Viewer sent a message that cannot be framed"),
             Self::Target(_) => f.write_str("the Target sent a message that cannot be framed"),
             Self::UnsupportedPixelFormat(format) => {
@@ -736,7 +778,7 @@ impl std::error::Error for Error {
             Self::ViewerHandshake(e) | Self::TargetHandshake(e) => Some(e),
             Self::TargetLogin(e) => Some(e),
             Self::Viewer(e) | Self::Target(e) => Some(e),
-            Self::UnsupportedPixelFormat(_) | Self::Ended(_) => None,
+            Self::TooMuchFromViewer | Self::UnsupportedPixelFormat(_) | Self::Ended(_) => None,
         }
     }
 }
@@ -747,6 +789,7 @@ impl std::fmt::Display for TargetFailure {
             Self::InvalidName => {
                 f.write_str("the Target's name is neither a DNS name nor an IP address")
             }
+            Self::Io(reason) => write!(f, "the connection to the Target failed: {reason:?}"),
             Self::Tls(reason) => write!(f, "TLS with the Target failed: {reason:?}"),
             Self::CertificateRefused => f.write_str("the Target's certificate was not accepted"),
             Self::KeyRefused => f.write_str("the Target's RSA key was not accepted"),

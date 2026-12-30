@@ -115,6 +115,7 @@ mod tls {
 
     use rustls::version::{TLS12, TLS13};
 
+    use super::common::server_init;
     use super::common::tls::{Identity, serve_tls, serve_tls_version, up_to_tls};
     use super::*;
 
@@ -123,6 +124,8 @@ mod tls {
     );
     /// A U32 length each for the user name and the password, both, and ClientInit.
     const LOGIN: &[u8; 30] = b"\0\0\0\x07\0\0\0\x0ejustvncjustvnc-secret\x01";
+
+    const NOT_CHECKABLE: [&str; 4] = ["", "host:5900", "[::1]", "fe80::1%12"];
 
     async fn never_asked(identity: TargetIdentity) -> bool {
         panic!("asked about {identity:?}");
@@ -255,6 +258,37 @@ mod tls {
     }
 
     #[tokio::test]
+    async fn stops_waiting_for_the_answer_when_the_viewer_sends_too_much() {
+        let (target, server) = duplex(4096);
+        let (asked_tx, asked) = oneshot::channel();
+        let target = with_user(target).judged_by(|_| async move {
+            asked_tx.send(()).unwrap();
+            std::future::pending().await
+        });
+        let (mut viewer, served, events) = proxy_to(target);
+        in_time(choose_none(&mut viewer)).await;
+        let mut tls = in_time(serve_tls(server, Identity::self_signed()))
+            .await
+            .unwrap();
+        in_time(asked).await.unwrap();
+
+        let _ = in_time(viewer.write_all(&[0; 128 * 1024])).await;
+
+        let result = in_time(served).await.unwrap();
+        assert!(
+            matches!(result, Err(ProxyError::Protocol(Error::TooMuchFromViewer))),
+            "{result:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Event::Closed {
+                reason: CloseReason::Failed(Error::TooMuchFromViewer)
+            }
+        );
+        assert_eq!(in_time(everything_sent(&mut tls)).await, []);
+    }
+
+    #[tokio::test]
     async fn stops_waiting_for_the_answer_when_the_viewer_leaves() {
         let (target, server) = duplex(4096);
         let (asked_tx, asked) = oneshot::channel();
@@ -383,16 +417,15 @@ mod tls {
     }
 
     #[tokio::test]
-    async fn an_error_of_the_stream_before_tls_is_returned_as_it_is() {
+    async fn an_error_of_the_stream_before_tls_is_not_taken_for_one_of_tls() {
         let (target, mut server) = duplex(4096);
-        let (mut viewer, served, _) = proxy_to(with_user(target).judged_by(never_asked));
+        let (viewer, served, events) = proxy_to(with_user(target).judged_by(never_asked));
         server.write_all(b"RFB 003.008\n").await.unwrap();
         drop(server);
-        in_time(choose_none(&mut viewer)).await;
 
-        let result = in_time(served).await.unwrap();
+        let failure = in_time(target_failure(viewer, served, events)).await;
 
-        assert!(matches!(result, Err(ProxyError::Io(_))), "{result:?}");
+        assert!(matches!(failure, TargetFailure::Io(_)), "{failure:?}");
     }
 
     #[tokio::test]
@@ -412,23 +445,53 @@ mod tls {
                 reason: CloseReason::TargetClosed
             }
         );
+        // A SecurityResult of 1, and the reason.
+        assert_eq!(
+            in_time(everything_sent(&mut viewer)).await,
+            b"\0\0\0\x01\0\0\0\x1fConnection to the Target failed"
+        );
     }
 
     #[tokio::test]
-    async fn a_name_that_cannot_be_checked_ends_the_session_before_anything_is_sent() {
-        for name in ["", "[::1]", "host:5900"] {
+    async fn a_name_that_cannot_be_checked_ends_the_login_before_tls() {
+        for name in NOT_CHECKABLE {
             let (target, mut server) = duplex(4096);
             let target = Target {
                 server_name: name.into(),
                 ..with_user(target)
             };
             let (viewer, served, events) = proxy_to(target.judged_by(never_asked));
-            server.write_all(b"RFB 003.008\n").await.unwrap();
+            let server = async {
+                up_to_tls(&mut server).await;
+                everything_sent(&mut server).await
+            };
 
-            let failure = in_time(target_failure(viewer, served, events)).await;
+            let (failure, sent) =
+                in_time(async { tokio::join!(target_failure(viewer, served, events), server) })
+                    .await;
+
             assert_eq!(failure, TargetFailure::InvalidName);
+            assert_eq!(sent, []);
+        }
+    }
 
-            assert_eq!(everything_sent(&mut server).await, []);
+    #[tokio::test]
+    async fn a_name_that_cannot_be_checked_reaches_a_target_without_encryption() {
+        for name in NOT_CHECKABLE {
+            let (target, mut server) = duplex(4096);
+            let target = Target {
+                server_name: name.into(),
+                ..with_user(target)
+            };
+            let (viewer, _served, events) = proxy_to(target.judged_by(never_asked));
+            // Security type 1 (None) alone, SecurityResult 0 and ServerInit.
+            let login = [b"RFB 003.008\n\x01\x01\0\0\0\0", server_init()].concat();
+            server.write_all(&login).await.unwrap();
+
+            let viewer = in_time(view(viewer)).await;
+
+            assert!(viewer.is_ok(), "{name:?}: {:?}", viewer.err());
+            assert_eq!(events.encrypted(), Some(false));
         }
     }
 
@@ -494,6 +557,25 @@ mod rsa_aes {
             assert_eq!(credentials, b"\x07justvnc\x0ejustvnc-secret");
             assert_eq!(events.encrypted(), Some(encrypts_session(security_type)));
         }
+    }
+
+    #[tokio::test]
+    async fn needs_no_name_that_can_be_checked() {
+        let (target, mut stream) = duplex(4096);
+        let target = Target {
+            server_name: String::new(),
+            ..with_user(target)
+        };
+        let (viewer, _served, events) = proxy_to(target.judged_by(|_| async { true }));
+        let server = async {
+            let mut server = up_to_key(&mut stream, &[129], 129).await;
+            finish_login(&mut stream, &mut server).await
+        };
+
+        let (viewer, _) = in_time(async { tokio::join!(view(viewer), server) }).await;
+
+        assert!(viewer.is_ok(), "{:?}", viewer.err());
+        assert_eq!(events.encrypted(), Some(true));
     }
 
     #[tokio::test]

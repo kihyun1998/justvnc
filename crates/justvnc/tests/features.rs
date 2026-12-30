@@ -132,7 +132,11 @@ async fn tls_reaches_the_proxys_tokio_driver() {
     let (mut viewer, proxy) = tokio::io::duplex(4096);
     // A Viewer that takes security type 1 (None).
     viewer.write_all(b"RFB 003.008\n\x01").await.unwrap();
-    let target = Target::new(tokio::io::empty(), "").judged_by(|_| async { false });
+    // A Target that offers VeNCrypt (19), its version 0.2 and X509None (260), up to its go-ahead for
+    // TLS.
+    let offer: &[u8] = b"RFB 003.008\n\x01\x13\x00\x02\x00\x01\x00\x00\x01\x04\x01";
+    let stream = tokio::io::join(offer, tokio::io::sink());
+    let target = Target::new(stream, "").judged_by(|_| async { false });
     let authenticate = |_, _| async { false };
 
     let result = serve(

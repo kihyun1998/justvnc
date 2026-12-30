@@ -732,11 +732,98 @@ fn sends_nothing_more_to_a_target_the_host_does_not_accept() {
 }
 
 #[test]
-fn fails_a_target_only_while_a_login_to_it_is_under_way() {
+fn tells_the_viewer_when_the_target_closes_during_the_login() {
+    let mut run = authenticated(VIEWER);
+    run.proxy.connect_target(TargetLogin::default());
+    run.target(b"RFB 003.008\n");
+
+    run.proxy.target_closed();
+    run.drain();
+
+    assert_eq!(run.viewer_was_told(), TARGET_FAILED);
+    assert_eq!(
+        run.events,
+        [Event::Closed {
+            reason: CloseReason::TargetClosed
+        }]
+    );
+}
+
+const KEY_EVENT: &[u8] = &[4, 1, 0, 0, 0, 0, 0, 0x61];
+
+/// ClientInit, then KeyEvents, the last of them cut short at `len` bytes.
+fn client_init_and_keys(len: usize) -> Vec<u8> {
+    let keys = KEY_EVENT.iter().copied().cycle();
+    std::iter::once(1).chain(keys).take(len).collect()
+}
+
+#[test]
+fn keeps_64_kib_from_the_viewer_until_the_target_is_connected() {
+    let sent = client_init_and_keys(65536);
+    let (before, during) = sent.split_at(40000);
+    let mut run = authenticated(&VIEWER[..29]);
+    for bytes in before.chunks(1000) {
+        run.viewer(bytes);
+    }
+    run.proxy.connect_target(TargetLogin::default());
+    for bytes in during.chunks(1000) {
+        run.viewer(bytes);
+    }
+
+    run.target(TARGET);
+
+    assert_eq!(run.error, None);
+    let whole_keys = &sent[1..1 + 8 * 8191];
+    assert!(run.to_target.ends_with(whole_keys));
+}
+
+#[test]
+fn ends_the_session_of_a_viewer_that_sends_more_than_64_kib_before_the_target_is_connected() {
+    let sent = client_init_and_keys(65537);
+    for before_the_login in [0, 40000, 65537] {
+        let (before, during) = sent.split_at(before_the_login);
+        let mut run = authenticated(&VIEWER[..29]);
+        for bytes in before.chunks(1000) {
+            run.viewer(bytes);
+        }
+        run.proxy.connect_target(TargetLogin::default());
+        for bytes in during.chunks(1000) {
+            run.viewer(bytes);
+        }
+
+        run.target(TARGET);
+
+        assert_eq!(run.error, Some(Error::TooMuchFromViewer));
+        assert_eq!(
+            run.events,
+            [Event::Closed {
+                reason: CloseReason::Failed(Error::TooMuchFromViewer)
+            }]
+        );
+        assert_eq!(run.to_target, []);
+        assert_eq!(run.viewer_was_told(), []);
+    }
+}
+
+#[test]
+fn takes_more_than_64_kib_at_once_from_the_viewer_when_the_target_is_connected() {
+    let sent = client_init_and_keys(1 + 8 * 10000);
+    let mut run = authenticated(&VIEWER[..29]);
+    run.proxy.connect_target(TargetLogin::default());
+    run.target(TARGET);
+
+    run.viewer(&sent);
+    run.viewer(&sent[1..]);
+
+    assert_eq!(run.error, None);
+    assert!(run.to_target.ends_with(&[&sent[1..], &sent[1..]].concat()));
+}
+
+fn outside_the_login_to_the_target() -> [Run; 4] {
     let challenge = VIEWER_HANDSHAKE[14..30].try_into().unwrap();
     let mut undecided = Run::new(ProxySession::with_challenge(vncauth_config(), challenge));
     undecided.viewer(VIEWER);
-    let mut without_target = authenticated(VIEWER);
+    let without_target = authenticated(VIEWER);
     let mut relaying = authenticated(VIEWER);
     relaying.proxy.connect_target(TargetLogin::default());
     relaying.target(TARGET);
@@ -745,17 +832,35 @@ fn fails_a_target_only_while_a_login_to_it_is_under_way() {
     logged_in.proxy.connect_target(TargetLogin::default());
     logged_in.target(TARGET);
 
-    for run in [
-        &mut undecided,
-        &mut without_target,
-        &mut logged_in,
-        &mut relaying,
-    ] {
+    [undecided, without_target, logged_in, relaying]
+}
+
+#[test]
+fn fails_a_target_only_while_a_login_to_it_is_under_way() {
+    for mut run in outside_the_login_to_the_target() {
         let before = (run.to_viewer.clone(), run.events.clone());
         run.proxy.fail_target(TargetFailure::CertificateRefused);
         run.viewer(&[]);
         assert_eq!((&run.to_viewer, &run.events), (&before.0, &before.1));
         assert_eq!(run.error, None);
+    }
+}
+
+#[test]
+fn sends_the_viewer_nothing_when_the_target_closes_outside_the_login() {
+    for mut run in outside_the_login_to_the_target() {
+        let before = run.to_viewer.clone();
+
+        run.proxy.target_closed();
+        run.drain();
+
+        assert_eq!(run.to_viewer, before);
+        assert_eq!(
+            run.events.last(),
+            Some(&Event::Closed {
+                reason: CloseReason::TargetClosed
+            })
+        );
     }
 }
 
@@ -804,8 +909,6 @@ mod rsa_aes {
     };
     use super::common::{BELL, offering, server_init};
     use super::*;
-
-    const KEY_EVENT: &[u8] = &[4, 1, 0, 0, 0, 0, 0, 0x61];
 
     /// A Viewer with None that has sent `viewer` after its security type.
     fn waiting_for_a_target(viewer: &[u8]) -> Run {

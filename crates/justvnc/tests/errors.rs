@@ -313,6 +313,14 @@ fn says_what_happened() {
             "the Viewer closed the connection before the relay started",
         ),
         (
+            Box::new(justvnc::proxy::Error::TooMuchFromViewer),
+            "the Viewer sent more than 64 KiB before the Target was connected",
+        ),
+        (
+            Box::new(TargetFailure::Io("connection reset".into())),
+            "the connection to the Target failed: \"connection reset\"",
+        ),
+        (
             Box::new(TargetFailure::InvalidName),
             "the Target's name is neither a DNS name nor an IP address",
         ),

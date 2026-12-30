@@ -1,13 +1,19 @@
 //! justvnc's client role, through the Proxy, to justvnc's server role, all over TCP.
 #![cfg(feature = "tokio")]
 
+use std::cell::RefCell;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
 use justvnc_client::{ClientConfig, Event as ClientEvent};
 use justvnc_proxy::tokio::{Ended, ProxyError, Target, serve};
 use justvnc_proxy::{
-    ClientMessage, Error, ForwardAll, HandshakeError, Password, PixelFormat, ProxyConfig,
-    SecurityType, Tap, Verdict, verify,
+    ClientMessage, CloseReason, Error, Event, ForwardAll, HandshakeError, Password, PixelFormat,
+    ProxyConfig, SecurityType, Tap, TargetFailure, Verdict, verify,
 };
 use justvnc_server::{Framebuffer, Rect, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex, join, sink};
 use tokio::net::{TcpListener, TcpStream};
 
 const XRGB: PixelFormat = PixelFormat {
@@ -303,4 +309,169 @@ async fn the_tap_filters_and_ends_a_session_served_over_tcp() {
             "Closed"
         ]
     );
+}
+
+#[derive(Clone, Default)]
+struct Last(Rc<RefCell<Option<Event>>>);
+
+impl Tap for Last {
+    fn event(&mut self, event: &Event) {
+        *self.0.borrow_mut() = Some(event.clone());
+    }
+}
+
+struct Reset;
+
+impl AsyncRead for Reset {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+struct Outcome {
+    result: Result<Ended, ProxyError>,
+    last_event: Option<Event>,
+    viewer_got: Vec<u8>,
+}
+
+/// Version 3.8, security type 1 (None) and ClientInit.
+const VIEWER: &[u8] = b"RFB 003.008\n\x01\x01";
+/// What the Proxy sends that Viewer before it connects to the Target: its version, and None alone.
+const TO_VIEWER: &[u8] = b"RFB 003.008\n\x01\x01";
+/// A SecurityResult of 1, and the reason.
+const TARGET_FAILED: &[u8] = b"\0\0\0\x01\0\0\0\x1fConnection to the Target failed";
+
+async fn serve_one(viewer: &[u8], target: impl AsyncRead + AsyncWrite + Unpin) -> Outcome {
+    let (mut stream, proxy) = duplex(4096);
+    let last = Last::default();
+    let served = serve(
+        proxy,
+        ProxyConfig::default(),
+        last.clone(),
+        |_, _| async { false },
+        || async { Ok(Target::new(target, "127.0.0.1")) },
+    );
+    let viewer = async {
+        let _ = stream.write_all(viewer).await;
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        got
+    };
+    let (result, viewer_got) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(served, viewer)
+    })
+    .await
+    .expect("the session ends");
+    let last_event = last.0.borrow_mut().take();
+    Outcome {
+        result,
+        last_event,
+        viewer_got,
+    }
+}
+
+#[tokio::test]
+async fn an_error_of_the_targets_stream_ends_the_login_as_any_other_failure() {
+    let reading = join((&b"RFB 003.008\n"[..]).chain(Reset), sink());
+    let (mut server, writing) = duplex(4096);
+    server.write_all(b"RFB 003.008\n").await.unwrap();
+    drop(server);
+
+    for (outcome, kind) in [
+        (
+            serve_one(VIEWER, reading).await,
+            std::io::ErrorKind::ConnectionReset,
+        ),
+        (
+            serve_one(VIEWER, writing).await,
+            std::io::ErrorKind::BrokenPipe,
+        ),
+    ] {
+        let reason = std::io::Error::from(kind).to_string();
+        let failure = Error::TargetLogin(TargetFailure::Io(reason));
+        assert!(
+            matches!(&outcome.result, Err(ProxyError::Protocol(e)) if *e == failure),
+            "{:?}",
+            outcome.result
+        );
+        assert_eq!(
+            outcome.last_event,
+            Some(Event::Closed {
+                reason: CloseReason::Failed(failure)
+            })
+        );
+        assert_eq!(outcome.viewer_got, [TO_VIEWER, TARGET_FAILED].concat());
+    }
+}
+
+#[tokio::test]
+async fn a_viewer_is_told_when_the_target_closes_during_the_login() {
+    let target = join(&b"RFB 003.008\n"[..], sink());
+
+    let outcome = serve_one(VIEWER, target).await;
+
+    assert_eq!(outcome.result.unwrap(), Ended::TargetClosed);
+    assert_eq!(
+        outcome.last_event,
+        Some(Event::Closed {
+            reason: CloseReason::TargetClosed
+        })
+    );
+    assert_eq!(outcome.viewer_got, [TO_VIEWER, TARGET_FAILED].concat());
+}
+
+#[tokio::test]
+async fn a_viewer_that_floods_a_proxy_waiting_for_the_target_is_cut_off() {
+    let (_silent_target, target) = duplex(4096);
+    let flood = [VIEWER, &[0; 128 * 1024]].concat();
+
+    let outcome = serve_one(&flood, target).await;
+
+    assert!(
+        matches!(
+            outcome.result,
+            Err(ProxyError::Protocol(Error::TooMuchFromViewer))
+        ),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(
+        outcome.last_event,
+        Some(Event::Closed {
+            reason: CloseReason::Failed(Error::TooMuchFromViewer)
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_error_of_the_targets_stream_after_the_login_is_returned_as_it_is() {
+    // A 1x1 desktop named "t".
+    let server_init = [
+        &[0, 1, 0, 1][..],
+        &[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0],
+        b"\0\0\0\x01t",
+    ]
+    .concat();
+    let login = [&b"RFB 003.008\n\x01\x01\0\0\0\0"[..], &server_init].concat();
+    let (before_client_init, _) = VIEWER.split_at(VIEWER.len() - 1);
+    for (viewer, desktop) in [(VIEWER, &server_init[..]), (before_client_init, &[])] {
+        let target = join((&login[..]).chain(Reset), sink());
+
+        let outcome = serve_one(viewer, target).await;
+
+        let Err(ProxyError::Io(error)) = outcome.result else {
+            panic!("{:?}", outcome.result);
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            outcome.last_event,
+            Some(Event::TargetConnected { .. })
+        ));
+        // A SecurityResult of 0, and ServerInit for a Viewer that has sent ClientInit.
+        assert_eq!(outcome.viewer_got, [TO_VIEWER, &[0; 4], desktop].concat());
+    }
 }

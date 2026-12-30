@@ -278,10 +278,10 @@ async fn connect() -> Result<Target<TcpStream>, String> {
 }
 ```
 
-- Unlike the client role's, this function is asked about every certificate, one the operating system trusts included, and about every RSA key. No credential is sent before it returns `true`. It may take as long as it needs; a Viewer that leaves meanwhile ends the session.
+- Unlike the client role's, this function is asked about every certificate, one the operating system trusts included, and about every RSA key. No credential is sent before it returns `true`. It may take as long as it needs; a Viewer that leaves meanwhile, or sends more than 64 KiB, ends the session.
 - Without the function no encrypted login is chosen.
 - By default a Target that offers no encrypted login is still logged in to, and `Event::TargetConnected` tells the Tap whether the connection is `encrypted`. `require_encryption: true` makes that an error instead, before a credential is sent. The RA2ne types protect the login alone, so `encrypted` is `false` after them.
-- The Viewer learns only that the connection to the Target failed. Where this function refused the Target or its encryption failed, the reason is in the error `serve` returns and in the Tap's `Event::Closed`.
+- The Viewer learns only that the connection to the Target failed. Where this function refused the Target, or the connection or its encryption failed, the reason is in the error `serve` returns and in the Tap's `Event::Closed`.
 - The connection between the Viewer and the Proxy is not encrypted by this.
 
 ## Development

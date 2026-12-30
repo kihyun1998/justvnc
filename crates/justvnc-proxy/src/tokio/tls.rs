@@ -12,17 +12,20 @@ where
     pub(super) async fn run_in_tls<T>(
         &mut self,
         stream: T,
-        server_name: ServerName,
+        server_name: &str,
     ) -> Result<Ended, ProxyError>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {
+        let Some(server_name) = ServerName::new(server_name) else {
+            return Err(self.fail_target(TargetFailure::InvalidName).await);
+        };
         let started = self
             .while_the_viewer_waits(start_tls(stream, server_name))
             .await?;
         let (mut stream, certificate) = match started {
             Some(Ok(started)) => started,
-            Some(Err(StartTlsError::Closed)) => return Ok(self.target_closed()),
+            Some(Err(StartTlsError::Closed)) => return Ok(self.target_closed().await),
             Some(Err(StartTlsError::Handshake(e))) => {
                 return Err(self.fail_target(TargetFailure::Tls(e.to_string())).await);
             }

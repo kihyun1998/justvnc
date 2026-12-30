@@ -5,10 +5,9 @@ use std::pin::Pin;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-#[cfg(any(feature = "tls", feature = "rsa-aes"))]
-use crate::TargetFailure;
 use crate::{
-    CHALLENGE_LEN, Error, Event, Password, ProxyConfig, ProxySession, ServerKey, Tap, TargetLogin,
+    CHALLENGE_LEN, Error, Event, Password, ProxyConfig, ProxySession, ServerKey, Tap,
+    TargetFailure, TargetLogin,
 };
 
 #[cfg(feature = "rsa-aes")]
@@ -54,7 +53,8 @@ pub enum ProxyError {
 pub struct Target<T> {
     pub stream: T,
     /// The DNS name or the IP address the Target was reached by, without a port. Its certificate is
-    /// checked for that name.
+    /// checked for that name, and a name that is neither fails a login over TLS
+    /// ([`TargetFailure::InvalidName`]).
     pub server_name: String,
     /// The user name, for a Target that asks for one with the password: VeNCrypt's X509Plain, and
     /// RSA-AES.
@@ -115,7 +115,7 @@ impl<T> Target<T> {
     /// `judge` is asked about every certificate, also one the operating system trusts, and about
     /// every key, and the login goes on only if it returns `true`. No credential is sent before
     /// that. There is no time limit on the answer; it is no longer waited for once the Viewer
-    /// leaves.
+    /// leaves or has sent more than 64 KiB.
     ///
     /// Nothing is remembered between sessions. A program that accepts a certificate or a key should
     /// keep its SHA-256 fingerprint with the Target's name, compare it the next time, and treat a
@@ -240,20 +240,10 @@ where
         target_buf: vec![0u8; READ_BUFFER],
     };
     let mut stream = target.stream;
-    #[cfg(feature = "tls")]
-    if judged {
-        let Some(server_name) = justvnc_tls::ServerName::new(&target.server_name) else {
-            return Err(relay.fail_target(TargetFailure::InvalidName).await);
-        };
-        return match relay.run(&mut stream).await? {
-            Stop::Ended(ended) => Ok(ended),
-            Stop::StartTls => relay.run_in_tls(stream, server_name).await,
-        };
-    }
     match relay.run(&mut stream).await? {
         Stop::Ended(ended) => Ok(ended),
         #[cfg(feature = "tls")]
-        Stop::StartTls => unreachable!("TLS was not offered"),
+        Stop::StartTls => relay.run_in_tls(stream, &target.server_name).await,
     }
 }
 
@@ -293,7 +283,7 @@ where
                     n => self.session.receive_viewer(&self.viewer_buf[..n]),
                 },
                 n = target.read(&mut self.target_buf) => match closed_without_goodbye(n) {
-                    Ok(0) => return Ok(Stop::Ended(self.target_closed())),
+                    Ok(0) => return Ok(Stop::Ended(self.target_closed().await)),
                     Ok(n) => self.session.receive_target(&self.target_buf[..n]),
                     Err(e) => return Err(self.target_stream_failed(e).await),
                 },
@@ -330,15 +320,22 @@ where
     }
 
     async fn target_stream_failed(&mut self, error: std::io::Error) -> ProxyError {
-        #[cfg(feature = "tls")]
-        if self.in_tls {
-            self.session
-                .fail_target(TargetFailure::Tls(error.to_string()));
-            if self.session.receive_viewer(&[]).is_err() {
-                return self.failed().await;
-            }
+        if self.session.target_is_up() {
+            return ProxyError::Io(error);
         }
-        ProxyError::Io(error)
+        let failure = match error.to_string() {
+            #[cfg(feature = "tls")]
+            reason if self.in_tls => TargetFailure::Tls(reason),
+            reason => TargetFailure::Io(reason),
+        };
+        self.fail_target(failure).await
+    }
+
+    async fn fail_target(&mut self, failure: TargetFailure) -> ProxyError {
+        self.session.fail_target(failure);
+        let flushed = flush_viewer(&mut self.viewer, &mut self.session).await;
+        let error = ended(&mut self.session);
+        flushed.map_or_else(ProxyError::Io, |()| error)
     }
 
     fn viewer_closed(&mut self) -> Ended {
@@ -347,8 +344,9 @@ where
         Ended::ViewerClosed
     }
 
-    fn target_closed(&mut self) -> Ended {
+    async fn target_closed(&mut self) -> Ended {
         self.session.target_closed();
+        let _ = flush_viewer(&mut self.viewer, &mut self.session).await;
         while next_event(&mut self.session).is_some() {}
         Ended::TargetClosed
     }
@@ -370,10 +368,9 @@ where
                 done = &mut work => return Ok(Some(done)),
                 n = self.viewer.read(&mut self.viewer_buf) => match n? {
                     0 => return Ok(None),
-                    n => self
-                        .session
-                        .receive_viewer(&self.viewer_buf[..n])
-                        .map_err(ProxyError::Protocol)?,
+                    n => if self.session.receive_viewer(&self.viewer_buf[..n]).is_err() {
+                        return Err(ended(&mut self.session));
+                    },
                 },
             }
         }
@@ -385,17 +382,6 @@ where
             .take()
             .expect("a Target shows one identity, and only where there is a judge");
         self.while_the_viewer_waits(judge(identity)).await
-    }
-
-    async fn fail_target(&mut self, failure: TargetFailure) -> ProxyError {
-        self.session.fail_target(failure);
-        self.failed().await
-    }
-
-    async fn failed(&mut self) -> ProxyError {
-        let flushed = flush_viewer(&mut self.viewer, &mut self.session).await;
-        let error = ended(&mut self.session);
-        flushed.map_or_else(ProxyError::Io, |()| error)
     }
 }
 

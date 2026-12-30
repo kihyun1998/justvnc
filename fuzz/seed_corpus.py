@@ -238,6 +238,9 @@ def main():
         chunks = proxy_chunks(False, viewer) + proxy_chunks(True, server)
         write("proxy_session", target, bytes([flags, 0]) + chunks)
         write("proxy_session", f"{target}-tap", bytes([flags | 16, 0]) + chunks)
+    # A Viewer that sends more than the 64 KiB kept for it before the Target has answered.
+    write("proxy_session", "viewer-flood",
+          bytes([2, 0]) + proxy_chunks(False, b"RFB 003.008\n\x01" + bytes(65537 + 127)))
     write_proxy_logins()
 
     write("record_replay", "tigervnc-copyrect", recording_from(
