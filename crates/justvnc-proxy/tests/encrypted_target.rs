@@ -12,7 +12,7 @@ use justvnc_client::ClientConfig;
 use justvnc_client::tokio::{ConnectError, Connection, connect};
 use justvnc_proxy::tokio::{Ended, ProxyError, Target, TargetIdentity, serve};
 use justvnc_proxy::{CloseReason, Error, Event, HandshakeError, ProxyConfig, Tap, TargetFailure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -42,18 +42,27 @@ impl Events {
 
 type Served = JoinHandle<Result<Ended, ProxyError>>;
 
-/// Serves a Viewer that needs no password in front of `target`. Returns the Viewer's stream too.
-fn proxy_to(target: Target<DuplexStream>) -> (DuplexStream, Served, Events) {
-    let (viewer, proxy) = duplex(4096);
+/// Serves a Viewer that needs no password in front of `target`.
+fn serve_viewer(
+    viewer: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    target: Target<DuplexStream>,
+) -> (Served, Events) {
     let events = Events::default();
     let tap = events.clone();
     let served = tokio::spawn(serve(
-        proxy,
+        viewer,
         ProxyConfig::default(),
         tap,
         |_, _| async { false },
         || async { Ok(target) },
     ));
+    (served, events)
+}
+
+/// [`serve_viewer`] with a Viewer the test plays, whose stream is returned too.
+fn proxy_to(target: Target<DuplexStream>) -> (DuplexStream, Served, Events) {
+    let (viewer, proxy) = duplex(4096);
+    let (served, events) = serve_viewer(proxy, target);
     (viewer, served, events)
 }
 
@@ -396,7 +405,7 @@ mod tls {
     #[tokio::test]
     async fn a_changed_tls_record_after_the_login_is_an_error_of_the_stream() {
         let (target, server) = duplex(4096);
-        let (viewer, served, _) = proxy_to(with_user(target).judged_by(|_| async { true }));
+        let (viewer, served, events) = proxy_to(with_user(target).judged_by(|_| async { true }));
         let server = async {
             let mut tls = serve_tls(server, Identity::self_signed()).await.unwrap();
             tls.write_all(IN_TLS).await.unwrap();
@@ -413,7 +422,15 @@ mod tls {
 
         assert!(viewer.is_ok());
         let result = in_time(served).await.unwrap();
-        assert!(matches!(result, Err(ProxyError::Io(_))), "{result:?}");
+        let Err(ProxyError::Io(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            events.last(),
+            Event::Closed {
+                reason: CloseReason::TargetLost(error.to_string())
+            }
+        );
     }
 
     #[tokio::test]
@@ -520,13 +537,30 @@ mod tls {
 
 #[cfg(feature = "rsa-aes")]
 mod rsa_aes {
-    use std::pin::pin;
-    use std::task::Poll;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll};
+
+    use tokio::io::{ReadBuf, join, sink};
 
     use super::common::BELL;
     use super::common::rsa_aes::{ScriptedServer, encrypts_session};
     use super::common::rsa_aes_tokio::{finish_login, up_to_key};
     use super::*;
+
+    /// A stream whose connection is reset once the other end sends.
+    struct ResetOn(oneshot::Receiver<()>);
+
+    impl AsyncRead for ResetOn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0)
+                .poll(cx)
+                .map(|_| Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
 
     #[tokio::test]
     async fn logs_in_once_the_program_accepts_the_key() {
@@ -611,6 +645,87 @@ mod rsa_aes {
 
         assert_eq!(in_time(served).await.unwrap().unwrap(), Ended::ViewerClosed);
         assert_eq!(in_time(everything_sent(&mut stream)).await, []);
+    }
+
+    #[tokio::test]
+    async fn stops_waiting_for_the_answer_when_the_viewers_stream_fails() {
+        let (target, mut stream) = duplex(4096);
+        let (asked_tx, asked) = oneshot::channel();
+        let target = with_user(target).judged_by(|_| async move {
+            asked_tx.send(()).unwrap();
+            std::future::pending().await
+        });
+        let viewer = (&b"RFB 003.008\n\x01"[..]).chain(ResetOn(asked));
+        let (served, events) = serve_viewer(join(viewer, sink()), target);
+
+        in_time(up_to_key(&mut stream, &[129], 129)).await;
+
+        let Err(ProxyError::Io(error)) = in_time(served).await.unwrap() else {
+            panic!("the stream did not fail");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            events.last(),
+            Event::Closed {
+                reason: CloseReason::ViewerLost(error.to_string())
+            }
+        );
+        assert_eq!(in_time(everything_sent(&mut stream)).await, []);
+    }
+
+    #[test]
+    fn a_key_the_proxy_cannot_make_ends_the_login_as_any_other_failure() {
+        let shut_down = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .handle()
+            .clone();
+        let _inside = shut_down.enter();
+        let (target, mut stream) = duplex(4096);
+        let (mut viewer, proxy) = duplex(4096);
+        let events = Events::default();
+        let served = serve(
+            proxy,
+            ProxyConfig::default(),
+            events.clone(),
+            |_, _| async { false },
+            || async { Ok(with_user(target).judged_by(|_| async { true })) },
+        );
+        let played = async {
+            choose_none(&mut viewer).await;
+            up_to_key(&mut stream, &[129], 129).await;
+            let told = everything_sent(&mut viewer).await;
+            (told, everything_sent(&mut stream).await)
+        };
+        let mut session = pin!(async { tokio::join!(served, played) });
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        let ended = (0..1000).find_map(|_| match session.as_mut().poll(&mut cx) {
+            Poll::Ready(ended) => Some(ended),
+            Poll::Pending => None,
+        });
+
+        let (result, (told, sent)) = ended.expect("the session ends");
+        let Event::Closed { reason } = events.last() else {
+            panic!("not closed: {:?}", events.last());
+        };
+        let CloseReason::Failed(error) = reason else {
+            panic!("{reason:?}");
+        };
+        assert!(
+            matches!(
+                &error,
+                Error::TargetLogin(TargetFailure::NoClientKey(why)) if !why.is_empty()
+            ),
+            "{error:?}"
+        );
+        assert!(
+            matches!(&result, Err(ProxyError::Protocol(e)) if *e == error),
+            "{result:?}"
+        );
+        // A SecurityResult of 1, and the reason.
+        assert_eq!(told, b"\0\0\0\x01\0\0\0\x1fConnection to the Target failed");
+        assert_eq!(sent, []);
     }
 
     #[tokio::test]

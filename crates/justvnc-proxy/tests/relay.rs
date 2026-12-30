@@ -865,6 +865,56 @@ fn sends_the_viewer_nothing_when_the_target_closes_outside_the_login() {
 }
 
 #[test]
+fn reports_a_connection_that_failed_as_closed_with_the_reason() {
+    let viewer_lost = |proxy: &mut ProxySession| proxy.viewer_lost("reset");
+    let target_lost = |proxy: &mut ProxySession| proxy.target_lost("reset");
+    for (lose, reason) in [
+        (
+            viewer_lost as fn(&mut ProxySession),
+            CloseReason::ViewerLost("reset".into()),
+        ),
+        (target_lost, CloseReason::TargetLost("reset".into())),
+    ] {
+        for mut run in outside_the_login_to_the_target() {
+            let before = (run.to_viewer.clone(), run.events.len());
+
+            lose(&mut run.proxy);
+            run.proxy.viewer_closed();
+            run.drain();
+
+            assert_eq!(run.to_viewer, before.0);
+            assert_eq!(
+                run.events[before.1..],
+                [Event::Closed {
+                    reason: reason.clone()
+                }]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_targets_connection_that_fails_during_the_login_fails_the_login() {
+    let error = Error::TargetLogin(TargetFailure::Io("reset".into()));
+    let mut run = authenticated(VIEWER);
+    run.proxy.connect_target(TargetLogin::default());
+    run.target(b"RFB 003.008\n");
+
+    run.proxy.target_lost("reset");
+    run.drain();
+    run.target(&[]);
+
+    assert_eq!(run.viewer_was_told(), TARGET_FAILED);
+    assert_eq!(
+        run.events,
+        [Event::Closed {
+            reason: CloseReason::Failed(error.clone())
+        }]
+    );
+    assert_eq!(run.error, Some(error));
+}
+
+#[test]
 fn refuses_target_bytes_that_arrive_before_tls() {
     let mut run = authenticated(VIEWER);
     run.proxy.connect_target(encrypted_login());

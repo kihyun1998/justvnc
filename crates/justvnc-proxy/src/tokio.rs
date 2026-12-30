@@ -160,13 +160,16 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Target<T> {
 /// `connect` connects to the Target and returns the stream and how to log in to it, or the reason
 /// the Viewer is refused. Then messages are relayed until either side closes.
 ///
+/// However it ends, the last event `tap` is told is [`Event::Closed`], once. It is not told where
+/// the future is dropped before it ends.
+///
 /// With the feature `tls` or `rsa-aes` it runs on a Tokio runtime, whose blocking threads do the
 /// operating system's check of a certificate and make the Proxy's own RSA key.
 pub async fn serve<V, T, P, A, AF, C, CF>(
     viewer: V,
     config: ProxyConfig,
     tap: P,
-    mut authenticate: A,
+    authenticate: A,
     connect: C,
 ) -> Result<Ended, ProxyError>
 where
@@ -178,13 +181,51 @@ where
     C: FnOnce() -> CF,
     CF: Future<Output = Result<Target<T>, String>>,
 {
-    let mut viewer = viewer;
     let mut session = ProxySession::new(config).with_tap(tap);
+    let served = serve_session(viewer, &mut session, authenticate, connect).await;
+    let result = served.map_err(|stopped| match stopped {
+        Stopped::Protocol(error) => ProxyError::Protocol(error),
+        Stopped::ViewerClosed => ProxyError::ViewerClosed,
+        Stopped::ViewerLost(error) => {
+            session.viewer_lost(&error.to_string());
+            ProxyError::Io(error)
+        }
+        Stopped::TargetLost(error) => {
+            session.target_lost(&error.to_string());
+            ProxyError::Io(error)
+        }
+    });
+    while next_event(&mut session).is_some() {}
+    result
+}
+
+enum Stopped {
+    Protocol(Error),
+    ViewerClosed,
+    ViewerLost(std::io::Error),
+    TargetLost(std::io::Error),
+}
+
+async fn serve_session<V, T, P, A, AF, C, CF>(
+    mut viewer: V,
+    session: &mut ProxySession<P>,
+    mut authenticate: A,
+    connect: C,
+) -> Result<Ended, Stopped>
+where
+    V: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: Tap,
+    A: FnMut([u8; CHALLENGE_LEN], [u8; CHALLENGE_LEN]) -> AF,
+    AF: Future<Output = bool>,
+    C: FnOnce() -> CF,
+    CF: Future<Output = Result<Target<T>, String>>,
+{
     let mut buf = vec![0u8; READ_BUFFER];
-    flush_viewer(&mut viewer, &mut session).await?;
+    flush_viewer(&mut viewer, session).await?;
     // The viewer leg, until the Viewer is through security.
     'viewer: loop {
-        while let Some(event) = next_event(&mut session) {
+        while let Some(event) = next_event(session) {
             match event {
                 Event::Authenticate {
                     challenge,
@@ -194,31 +235,30 @@ where
                         session.accept();
                     } else {
                         session.reject("Authentication failure");
-                        flush_viewer(&mut viewer, &mut session).await?;
-                        return Err(ended(&mut session));
+                        flush_viewer(&mut viewer, session).await?;
+                        return Err(ended(session));
                     }
                 }
                 Event::TargetNeeded => break 'viewer,
                 _ => {}
             }
         }
-        let n = viewer.read(&mut buf).await?;
+        let n = viewer.read(&mut buf).await.map_err(Stopped::ViewerLost)?;
         if n == 0 {
             session.viewer_closed();
-            while next_event(&mut session).is_some() {}
-            return Err(ProxyError::ViewerClosed);
+            return Err(Stopped::ViewerClosed);
         }
         session
             .receive_viewer(&buf[..n])
-            .map_err(ProxyError::Protocol)?;
-        flush_viewer(&mut viewer, &mut session).await?;
+            .map_err(Stopped::Protocol)?;
+        flush_viewer(&mut viewer, session).await?;
     }
     let target = match connect().await {
         Ok(target) => target,
         Err(reason) => {
             session.refuse(&reason);
-            flush_viewer(&mut viewer, &mut session).await?;
-            return Err(ended(&mut session));
+            flush_viewer(&mut viewer, session).await?;
+            return Err(ended(session));
         }
     };
     let judged = target.judge.is_some();
@@ -247,9 +287,9 @@ where
     }
 }
 
-struct Relay<V, P> {
+struct Relay<'a, V, P> {
     viewer: V,
-    session: ProxySession<P>,
+    session: &'a mut ProxySession<P>,
     #[cfg(any(feature = "tls", feature = "rsa-aes"))]
     judge: Option<Judge>,
     #[cfg(feature = "tls")]
@@ -264,12 +304,12 @@ enum Stop {
     StartTls,
 }
 
-impl<V, P> Relay<V, P>
+impl<V, P> Relay<'_, V, P>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     P: Tap,
 {
-    async fn run<T>(&mut self, target: &mut T) -> Result<Stop, ProxyError>
+    async fn run<T>(&mut self, target: &mut T) -> Result<Stop, Stopped>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {
@@ -278,7 +318,7 @@ where
             // Reads are cancel-safe, so whichever completes first is handled and the other is
             // started again; writes happen outside the select.
             let result = tokio::select! {
-                n = self.viewer.read(&mut self.viewer_buf) => match n? {
+                n = self.viewer.read(&mut self.viewer_buf) => match n.map_err(Stopped::ViewerLost)? {
                     0 => return Ok(Stop::Ended(self.viewer_closed())),
                     n => self.session.receive_viewer(&self.viewer_buf[..n]),
                 },
@@ -289,7 +329,7 @@ where
                 },
             };
             self.flush(target).await?;
-            while let Some(event) = next_event(&mut self.session) {
+            while let Some(event) = next_event(self.session) {
                 match event {
                     #[cfg(feature = "tls")]
                     Event::StartTargetTls => return Ok(Stop::StartTls),
@@ -306,22 +346,22 @@ where
             match result {
                 Ok(()) => {}
                 Err(Error::Ended(reason)) => return Ok(Stop::Ended(Ended::ByTap(reason))),
-                Err(e) => return Err(ProxyError::Protocol(e)),
+                Err(e) => return Err(Stopped::Protocol(e)),
             }
         }
     }
 
-    async fn flush<T: AsyncWrite + Unpin>(&mut self, target: &mut T) -> Result<(), ProxyError> {
-        flush_viewer(&mut self.viewer, &mut self.session).await?;
-        match flush_target(target, &mut self.session).await {
+    async fn flush<T: AsyncWrite + Unpin>(&mut self, target: &mut T) -> Result<(), Stopped> {
+        flush_viewer(&mut self.viewer, self.session).await?;
+        match flush_target(target, self.session).await {
             Ok(()) => Ok(()),
             Err(e) => Err(self.target_stream_failed(e).await),
         }
     }
 
-    async fn target_stream_failed(&mut self, error: std::io::Error) -> ProxyError {
+    async fn target_stream_failed(&mut self, error: std::io::Error) -> Stopped {
         if self.session.target_is_up() {
-            return ProxyError::Io(error);
+            return Stopped::TargetLost(error);
         }
         let failure = match error.to_string() {
             #[cfg(feature = "tls")]
@@ -331,29 +371,28 @@ where
         self.fail_target(failure).await
     }
 
-    async fn fail_target(&mut self, failure: TargetFailure) -> ProxyError {
+    async fn fail_target(&mut self, failure: TargetFailure) -> Stopped {
         self.session.fail_target(failure);
-        let flushed = flush_viewer(&mut self.viewer, &mut self.session).await;
-        let error = ended(&mut self.session);
-        flushed.map_or_else(ProxyError::Io, |()| error)
+        match flush_viewer(&mut self.viewer, self.session).await {
+            Ok(()) => ended(self.session),
+            Err(stopped) => stopped,
+        }
     }
 
     fn viewer_closed(&mut self) -> Ended {
         self.session.viewer_closed();
-        while next_event(&mut self.session).is_some() {}
         Ended::ViewerClosed
     }
 
     async fn target_closed(&mut self) -> Ended {
         self.session.target_closed();
-        let _ = flush_viewer(&mut self.viewer, &mut self.session).await;
-        while next_event(&mut self.session).is_some() {}
+        let _ = flush_viewer(&mut self.viewer, self.session).await;
         Ended::TargetClosed
     }
 }
 
 #[cfg(any(feature = "tls", feature = "rsa-aes"))]
-impl<V, P> Relay<V, P>
+impl<V, P> Relay<'_, V, P>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     P: Tap,
@@ -361,22 +400,23 @@ where
     async fn while_the_viewer_waits<W: Future>(
         &mut self,
         work: W,
-    ) -> Result<Option<W::Output>, ProxyError> {
+    ) -> Result<Option<W::Output>, Stopped> {
         let mut work = std::pin::pin!(work);
         loop {
             tokio::select! {
                 done = &mut work => return Ok(Some(done)),
-                n = self.viewer.read(&mut self.viewer_buf) => match n? {
+                n = self.viewer.read(&mut self.viewer_buf) => match n.map_err(Stopped::ViewerLost)? {
                     0 => return Ok(None),
-                    n => if self.session.receive_viewer(&self.viewer_buf[..n]).is_err() {
-                        return Err(ended(&mut self.session));
-                    },
+                    n => self
+                        .session
+                        .receive_viewer(&self.viewer_buf[..n])
+                        .map_err(Stopped::Protocol)?,
                 },
             }
         }
     }
 
-    async fn judge(&mut self, identity: TargetIdentity) -> Result<Option<bool>, ProxyError> {
+    async fn judge(&mut self, identity: TargetIdentity) -> Result<Option<bool>, Stopped> {
         let judge = self
             .judge
             .take()
@@ -400,25 +440,27 @@ fn next_event<P: Tap>(session: &mut ProxySession<P>) -> Option<Event> {
     Some(event)
 }
 
-/// The error a session that has ended returns, once the Tap has been told it closed.
-fn ended<P: Tap>(session: &mut ProxySession<P>) -> ProxyError {
-    while next_event(session).is_some() {}
-    ProxyError::Protocol(
+/// The error a session that has ended returns.
+fn ended<P: Tap>(session: &mut ProxySession<P>) -> Stopped {
+    Stopped::Protocol(
         session
             .receive_viewer(&[])
             .expect_err("a refused session has ended"),
     )
 }
 
-async fn flush_viewer<V, P>(viewer: &mut V, session: &mut ProxySession<P>) -> std::io::Result<()>
+async fn flush_viewer<V, P>(viewer: &mut V, session: &mut ProxySession<P>) -> Result<(), Stopped>
 where
     V: AsyncWrite + Unpin,
     P: Tap,
 {
     while let Some(bytes) = session.poll_viewer() {
-        viewer.write_all(&bytes).await?;
+        viewer
+            .write_all(&bytes)
+            .await
+            .map_err(Stopped::ViewerLost)?;
     }
-    viewer.flush().await
+    viewer.flush().await.map_err(Stopped::ViewerLost)
 }
 
 async fn flush_target<T, P>(target: &mut T, session: &mut ProxySession<P>) -> std::io::Result<()>

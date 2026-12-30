@@ -13,7 +13,9 @@ use justvnc_proxy::{
     ProxyConfig, SecurityType, Tap, TargetFailure, Verdict, verify,
 };
 use justvnc_server::{Framebuffer, Rect, ServerConfig};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex, join, sink};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex, join, sink,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 const XRGB: PixelFormat = PixelFormat {
@@ -312,11 +314,11 @@ async fn the_tap_filters_and_ends_a_session_served_over_tcp() {
 }
 
 #[derive(Clone, Default)]
-struct Last(Rc<RefCell<Option<Event>>>);
+struct Events(Rc<RefCell<Vec<Event>>>);
 
-impl Tap for Last {
+impl Tap for Events {
     fn event(&mut self, event: &Event) {
-        *self.0.borrow_mut() = Some(event.clone());
+        self.0.borrow_mut().push(event.clone());
     }
 }
 
@@ -334,8 +336,20 @@ impl AsyncRead for Reset {
 
 struct Outcome {
     result: Result<Ended, ProxyError>,
-    last_event: Option<Event>,
+    events: Vec<Event>,
     viewer_got: Vec<u8>,
+}
+
+/// The reason the Tap was given, once and last.
+fn closed(events: &[Event]) -> &CloseReason {
+    let Some((Event::Closed { reason }, before)) = events.split_last() else {
+        panic!("not closed: {events:?}");
+    };
+    assert!(
+        !before.iter().any(|e| matches!(e, Event::Closed { .. })),
+        "closed more than once: {events:?}"
+    );
+    reason
 }
 
 /// Version 3.8, security type 1 (None) and ClientInit.
@@ -345,31 +359,36 @@ const TO_VIEWER: &[u8] = b"RFB 003.008\n\x01\x01";
 /// A SecurityResult of 1, and the reason.
 const TARGET_FAILED: &[u8] = b"\0\0\0\x01\0\0\0\x1fConnection to the Target failed";
 
+async fn serve_streams(
+    viewer: impl AsyncRead + AsyncWrite + Unpin,
+    target: Result<impl AsyncRead + AsyncWrite + Unpin, String>,
+) -> (Result<Ended, ProxyError>, Vec<Event>) {
+    let events = Events::default();
+    let served = serve(
+        viewer,
+        ProxyConfig::default(),
+        events.clone(),
+        |_, _| async { false },
+        || async { target.map(|stream| Target::new(stream, "127.0.0.1")) },
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), served)
+        .await
+        .expect("the session ends");
+    (result, events.0.take())
+}
+
 async fn serve_one(viewer: &[u8], target: impl AsyncRead + AsyncWrite + Unpin) -> Outcome {
     let (mut stream, proxy) = duplex(4096);
-    let last = Last::default();
-    let served = serve(
-        proxy,
-        ProxyConfig::default(),
-        last.clone(),
-        |_, _| async { false },
-        || async { Ok(Target::new(target, "127.0.0.1")) },
-    );
     let viewer = async {
         let _ = stream.write_all(viewer).await;
         let mut got = Vec::new();
         stream.read_to_end(&mut got).await.unwrap();
         got
     };
-    let (result, viewer_got) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(served, viewer)
-    })
-    .await
-    .expect("the session ends");
-    let last_event = last.0.borrow_mut().take();
+    let ((result, events), viewer_got) = tokio::join!(serve_streams(proxy, Ok(target)), viewer);
     Outcome {
         result,
-        last_event,
+        events,
         viewer_got,
     }
 }
@@ -398,12 +417,7 @@ async fn an_error_of_the_targets_stream_ends_the_login_as_any_other_failure() {
             "{:?}",
             outcome.result
         );
-        assert_eq!(
-            outcome.last_event,
-            Some(Event::Closed {
-                reason: CloseReason::Failed(failure)
-            })
-        );
+        assert_eq!(closed(&outcome.events), &CloseReason::Failed(failure));
         assert_eq!(outcome.viewer_got, [TO_VIEWER, TARGET_FAILED].concat());
     }
 }
@@ -415,12 +429,7 @@ async fn a_viewer_is_told_when_the_target_closes_during_the_login() {
     let outcome = serve_one(VIEWER, target).await;
 
     assert_eq!(outcome.result.unwrap(), Ended::TargetClosed);
-    assert_eq!(
-        outcome.last_event,
-        Some(Event::Closed {
-            reason: CloseReason::TargetClosed
-        })
-    );
+    assert_eq!(closed(&outcome.events), &CloseReason::TargetClosed);
     assert_eq!(outcome.viewer_got, [TO_VIEWER, TARGET_FAILED].concat());
 }
 
@@ -440,25 +449,120 @@ async fn a_viewer_that_floods_a_proxy_waiting_for_the_target_is_cut_off() {
         outcome.result
     );
     assert_eq!(
-        outcome.last_event,
-        Some(Event::Closed {
-            reason: CloseReason::Failed(Error::TooMuchFromViewer)
-        })
+        closed(&outcome.events),
+        &CloseReason::Failed(Error::TooMuchFromViewer)
     );
 }
 
 #[tokio::test]
-async fn an_error_of_the_targets_stream_after_the_login_is_returned_as_it_is() {
-    // A 1x1 desktop named "t".
-    let server_init = [
-        &[0, 1, 0, 1][..],
-        &[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0],
-        b"\0\0\0\x01t",
-    ]
-    .concat();
-    let login = [&b"RFB 003.008\n\x01\x01\0\0\0\0"[..], &server_init].concat();
+async fn the_tap_is_told_why_a_viewer_that_breaks_the_handshake_is_cut_off() {
+    let (_silent_target, target) = duplex(4096);
+
+    // Security type 9, which was not offered.
+    let outcome = serve_one(b"RFB 003.008\n\x09", target).await;
+
+    let Err(ProxyError::Protocol(error @ Error::ViewerHandshake(_))) = outcome.result else {
+        panic!("{:?}", outcome.result);
+    };
+    assert_eq!(closed(&outcome.events), &CloseReason::Failed(error));
+}
+
+/// ServerInit of a 1x1 desktop named "t".
+const SERVER_INIT: &[u8] =
+    b"\0\x01\0\x01\x20\x18\0\x01\0\xff\0\xff\0\xff\x10\x08\0\0\0\0\0\0\0\x01t";
+
+/// The Target's version, None alone, a SecurityResult of 0 and ServerInit.
+fn login() -> Vec<u8> {
+    [&b"RFB 003.008\n\x01\x01\0\0\0\0"[..], SERVER_INIT].concat()
+}
+
+/// The names of the events, without what they carry.
+fn names(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            let shown = format!("{event:?}");
+            shown.split([' ', '{', '(']).next().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_tap_is_told_of_an_error_of_the_viewers_stream() {
+    let (silent, _open) = duplex(1);
+    let (silent_target, _open_target) = duplex(4096);
+    let (gone, _) = duplex(1);
+    let mut room = [0; TO_VIEWER.len()];
+    let login = login();
+    let until_login = ["ViewerAuthenticated", "TargetNeeded", "Closed"];
+    let after_login = [
+        "ViewerAuthenticated",
+        "TargetNeeded",
+        "TargetConnected",
+        "Closed",
+    ];
+
+    // The first write, the first read, the wait for the Target, and the SecurityResult after the
+    // Target's login.
+    let first_write = serve_streams(gone, Ok(duplex(1).0)).await;
+    let first_read = serve_streams(join(Reset, sink()), Ok(duplex(1).0)).await;
+    let waiting = serve_streams(join(VIEWER.chain(Reset), sink()), Ok(silent_target)).await;
+    let connected = serve_streams(
+        join(VIEWER.chain(silent), std::io::Cursor::new(&mut room[..])),
+        Ok(join(&login[..], sink())),
+    )
+    .await;
+
+    for ((result, events), kind, told) in [
+        (
+            first_write,
+            std::io::ErrorKind::BrokenPipe,
+            &until_login[2..],
+        ),
+        (
+            first_read,
+            std::io::ErrorKind::ConnectionReset,
+            &until_login[2..],
+        ),
+        (
+            waiting,
+            std::io::ErrorKind::ConnectionReset,
+            &until_login[..],
+        ),
+        (connected, std::io::ErrorKind::WriteZero, &after_login[..]),
+    ] {
+        let Err(ProxyError::Io(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.kind(), kind);
+        assert_eq!(closed(&events), &CloseReason::ViewerLost(error.to_string()));
+        assert_eq!(names(&events), told);
+    }
+}
+
+#[tokio::test]
+async fn the_tap_is_told_the_first_reason_where_the_viewers_stream_fails_too() {
+    let mut room = [0; TO_VIEWER.len()];
+    let viewer = join(VIEWER, std::io::Cursor::new(&mut room[..]));
+
+    let refused = Err::<DuplexStream, _>("Target unreachable".into());
+    let (result, events) = serve_streams(viewer, refused).await;
+
+    let Err(ProxyError::Io(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    assert_eq!(
+        closed(&events),
+        &CloseReason::Refused("Target unreachable".into())
+    );
+}
+
+#[tokio::test]
+async fn the_tap_is_told_of_an_error_of_the_targets_stream_after_the_login() {
+    let login = login();
     let (before_client_init, _) = VIEWER.split_at(VIEWER.len() - 1);
-    for (viewer, desktop) in [(VIEWER, &server_init[..]), (before_client_init, &[])] {
+    for (viewer, desktop) in [(VIEWER, SERVER_INIT), (before_client_init, &[])] {
         let target = join((&login[..]).chain(Reset), sink());
 
         let outcome = serve_one(viewer, target).await;
@@ -467,11 +571,36 @@ async fn an_error_of_the_targets_stream_after_the_login_is_returned_as_it_is() {
             panic!("{:?}", outcome.result);
         };
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-        assert!(matches!(
-            outcome.last_event,
-            Some(Event::TargetConnected { .. })
-        ));
+        assert_eq!(
+            closed(&outcome.events),
+            &CloseReason::TargetLost(error.to_string())
+        );
         // A SecurityResult of 0, and ServerInit for a Viewer that has sent ClientInit.
         assert_eq!(outcome.viewer_got, [TO_VIEWER, &[0; 4], desktop].concat());
     }
+}
+
+#[tokio::test]
+async fn the_tap_is_told_of_a_target_that_takes_no_more_messages() {
+    let (silent, _open) = duplex(1);
+    let login = login();
+    // Room for the login: the version, the security type and ClientInit.
+    let mut room = [0; 12 + 1 + 1];
+    let target = join(
+        (&login[..]).chain(silent),
+        std::io::Cursor::new(&mut room[..]),
+    );
+    // A KeyEvent.
+    let viewer = [VIEWER, &[4, 1, 0, 0, 0, 0, 0, 0x61]].concat();
+
+    let outcome = serve_one(&viewer, target).await;
+
+    let Err(ProxyError::Io(error)) = outcome.result else {
+        panic!("{:?}", outcome.result);
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    assert_eq!(
+        closed(&outcome.events),
+        &CloseReason::TargetLost(error.to_string())
+    );
 }

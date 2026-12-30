@@ -1,10 +1,10 @@
 use justvnc_tls::{Certificate, ServerName, StartTlsError, start_tls};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{Ended, ProxyError, Relay, Stop, TargetCertificate, TargetIdentity};
+use super::{Ended, Relay, Stop, Stopped, TargetCertificate, TargetIdentity};
 use crate::{Tap, TargetFailure};
 
-impl<V, P> Relay<V, P>
+impl<V, P> Relay<'_, V, P>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     P: Tap,
@@ -13,7 +13,7 @@ where
         &mut self,
         stream: T,
         server_name: &str,
-    ) -> Result<Ended, ProxyError>
+    ) -> Result<Ended, Stopped>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {

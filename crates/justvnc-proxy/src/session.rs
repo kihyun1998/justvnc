@@ -107,6 +107,10 @@ pub enum CloseReason {
     ViewerClosed,
     /// The host reported that the Target closed its connection.
     TargetClosed,
+    /// The host reported that the Viewer's connection failed, with the error's text.
+    ViewerLost(String),
+    /// The host reported that the Target's connection failed after the login, with the error's text.
+    TargetLost(String),
     /// The host rejected the Viewer or refused it a Target, with this reason.
     Refused(String),
     /// The Tap ended the session, with this reason.
@@ -151,6 +155,8 @@ pub enum TargetFailure {
     CertificateRefused,
     /// The Target's RSA key was not accepted.
     KeyRefused,
+    /// The Proxy could not make its own RSA key for the login, with this reason.
+    NoClientKey(String),
 }
 
 /// The reason a Viewer is given when the Target leg fails during the handshake. The Target's own
@@ -274,6 +280,23 @@ impl<T: Tap> ProxySession<T> {
             self.tell_the_viewer_the_target_failed();
         }
         self.close(CloseReason::TargetClosed);
+    }
+
+    /// Tells the session that the Viewer's connection failed, with the error's text;
+    /// [`Event::Closed`] follows.
+    pub fn viewer_lost(&mut self, reason: &str) {
+        self.close(CloseReason::ViewerLost(reason.to_owned()));
+    }
+
+    /// Tells the session that the Target's connection failed, with the error's text;
+    /// [`Event::Closed`] follows. During the login to the Target this is
+    /// [`ProxySession::fail_target`] with [`TargetFailure::Io`].
+    pub fn target_lost(&mut self, reason: &str) {
+        if self.target_login().is_some() {
+            self.fail_target(TargetFailure::Io(reason.to_owned()));
+        } else {
+            self.close(CloseReason::TargetLost(reason.to_owned()));
+        }
     }
 
     /// Feeds bytes received from the Viewer. After an error, every later call returns it again.
@@ -793,6 +816,9 @@ impl std::fmt::Display for TargetFailure {
             Self::Tls(reason) => write!(f, "TLS with the Target failed: {reason:?}"),
             Self::CertificateRefused => f.write_str("the Target's certificate was not accepted"),
             Self::KeyRefused => f.write_str("the Target's RSA key was not accepted"),
+            Self::NoClientKey(reason) => {
+                write!(f, "the Proxy could not make its RSA key: {reason:?}")
+            }
         }
     }
 }

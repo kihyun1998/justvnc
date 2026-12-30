@@ -332,6 +332,10 @@ fn says_what_happened() {
             Box::new(TargetFailure::KeyRefused),
             "the Target's RSA key was not accepted",
         ),
+        (
+            Box::new(TargetFailure::NoClientKey("task was cancelled".into())),
+            "the Proxy could not make its RSA key: \"task was cancelled\"",
+        ),
     ];
     for (error, expected) in cases {
         assert_eq!(error.to_string(), expected);
