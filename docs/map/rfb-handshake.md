@@ -33,11 +33,11 @@ TigerVNC's default is `TLSVnc,VncAuth`: it lists security types 19 and 2, and su
 
 ## RSA-AES
 
-Security types 5 (RA2), 129 (RA2_256), 6 (RA2ne) and 130 (RA2ne_256), behind the feature `rsa-aes`, taken from rfbproto ("RSA-AES Security Type") and measured against TigerVNC 1.13.1. The login is in `justvnc_proto::client` (`client/rsa_aes.rs`), and the encrypted messages in `justvnc_proto::Channel`, which `ClientSession` puts between the wire and the handshake or message reader. All of it is sans-IO, so a host wraps no stream.
+Security types 5 (RA2), 129 (RA2_256), 6 (RA2ne) and 130 (RA2ne_256), behind the feature `rsa-aes`, taken from rfbproto ("RSA-AES Security Type") and measured against TigerVNC 1.13.1. The login is in `justvnc_proto::client` (`client/rsa_aes.rs`), and the encrypted messages in `justvnc_proto::Channel`, which `ClientSession`, and `ProxySession` on its target leg, put between the wire and the handshake or message reader. All of it is sans-IO, so a host wraps no stream.
 
 The server sends its RSA key. The client answers with its own key and a random number encrypted to the server's, and the server with a random number encrypted to the client's. Both derive one AES key for each direction. From then on every message is a U16 length, the content in AES-EAX, and a 16-byte code. Each side sends a hash over both RSA keys, the server says which credentials it wants, and the client sends them. For 6 and 130 encryption ends there, in both directions, before the SecurityResult.
 
-- **When it is taken.** Only by a host that said it can judge a server's key (`with_server_keys`; `Host::server_keys` in the client role). Without the feature or without that, the client sends the bytes it sent before RSA-AES was known.
+- **When it is taken.** Only by a host that said it can judge a server's key (`with_server_keys`; `Host::server_keys` in the client role, `TargetLogin::server_keys` in the Proxy). Without the feature or without that, the client sends the bytes it sent before RSA-AES was known.
 - **Order of preference (maintainer's call, #25).** 129, 5, then VeNCrypt where the host can do TLS, then 130, 6, then the unencrypted types, whatever the server's order. Where MS-Logon goes among the last is under "MS-Logon". The maintainer was shown what it costs: a server with a certificate the operating system trusts now has its key put to the caller, and RSA-AES has no forward secrecy. The other order costs more: VeNCrypt's list may hold no certificate subtype, which is seen only once VeNCrypt is chosen, and the login is then unencrypted, or fails where encryption is required.
 - **Without a password, 130 and 6 are passed over where the same list holds None (maintainer's call, #25).** They always ask for a password, so the login would fail, and there is no session encryption to lose. 129 and 5 are still taken: failing there keeps a session from losing its encryption silently.
 - **6 and 130 leave the session unencrypted.** `is_encrypted` stays `false`, and `requiring_encryption` passes them over before anything is sent. They still go before VNC authentication, because they keep the password from the network.
@@ -68,7 +68,7 @@ Measured on an i7-14700K with rsa 0.10.0 (#25):
 | decrypting AES-256-EAX, 8192-byte messages | 437 MB/s | 4 MB/s |
 | decrypting AES-128-EAX, 8192-byte messages | 505 MB/s | |
 
-That is why the tokio driver makes the key on Tokio's blocking threads (`spawn_blocking`).
+What it costs a Proxy that relays full-screen updates is in `relaying-through-a-proxy.md`, "Encrypted logins to the Target". The time a key takes is why the tokio drivers make it on Tokio's blocking threads (`spawn_blocking`).
 
 The expected bytes in `crates/justvnc-client/tests/rsa_aes.rs` come from pycryptodome (`interop/rsa_aes_answers.py`). With both random numbers fixed, every encrypted message is fixed but the two hashes, which depend on the RSA keys; those are made when the tests run.
 
@@ -128,17 +128,17 @@ A host may give `ClientSession` a key, a pointer position, clipboard text or an 
 
 They go out after the session's own SetPixelFormat and SetEncodings: an update request sent before SetPixelFormat could be answered in the server's own format. After a login that failed they are never sent.
 
-## TLS in the tokio driver
+## TLS in the tokio drivers
 
-`justvnc_client::tokio::connect_tls` does what `Event::StartTls` asks for, with rustls, behind the feature `tls`.
+`justvnc_client::tokio::connect_tls` does what `Event::StartTls` asks for, and `justvnc_proxy::tokio::serve` what `Event::StartTargetTls` does, both behind the feature `tls`. The TLS itself is in the crate `justvnc-tls`, with rustls: it runs the handshake and returns the certificate with the operating system's verdict, and each driver decides whom to ask. It is a crate of its own because the Proxy must not depend on the client role, which decodes.
 
 - **The certificate is judged after the TLS handshake.** rustls checks a certificate in a synchronous call and cannot wait there for a person's answer. The verifier given to it keeps the certificate and checks only that the server holds its key (the handshake signature). The operating system's verdict (`rustls-platform-verifier`) and the caller's answer come next, before the session is told that TLS is up. Until then the session gives out no credential.
 - **What counts as untrusted.** Every failure of the operating system's check, one that could not run included: on Linux without CA certificates the verifier cannot be made at all. The caller is then asked. The check blocks, on Windows with revocation lookups over the network, so it runs on Tokio's blocking threads.
-- **A trusted certificate is not shown to the caller.** The maintainer decided that only an untrusted one is. A fingerprint the caller stored is therefore not compared where the operating system trusts the certificate for the server's name, and a change from the stored certificate to a trusted one goes unnoticed.
-- **A certificate of X.509 version 1 fails with `ConnectError::Tls`**, no credential sent, and the caller is not asked. rustls checks the handshake signature with rustls-webpki, which reads the certificate for it and takes only version 3 (`UnsupportedCertVersion`, `version3` in `src/cert.rs` of 0.103.17). Tried with a version 1 and a version 3 certificate of the same key: the caller was asked about the second only.
+- **A trusted certificate is not shown to `connect_tls`'s caller** (the Proxy's program is asked about every one). The maintainer decided that only an untrusted one is. A fingerprint the caller stored is therefore not compared where the operating system trusts the certificate for the server's name, and a change from the stored certificate to a trusted one goes unnoticed.
+- **A certificate of X.509 version 1 fails with `ConnectError::Tls`**, in the Proxy with `TargetFailure::Tls`, no credential sent, and the caller is not asked. rustls checks the handshake signature with rustls-webpki, which reads the certificate for it and takes only version 3 (`UnsupportedCertVersion`, `version3` in `src/cert.rs` of 0.103.17). Tried with a version 1 and a version 3 certificate of the same key: the caller was asked about the second only.
 - **The reason is escaped.** rustls's text can hold names from the server's certificate as they are, terminal escapes among them.
 - **No session resumption.** A resumed TLS session shows no certificate to judge.
-- **A close without `close_notify`** reaches the driver as `UnexpectedEof`, and is reported as `Closed`, as on a plain stream.
+- **A close without `close_notify`** reaches a driver as `UnexpectedEof`, and is reported as on a plain stream: `Closed` in the client role, `Ended::TargetClosed` in the Proxy.
 
 ## Untrusted lengths
 

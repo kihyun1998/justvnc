@@ -98,3 +98,56 @@ async fn tls_reaches_the_client_roles_tokio_driver() {
 
     assert!(matches!(result, Err(ConnectError::InvalidServerName)));
 }
+
+#[cfg(all(feature = "proxy", feature = "rsa-aes"))]
+#[test]
+fn rsa_aes_reaches_the_proxys_target_leg() {
+    use justvnc::proxy::{ProxyConfig, ProxySession, TargetLogin};
+
+    let mut session = ProxySession::new(ProxyConfig::default());
+    // A Viewer that takes security type 1 (None).
+    session.receive_viewer(b"RFB 003.008\n\x01").unwrap();
+    session.connect_target(TargetLogin {
+        server_keys: true,
+        ..TargetLogin::default()
+    });
+    // A Target that offers security types 1 and 129.
+    session
+        .receive_target(b"RFB 003.008\n\x02\x01\x81")
+        .unwrap();
+
+    let sent: Vec<u8> = std::iter::from_fn(|| session.poll_target())
+        .flatten()
+        .collect();
+    assert_eq!(sent, b"RFB 003.008\n\x81");
+}
+
+#[cfg(all(feature = "proxy", feature = "tls"))]
+#[tokio::test]
+async fn tls_reaches_the_proxys_tokio_driver() {
+    use justvnc::proxy::tokio::{ProxyError, Target, serve};
+    use justvnc::proxy::{Error, ForwardAll, ProxyConfig, TargetFailure};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut viewer, proxy) = tokio::io::duplex(4096);
+    // A Viewer that takes security type 1 (None).
+    viewer.write_all(b"RFB 003.008\n\x01").await.unwrap();
+    let target = Target::new(tokio::io::empty(), "").judged_by(|_| async { false });
+    let authenticate = |_, _| async { false };
+
+    let result = serve(
+        proxy,
+        ProxyConfig::default(),
+        ForwardAll,
+        authenticate,
+        || async { Ok(target) },
+    )
+    .await;
+
+    let failed = Error::TargetLogin(TargetFailure::InvalidName);
+    assert!(
+        matches!(&result, Err(ProxyError::Protocol(e)) if *e == failed),
+        "{result:?}"
+    );
+    viewer.read_exact(&mut [0; 14]).await.unwrap();
+}

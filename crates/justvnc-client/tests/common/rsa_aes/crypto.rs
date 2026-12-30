@@ -1,4 +1,5 @@
-//! What an RSA-AES server computes. The fuzz target `client_handshake` includes this file too.
+//! What an RSA-AES server computes. The fuzz targets `client_handshake` and `proxy_session` include it
+//! too.
 
 use std::convert::Infallible;
 

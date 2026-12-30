@@ -9,16 +9,30 @@ repository.workspace = true
 [dependencies]
 getrandom = "0.4.3"
 justvnc-proto.workspace = true
+justvnc-tls = { workspace = true, optional = true }
 tokio = { version = "1.54.0", default-features = false, features = ["io-util", "macros"], optional = true }
 
 [features]
 tokio = ["dep:tokio"]
+# TLS on the Target leg in the tokio driver, with rustls.
+tls = ["tokio", "dep:justvnc-tls"]
+# RSA-AES logins on the Target leg, in pure Rust.
+rsa-aes = ["getrandom/sys_rng", "justvnc-proto/rsa-aes", "tokio?/rt"]
 
 [dev-dependencies]
+aes = "0.9.4"
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+eax = { version = "0.6.1", default-features = false }
 justvnc-client = { workspace = true, features = ["tokio"] }
 justvnc-record.workspace = true
 justvnc-server = { workspace = true, features = ["tokio"] }
-tokio = { version = "1.54.0", features = ["macros", "rt", "rt-multi-thread", "net", "time"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+tokio = { version = "1.54.0", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 
 [[example]]
 name = "proxy"

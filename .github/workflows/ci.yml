@@ -21,10 +21,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace
-      - name: The Proxy carries no zlib, JPEG, TLS, RSA-AES or MS-Logon library
+      - name: The Proxy carries no zlib, JPEG or MS-Logon library
         run: |
           deps=$(cargo tree -p justvnc-proxy --all-features -e normal --prefix none)
-          ! echo "$deps" | grep -E '^(flate2|miniz_oxide|zune-jpeg|justvnc-decode|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2|x25519-dalek|curve25519-dalek|chacha20poly1305|chacha20|poly1305|blake2) '
+          ! echo "$deps" | grep -E '^(flate2|miniz_oxide|zune-jpeg|justvnc-decode|x25519-dalek|curve25519-dalek|chacha20poly1305|chacha20|poly1305|blake2) '
+      - name: The Proxy carries no TLS or RSA-AES library unless asked to
+        run: |
+          deps=$(cargo tree -p justvnc-proxy --features tokio -e normal --prefix none)
+          ! echo "$deps" | grep -E '^(justvnc-tls|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2) '
 
   wasm:
     runs-on: ubuntu-latest
@@ -52,6 +56,8 @@ jobs:
       - run: cargo test -p justvnc --features client,tls --test features
       - run: cargo test -p justvnc --features client,rsa-aes --test features
       - run: cargo test -p justvnc --features client,ms-logon --test features
+      - run: cargo test -p justvnc --features proxy,tls --test features
+      - run: cargo test -p justvnc --features proxy,rsa-aes --test features
 
   i686:
     runs-on: ubuntu-latest
@@ -115,8 +121,10 @@ jobs:
           JUSTVNC_TIGERVNC_RSA_ADDR: 127.0.0.1:5903
           JUSTVNC_TIGERVNC_EXEC: docker exec tigervnc
           JUSTVNC_TIGERVNC_RSA_EXEC: docker exec tigervnc-rsa
-      - run: cargo test -p justvnc-proxy --features tokio --test interop -- --ignored --test-threads=1
+      - run: cargo test -p justvnc-proxy --features tls,rsa-aes --test interop -- --ignored --test-threads=1
         env:
           JUSTVNC_TIGERVNC_ADDR: 127.0.0.1:5900
           JUSTVNC_TIGERVNC_AUTH_ADDR: 127.0.0.1:5901
+          JUSTVNC_TIGERVNC_TLS_ADDR: 127.0.0.1:5902
+          JUSTVNC_TIGERVNC_RSA_ADDR: 127.0.0.1:5903
           JUSTVNC_TIGERVNC_EXEC: docker exec tigervnc

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use aes::{Aes128, Aes256};
 use eax::aead::{AeadInOut, KeyInit};
 use eax::{Eax, Nonce, Tag};
-use justvnc_client::ClientKey;
+use justvnc_proto::client::ClientKey;
 use rsa::PrivateKey;
 use rsa::traits::PublicKeyParts;
 

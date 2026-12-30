@@ -15,6 +15,7 @@ use justvnc::client::tokio::{
 use justvnc::client::{ContinuousUpdatesError, CutTextError, DesktopSizeError};
 use justvnc::decode::DecodeError;
 use justvnc::proto::{CutText, HandshakeError, MessageError, PixelFormat, ProtocolVersion, Rect};
+use justvnc::proxy::TargetFailure;
 use justvnc::proxy::tokio::ProxyError;
 use justvnc::server::tokio::ServeError;
 
@@ -38,6 +39,7 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<justvnc::server::Error>();
     is_error::<ServeError>();
     is_error::<justvnc::proxy::Error>();
+    is_error::<TargetFailure>();
     is_error::<ProxyError>();
 }
 
@@ -310,6 +312,18 @@ fn says_what_happened() {
             Box::new(ProxyError::ViewerClosed),
             "the Viewer closed the connection before the relay started",
         ),
+        (
+            Box::new(TargetFailure::InvalidName),
+            "the Target's name is neither a DNS name nor an IP address",
+        ),
+        (
+            Box::new(TargetFailure::CertificateRefused),
+            "the Target's certificate was not accepted",
+        ),
+        (
+            Box::new(TargetFailure::KeyRefused),
+            "the Target's RSA key was not accepted",
+        ),
     ];
     for (error, expected) in cases {
         assert_eq!(error.to_string(), expected);
@@ -326,6 +340,7 @@ fn quotes_and_escapes_what_a_peer_wrote() {
         reason: Some("bad \"password\"".into()),
     };
     let ended = justvnc::proxy::Error::Ended("policy\u{7}".into());
+    let tls = TargetFailure::Tls("alert\u{1b}[2J".into());
 
     assert_eq!(
         refused.to_string(),
@@ -338,6 +353,10 @@ fn quotes_and_escapes_what_a_peer_wrote() {
     assert_eq!(
         ended.to_string(),
         r#"the Tap ended the session: "policy\u{7}""#
+    );
+    assert_eq!(
+        tls.to_string(),
+        r#"TLS with the Target failed: "alert\u{1b}[2J""#
     );
 }
 
@@ -400,6 +419,13 @@ fn says_which_proxy_leg_failed_and_keeps_why_as_its_source() {
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.source().unwrap().to_string(), why.to_string());
     }
+
+    let refused = justvnc::proxy::Error::TargetLogin(TargetFailure::KeyRefused);
+    assert_eq!(refused.to_string(), "the login to the Target was ended");
+    assert_eq!(
+        refused.source().unwrap().to_string(),
+        TargetFailure::KeyRefused.to_string()
+    );
 
     let unframable = MessageError::UnsupportedMessage { message_type: 9 };
     let target = ProxyError::Protocol(justvnc::proxy::Error::Target(unframable.clone()));

@@ -17,14 +17,14 @@ Nothing is on by default. Turn on the roles you use:
 | `record` | `justvnc::record`: Recordings of sessions, written and read; with `client`, replayed |
 | `frames` | Recordings exported as PNG keyframes and changed regions, with an index |
 | `tokio` | the Tokio drivers of whichever roles are on |
-| `tls` | TLS for the client role's Tokio driver, with rustls; includes that driver |
-| `rsa-aes` | RSA-AES (RA2) logins for the client role, for servers with an RSA key and no certificate, in pure Rust |
+| `tls` | TLS for the Tokio drivers of the client role and of the Proxy's connection to its Target, with rustls; includes those drivers |
+| `rsa-aes` | RSA-AES (RA2) logins for the client role and the Proxy's connection to its Target, for servers with an RSA key and no certificate, in pure Rust |
 | `ms-logon` | MS-Logon II, III and IV logins for the client role, for UltraVNC servers that take a Windows account, in pure Rust |
 | `jpeg` | Tight JPEG for the client role and the decoder, in pure Rust |
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, and in the client role VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain), RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256) and UltraVNC's MS-Logon II, III and IV; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, in the client role and from the Proxy to its Target VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256), and in the client role UltraVNC's MS-Logon II, III and IV; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
 
 ## Client
 
@@ -189,9 +189,9 @@ justvnc = { version = "0.0.0", features = ["proxy", "tokio"] }
 ```
 
 ```rust,no_run
-use justvnc::proxy::tokio::serve;
+use justvnc::proxy::tokio::{Target, serve};
 use justvnc::proxy::{
-    ClientMessage, Password, ProxyConfig, SecurityType, Tap, TargetMessage, Verdict, verify,
+    ClientMessage, ProxyConfig, SecurityType, Tap, TargetMessage, Verdict, verify,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -228,10 +228,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify(b"one-time", &challenge, &response)
     };
     let connect = || async {
-        let target = TcpStream::connect("127.0.0.1:5900")
+        let stream = TcpStream::connect("127.0.0.1:5900")
             .await
             .map_err(|e| format!("Target unreachable: {e}"))?;
-        Ok((target, Some(Password::new("target-secret"))))
+        Ok(Target {
+            password: Some("target-secret".into()),
+            ..Target::new(stream, "127.0.0.1")
+        })
     };
     let ended = serve(viewer, config, NoClipboard, authenticate, connect).await?;
     println!("{ended:?}");
@@ -240,6 +243,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The Proxy frames every message in both directions without decoding pixels, and narrows the Viewer's encodings to the ones it can frame.
+
+### Encryption to the Target
+
+With the `tls` or `rsa-aes` feature the Proxy can log in to its Target encrypted, once you give it a function that says whether this is the right Target:
+
+```toml
+justvnc = { version = "0.0.0", features = ["proxy", "tls", "rsa-aes"] }
+```
+
+```rust,no_run
+use justvnc::proxy::tokio::{Target, TargetIdentity};
+use tokio::net::TcpStream;
+
+/// The fingerprint a person compared with the Target's own once.
+const KNOWN: [u8; 32] = [0; 32];
+
+async fn connect() -> Result<Target<TcpStream>, String> {
+    let stream = TcpStream::connect("vnc.example:5900")
+        .await
+        .map_err(|e| format!("Target unreachable: {e}"))?;
+    let target = Target {
+        username: Some("alice".into()),
+        password: Some("target-secret".into()),
+        require_encryption: true,
+        ..Target::new(stream, "vnc.example")
+    };
+    Ok(target.judged_by(|identity| async move {
+        if let TargetIdentity::Certificate(certificate) = &identity {
+            println!("trusted by the operating system: {:?}", certificate.system_trust);
+        }
+        identity.sha256() == &KNOWN
+    }))
+}
+```
+
+- Unlike the client role's, this function is asked about every certificate, one the operating system trusts included, and about every RSA key. No credential is sent before it returns `true`. It may take as long as it needs; a Viewer that leaves meanwhile ends the session.
+- Without the function no encrypted login is chosen.
+- By default a Target that offers no encrypted login is still logged in to, and `Event::TargetConnected` tells the Tap whether the connection is `encrypted`. `require_encryption: true` makes that an error instead, before a credential is sent. The RA2ne types protect the login alone, so `encrypted` is `false` after them.
+- The Viewer learns only that the connection to the Target failed. Where this function refused the Target or its encryption failed, the reason is in the error `serve` returns and in the Tap's `Event::Closed`.
+- The connection between the Viewer and the Proxy is not encrypted by this.
 
 ## Development
 

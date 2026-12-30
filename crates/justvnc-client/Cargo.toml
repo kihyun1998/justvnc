@@ -7,26 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"], optional = true }
 getrandom = { version = "0.4.3", features = ["sys_rng"], optional = true }
 justvnc-decode.workspace = true
 justvnc-proto.workspace = true
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
-rustls-platform-verifier = { version = "0.7.1", optional = true }
+justvnc-tls = { workspace = true, optional = true }
 tokio = { version = "1.54.0", default-features = false, features = ["io-util"], optional = true }
-tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 
 [features]
 tokio = ["dep:tokio"]
 # TLS with rustls in the tokio driver (tokio::connect_tls).
-tls = [
-    "tokio",
-    "tokio/rt",
-    "dep:aws-lc-rs",
-    "dep:rustls",
-    "dep:rustls-platform-verifier",
-    "dep:tokio-rustls",
-]
+tls = ["tokio", "dep:justvnc-tls"]
 # RSA-AES logins: encryption with nothing but a key the server has, in pure Rust.
 rsa-aes = ["dep:getrandom", "justvnc-proto/rsa-aes", "tokio?/rt"]
 # MS-Logon II, III and IV: UltraVNC's logins with a Windows account, in pure Rust.
@@ -43,9 +33,11 @@ flate2 = "1.1"
 minifb = "0.29"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 tokio = { version = "1.54.0", features = ["macros", "rt", "net", "time", "rt-multi-thread", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 
 [[example]]
 name = "viewer"

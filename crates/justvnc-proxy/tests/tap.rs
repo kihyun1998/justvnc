@@ -7,7 +7,7 @@ use justvnc_proto::vnc_auth;
 use justvnc_proto::{Limits, MessageError, PixelFormat};
 use justvnc_proxy::{
     ClientMessage, CloseReason, CutText, Error, Event, Framed, ProxyConfig, ProxySession,
-    ServerInit, Tap, TargetMessage, UpdateVerdict, Verdict,
+    ServerInit, Tap, TargetLogin, TargetMessage, UpdateVerdict, Verdict,
 };
 
 macro_rules! client_fixture {
@@ -110,7 +110,7 @@ impl Run {
                 self.proxy.accept();
             }
             if event == Event::TargetNeeded {
-                self.proxy.connect_target(None);
+                self.proxy.connect_target(TargetLogin::default());
             }
             self.events.push(event);
         }
@@ -425,6 +425,8 @@ fn reports_the_session_from_authentication_to_close() {
             Event::Authenticate { .. } => "authenticate",
             Event::ViewerAuthenticated => "viewer authenticated",
             Event::TargetNeeded => "target needed",
+            Event::StartTargetTls => "start target tls",
+            Event::TargetKey(_) => "target key",
             Event::TargetConnected { .. } => "target connected",
             Event::Closed { .. } => "closed",
         })

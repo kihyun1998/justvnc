@@ -18,7 +18,7 @@ justvnc-proto = { path = "../crates/justvnc-proto", features = ["ms-logon", "rsa
 justvnc-client = { path = "../crates/justvnc-client", features = ["jpeg"] }
 justvnc-server = { path = "../crates/justvnc-server" }
 justvnc-record = { path = "../crates/justvnc-record", features = ["replay"] }
-justvnc-proxy = { path = "../crates/justvnc-proxy" }
+justvnc-proxy = { path = "../crates/justvnc-proxy", features = ["rsa-aes"] }
 
 [workspace]
 members = ["."]

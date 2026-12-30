@@ -6,7 +6,7 @@ use std::time::Duration;
 use justvnc_proto::client_message;
 use justvnc_proto::server::SecurityType;
 use justvnc_proto::{Rect, ServerInit, vnc_auth};
-use justvnc_proxy::{Event as ProxyEvent, ProxyConfig, ProxySession, Tap};
+use justvnc_proxy::{Event as ProxyEvent, ProxyConfig, ProxySession, Tap, TargetLogin};
 use justvnc_record::{Direction, RecordingWriter};
 
 #[macro_export]
@@ -84,7 +84,7 @@ pub fn record_with(
                 assert!(vnc_auth::verify(password.unwrap(), &challenge, &response));
                 proxy.accept();
             }
-            ProxyEvent::TargetNeeded => proxy.connect_target(None),
+            ProxyEvent::TargetNeeded => proxy.connect_target(TargetLogin::default()),
             _ => {}
         }
     }

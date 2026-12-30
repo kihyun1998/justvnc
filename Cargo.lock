@@ -882,11 +882,11 @@ dependencies = [
  "getrandom 0.4.3",
  "justvnc-decode",
  "justvnc-proto",
+ "justvnc-tls",
  "minifb",
  "rcgen",
  "rsa",
  "rustls",
- "rustls-platform-verifier",
  "sha1",
  "sha2",
  "tokio",
@@ -922,12 +922,22 @@ dependencies = [
 name = "justvnc-proxy"
 version = "0.0.0"
 dependencies = [
+ "aes",
+ "aws-lc-rs",
+ "eax",
  "getrandom 0.4.3",
  "justvnc-client",
  "justvnc-proto",
  "justvnc-record",
  "justvnc-server",
+ "justvnc-tls",
+ "rcgen",
+ "rsa",
+ "rustls",
+ "sha1",
+ "sha2",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -950,6 +960,17 @@ dependencies = [
  "justvnc-client",
  "justvnc-proto",
  "tokio",
+]
+
+[[package]]
+name = "justvnc-tls"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

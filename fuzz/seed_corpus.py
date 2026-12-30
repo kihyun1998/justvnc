@@ -61,14 +61,16 @@ def write_vencrypt_handshake(fixture, name):
                   + before_tls + rest)
 
 
+# An RSA-AES server's key message. Any odd number of 1024 bits is taken for a modulus.
+RSA_KEY = struct.pack(">I", 1024) + b"\xc1" * 128 + (65537).to_bytes(128, "big")
+
+
 def write_rsa_aes_handshakes():
     """RSA-AES logins to a server that the target plays from its key on, raw bytes there, and each
     type beside None for a client without a password."""
-    # Any odd number of 1024 bits is taken for a modulus.
-    key = struct.pack(">I", 1024) + b"\xc1" * 128 + (65537).to_bytes(128, "big")
     refused = b"\0\0\0\1\0\0\0\2no"
     for security_type in (5, 129, 6, 130):
-        clear = b"RFB 003.008\n\x02\x02" + bytes([security_type]) + key
+        clear = b"RFB 003.008\n\x02\x02" + bytes([security_type]) + RSA_KEY
         for asks in (1, 2):
             for end, result in (("init", b"\0\0\0\0" + SERVER_INIT), ("refused", refused)):
                 contents = bytes([1, asks, len(result)]) + result
@@ -81,7 +83,7 @@ def write_rsa_aes_handshakes():
         write("client_handshake", f"rsa-aes-{security_type}-raw",
               struct.pack(">BBH", 1 | 16, 0, len(clear)) + clear + b"\1\0" + b"\x5a" * 400)
         beside_none = b"RFB 003.008\n\x02\x01" + bytes([security_type])
-        for name, rest in (("key", key), ("init", b"\0\0\0\0" + SERVER_INIT)):
+        for name, rest in (("key", RSA_KEY), ("init", b"\0\0\0\0" + SERVER_INIT)):
             write("client_handshake", f"rsa-aes-{security_type}-beside-none-{name}",
                   struct.pack(">BBH", 16, 0, len(beside_none + rest)) + beside_none + rest)
 
@@ -107,6 +109,53 @@ def write_ms_logon_handshakes():
             for name, server in (("alone", offer), ("beside", beside)):
                 write("client_handshake", f"ms-logon-{security_type}-{name}-{credentials}",
                       bytes([credentials | 64, 0]) + server)
+
+
+def proxy_chunks(target_leg, data):
+    header = 0x80 if target_leg else 0
+    pieces = [data[i:i + 127] for i in range(0, len(data), 127)]
+    return b"".join(bytes([header | len(piece)]) + piece for piece in pieces)
+
+
+def write_proxy_logins():
+    """Encrypted logins of the Proxy to a Target: accepted, refused, with encryption required and
+    without a host that can judge. The Viewer's ClientInit and messages come before the Target's
+    login or after it, and for RSA-AES the Target's key also before the Viewer's first byte."""
+    viewer = (FIXTURES / "tigervnc-3.8-none-copyrect.client.bin").read_bytes()
+    judges, accepts, requires, username, plays = 1, 2, 4, 8, 16
+    accepted, password = 2, 4
+
+    def write_login(name, login, before, after):
+        for suffix, first, last in (("viewer-first", viewer, b""),
+                                    ("viewer-last", viewer[:13], viewer[13:])):
+            write("proxy_session", f"{name}-{suffix}",
+                  bytes([accepted | password, login | username]) + proxy_chunks(False, first)
+                  + proxy_chunks(True, before) + after + proxy_chunks(False, last))
+
+    for subtype in ("x509none", "x509vnc", "x509plain"):
+        name = f"tigervnc-3.8-vencrypt-{subtype}"
+        before = (FIXTURES / f"{name}.server.bin").read_bytes()
+        inside = proxy_chunks(True, (FIXTURES / f"{name}.tls.server.bin").read_bytes())
+        for suffix, login in (("accepted", judges | accepts), ("refused", judges),
+                              ("required", judges | accepts | requires), ("unjudged", 0)):
+            write_login(f"{name}-{suffix}", login, before, inside)
+
+    # ServerInit, a bell in a message of its own, and an update of one Raw pixel in two.
+    update = struct.pack(">BxH4Hi", 0, 1, 0, 0, 1, 1, 0) + b"\1\2\3\4"
+    contents = (b"\1", b"\0\0\0\0" + SERVER_INIT, b"\2", update[:9], update[9:])
+    played = b"".join(proxy_chunks(True, content) for content in contents)
+    for security_type in (5, 129, 6, 130):
+        name = f"rsa-aes-{security_type}"
+        before = b"RFB 003.008\n\x02\x02" + bytes([security_type]) + RSA_KEY
+        for suffix, login in (("accepted", judges | accepts | plays), ("refused", judges),
+                              ("required", judges | accepts | plays | requires)):
+            write_login(f"{name}-{suffix}", login, before, played)
+        for suffix, login in (("accepted", judges | accepts | plays), ("refused", judges)):
+            write("proxy_session", f"{name}-{suffix}-target-first",
+                  bytes([accepted | password, login | username]) + proxy_chunks(True, before)
+                  + proxy_chunks(False, viewer) + played)
+        write_login(f"{name}-raw", judges | accepts, before,
+                    proxy_chunks(True, b"\1\0" + b"\x5a" * 400))
 
 
 def main():
@@ -186,13 +235,10 @@ def main():
         server = (FIXTURES / f"{target}.server.bin").read_bytes()
         viewer = (FIXTURES / f"{target}.client.bin").read_bytes()
         flags = 2 | (4 if "vncauth" in target else 0)
-        data = bytearray([flags])
-        for leg, b in ((0, viewer), (0x80, server)):
-            for i in range(0, len(b), 127):
-                piece = b[i:i + 127]
-                data += bytes([leg | len(piece)]) + piece
-        write("proxy_session", target, bytes(data))
-        write("proxy_session", f"{target}-tap", bytes([data[0] | 16]) + bytes(data[1:]))
+        chunks = proxy_chunks(False, viewer) + proxy_chunks(True, server)
+        write("proxy_session", target, bytes([flags, 0]) + chunks)
+        write("proxy_session", f"{target}-tap", bytes([flags | 16, 0]) + chunks)
+    write_proxy_logins()
 
     write("record_replay", "tigervnc-copyrect", recording_from(
         (FIXTURES / "tigervnc-3.8-none-copyrect.server.bin").read_bytes()))

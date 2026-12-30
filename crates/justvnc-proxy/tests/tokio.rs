@@ -2,7 +2,7 @@
 #![cfg(feature = "tokio")]
 
 use justvnc_client::{ClientConfig, Event as ClientEvent};
-use justvnc_proxy::tokio::{Ended, ProxyError, serve};
+use justvnc_proxy::tokio::{Ended, ProxyError, Target, serve};
 use justvnc_proxy::{
     ClientMessage, Error, ForwardAll, HandshakeError, Password, PixelFormat, ProxyConfig,
     SecurityType, Tap, Verdict, verify,
@@ -99,7 +99,10 @@ async fn proxy_with(
         let stream = TcpStream::connect(target)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((stream, Some(Password::new("target-secret"))))
+        Ok(Target {
+            password: Some(Password::new("target-secret")),
+            ..Target::new(stream, "127.0.0.1")
+        })
     };
     serve(stream, config, tap, authenticate, connect).await
 }
@@ -158,8 +161,7 @@ async fn a_viewer_is_told_when_the_target_cannot_be_reached() {
 
     let proxy = async {
         let (stream, _) = proxy_listener.accept().await.unwrap();
-        let connect =
-            || async { Err::<(TcpStream, Option<Password>), _>("Target unreachable".into()) };
+        let connect = || async { Err::<Target<TcpStream>, _>("Target unreachable".into()) };
         serve(
             stream,
             ProxyConfig::default(),
@@ -202,7 +204,11 @@ fn serve_can_be_spawned(viewer: TcpStream, token: String, target_password: Strin
         let stream = TcpStream::connect("127.0.0.1:1")
             .await
             .map_err(|e| e.to_string())?;
-        Ok((stream, Some(Password::new(target_password))))
+        let target = Target {
+            password: Some(Password::new(target_password)),
+            ..Target::new(stream, "127.0.0.1")
+        };
+        Ok(target.judged_by(|identity| async move { identity.sha256() == &[0; 32] }))
     };
     tokio::spawn(serve(
         viewer,

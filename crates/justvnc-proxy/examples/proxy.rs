@@ -1,22 +1,31 @@
 //! A Proxy in front of one Target, for any number of Viewers.
 //!
-//! Usage: cargo run -p justvnc-proxy --features tokio --example proxy -- [LISTEN] [TARGET]
-//! (defaults 127.0.0.1:15952 and 127.0.0.1:15900). `JUSTVNC_TOKEN` is the password Viewers
-//! give, with VNC authentication; without it Viewers get security type None.
-//! `JUSTVNC_TARGET_PASSWORD` is the Target's own password. `JUSTVNC_BLOCK_CLIPBOARD` set to
-//! anything drops clipboard text both ways. `JUSTVNC_RECORD` set to a directory records each
-//! session there, as `<time>-<port>.jvrec`; play one back with justvnc-record's `replay`
-//! example. Each session's events are printed.
+//! Usage: cargo run -p justvnc-proxy --features tls,rsa-aes --example proxy -- [LISTEN] [TARGET]
+//! (defaults 127.0.0.1:15952 and 127.0.0.1:15900). `--features tokio` alone leaves out the
+//! encrypted logins to the Target.
+//!
+//! `JUSTVNC_TOKEN` is the password Viewers give, with VNC authentication; without it Viewers get
+//! security type None. `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and
+//! `JUSTVNC_TARGET_USERNAME` the user name for a Target that asks for both.
+//!
+//! `JUSTVNC_TARGET_SHA256` is the fingerprint, in hex, of the certificate or the key the Target
+//! must show; without it only a certificate the operating system trusts is accepted. The
+//! fingerprint a Target shows is printed. `JUSTVNC_TARGET_REQUIRE_ENCRYPTION` set to anything
+//! refuses a Target whose leg would not be encrypted.
+//!
+//! `JUSTVNC_BLOCK_CLIPBOARD` set to anything drops clipboard text both ways. `JUSTVNC_RECORD` set
+//! to a directory records each session there, as `<time>-<port>.jvrec`; play one back with
+//! justvnc-record's `replay` example. Each session's events are printed.
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use justvnc_proxy::tokio::serve;
+use justvnc_proxy::tokio::{Target, TargetIdentity, serve};
 use justvnc_proxy::{
-    ClientMessage, Event, Password, ProxyConfig, SecurityType, ServerInit, Tap, TargetMessage,
-    Verdict, verify,
+    ClientMessage, Event, ProxyConfig, SecurityType, ServerInit, Tap, TargetMessage, Verdict,
+    verify,
 };
 use justvnc_record::{Direction, RecordingWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -94,8 +103,8 @@ impl Tap for Log {
         }
         match event {
             Event::Authenticate { .. } => {}
-            Event::TargetConnected { desktop } => println!(
-                "{} target connected: {}x{} {:?}",
+            Event::TargetConnected { desktop, encrypted } => println!(
+                "{} target connected: {}x{} {:?}, encrypted: {encrypted}",
                 self.peer,
                 desktop.width,
                 desktop.height,
@@ -106,24 +115,50 @@ impl Tap for Log {
     }
 }
 
+/// Accepts a Target that shows the fingerprint `known`, or, where none is known, a certificate the
+/// operating system trusts.
+fn is_the_target(identity: &TargetIdentity, known: Option<&str>) -> bool {
+    let shown: String = identity
+        .sha256()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let trusted = match identity {
+        TargetIdentity::Certificate(certificate) => match &certificate.system_trust {
+            Ok(()) => true,
+            Err(reason) => {
+                println!("the system does not trust the Target's certificate: {reason}");
+                false
+            }
+        },
+        TargetIdentity::Key(_) => false,
+    };
+    let accepted = known.map_or(trusted, |known| known.eq_ignore_ascii_case(&shown));
+    println!("the Target shows the fingerprint {shown}, accepted: {accepted}");
+    accepted
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let listen = args.next().unwrap_or_else(|| "127.0.0.1:15952".into());
     let target = args.next().unwrap_or_else(|| "127.0.0.1:15900".into());
     let token = std::env::var("JUSTVNC_TOKEN").ok();
+    let target_username = std::env::var("JUSTVNC_TARGET_USERNAME").ok();
     let target_password = std::env::var("JUSTVNC_TARGET_PASSWORD").ok();
+    let target_sha256 = std::env::var("JUSTVNC_TARGET_SHA256").ok();
+    let require_encryption = std::env::var_os("JUSTVNC_TARGET_REQUIRE_ENCRYPTION").is_some();
     let block_clipboard = std::env::var_os("JUSTVNC_BLOCK_CLIPBOARD").is_some();
     let record_in = std::env::var_os("JUSTVNC_RECORD").map(PathBuf::from);
     let listener = TcpListener::bind(&listen).await?;
     println!("listening on {listen}, relaying to {target}");
     loop {
         let (stream, peer) = listener.accept().await?;
-        let (target, token, target_password, record_in) = (
-            target.clone(),
-            token.clone(),
+        let (target, token, record_in) = (target.clone(), token.clone(), record_in.clone());
+        let (target_username, target_password, target_sha256) = (
+            target_username.clone(),
             target_password.clone(),
-            record_in.clone(),
+            target_sha256.clone(),
         );
         tokio::spawn(async move {
             println!("{peer} connected");
@@ -144,7 +179,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await
                     .map_err(|e| format!("Target unreachable: {e}"))?;
                 println!("{peer} authenticated; connected to {target}");
-                Ok((stream, target_password.map(Password::new)))
+                let host = target.rsplit_once(':').map_or(&*target, |(host, _)| host);
+                let target = Target {
+                    username: target_username,
+                    password: target_password.as_deref().map(Into::into),
+                    require_encryption,
+                    ..Target::new(stream, host.trim_matches(['[', ']']))
+                };
+                Ok(target.judged_by(|identity| async move {
+                    is_the_target(&identity, target_sha256.as_deref())
+                }))
             };
             match serve(
                 stream,

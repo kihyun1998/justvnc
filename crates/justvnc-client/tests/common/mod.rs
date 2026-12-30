@@ -3,6 +3,10 @@
 
 #[cfg(feature = "rsa-aes")]
 pub mod rsa_aes;
+#[cfg(all(feature = "rsa-aes", feature = "tokio"))]
+pub mod rsa_aes_tokio;
+#[cfg(feature = "tokio")]
+pub mod tigervnc;
 #[cfg(feature = "tls")]
 pub mod tls;
 

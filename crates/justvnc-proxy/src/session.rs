@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
 
 use justvnc_proto::client::ClientHandshake;
+#[cfg(feature = "rsa-aes")]
+use justvnc_proto::client::{ClientKey, rand_core};
 use justvnc_proto::client_message::{self, ClientMessage, ClientMessageReader};
 use justvnc_proto::server::{SecurityType, ServerHandshake, Step};
 use justvnc_proto::server_message::{self, Framed, ServerMessageReader};
 use justvnc_proto::vnc_auth::CHALLENGE_LEN;
 use justvnc_proto::{
-    HandshakeError, Limits, MessageError, Password, PixelFormat, ProtocolVersion, ServerInit,
-    encoding,
+    Channel, HandshakeError, Limits, MessageError, Password, PixelFormat, ProtocolVersion,
+    ServerInit, ServerKey, encoding,
 };
 
 use crate::tap::{ForwardAll, Tap, TargetMessage, UpdateVerdict, Verdict};
@@ -35,6 +37,30 @@ impl Default for ProxyConfig {
     }
 }
 
+/// How the session logs in to the Target ([`ProxySession::connect_target`]).
+///
+/// The default knows no credentials and no encrypted login. Whatever the Target's order, the
+/// session takes RSA-AES that encrypts the session (security types 129 and 5) before VeNCrypt with a
+/// certificate, that before RSA-AES that encrypts the login alone (130 and 6), and the unencrypted
+/// logins last. It passes 130 and 6 over where it has no password and the Target offers None too.
+#[derive(Debug, Clone, Default)]
+pub struct TargetLogin {
+    /// The user name, for a Target that asks for one with the password: VeNCrypt's X509Plain, and
+    /// RSA-AES.
+    pub username: Option<String>,
+    /// The Target's own password.
+    pub password: Option<Password>,
+    /// Fail with [`HandshakeError::EncryptionUnavailable`], before a credential is sent, where the
+    /// Target leg would not be encrypted.
+    pub require_encryption: bool,
+    /// The host can do TLS over the Target's stream and judge a certificate: it answers
+    /// [`Event::StartTargetTls`].
+    pub tls: bool,
+    /// The host can judge a Target's RSA key: it answers [`Event::TargetKey`]. Without the feature
+    /// `rsa-aes` this changes nothing.
+    pub server_keys: bool,
+}
+
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -52,9 +78,24 @@ pub enum Event {
     /// Follows [`Event::ViewerAuthenticated`]. Connect to the Target and call
     /// [`ProxySession::connect_target`], or [`ProxySession::refuse`] it.
     TargetNeeded,
+    /// The Target waits for TLS. Comes only where [`TargetLogin::tls`] is on. The host sends what
+    /// [`ProxySession::poll_target`] still has, does the TLS handshake over the same stream, judges
+    /// the Target's certificate, and calls [`ProxySession::target_tls_started`], or
+    /// [`ProxySession::fail_target`]. No credential has been sent yet.
+    StartTargetTls,
+    /// The Target logs its clients in with RSA-AES and showed its key, which nothing vouches for.
+    /// Comes only with the feature `rsa-aes`, where [`TargetLogin::server_keys`] is on. The host
+    /// judges the key and calls `ProxySession::accept_target_key`, or
+    /// [`ProxySession::fail_target`]. No credential has been sent yet.
+    TargetKey(ServerKey),
     /// The Target's handshake completed. `desktop` is its ServerInit, which the Viewer is sent
     /// as it is; messages are relayed from then on.
-    TargetConnected { desktop: ServerInit },
+    TargetConnected {
+        desktop: ServerInit,
+        /// Whether the Target leg is encrypted: inside TLS, or by RSA-AES. It is not after a login
+        /// that protected the credentials alone (RSA-AES of security types 6 and 130).
+        encrypted: bool,
+    },
     /// The session ended. It is the last event, and comes once.
     Closed { reason: CloseReason },
 }
@@ -79,6 +120,8 @@ pub enum CloseReason {
 pub enum Error {
     ViewerHandshake(HandshakeError),
     TargetHandshake(HandshakeError),
+    /// The host ended the login to the Target ([`ProxySession::fail_target`]).
+    TargetLogin(TargetFailure),
     /// A message from the Viewer that cannot be framed.
     Viewer(MessageError),
     /// A message from the Target that cannot be framed.
@@ -88,6 +131,21 @@ pub enum Error {
     UnsupportedPixelFormat(PixelFormat),
     /// The Tap ended the session, with this reason.
     Ended(String),
+}
+
+/// Why the host ended the login to a Target. The tokio driver does so before a credential is sent,
+/// except where TLS fails after its handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetFailure {
+    /// The Target's name is neither a DNS name nor an IP address, so no certificate can be checked
+    /// for it.
+    InvalidName,
+    /// TLS failed, with this reason: its handshake, or what came in it before the login was done.
+    Tls(String),
+    /// The Target's certificate was not accepted.
+    CertificateRefused,
+    /// The Target's RSA key was not accepted.
+    KeyRefused,
 }
 
 /// The reason a Viewer is given when the Target leg fails during the handshake. The Target's own
@@ -124,6 +182,7 @@ enum Phase {
     Relay {
         viewer_reader: ClientMessageReader,
         target_reader: ServerMessageReader,
+        target_channel: Option<Channel>,
         from_viewer: Vec<u8>,
         from_target: Vec<u8>,
     },
@@ -232,19 +291,18 @@ impl<T: Tap> ProxySession<T> {
         self.refuse(reason);
     }
 
-    /// Starts the Target leg: the host has connected to the Target, and `password` is the
-    /// Target's own for VNC authentication. The Target speaks first, so nothing is sent until
+    /// Starts the Target leg: the host has connected to the Target, and `login` says how to log in
+    /// to it. The Target speaks first, so nothing is sent until
     /// its bytes arrive through [`ProxySession::receive_target`]. Before [`Event::TargetNeeded`]
     /// it does nothing: the Viewer has not passed security yet.
-    pub fn connect_target(&mut self, password: Option<Password>) {
+    pub fn connect_target(&mut self, login: TargetLogin) {
         if let Phase::Handshake {
             target: target @ None,
             settled: true,
             ..
         } = &mut self.phase
         {
-            let handshake = ClientHandshake::new(self.shared, password, self.limits);
-            *target = Some(Box::new(handshake));
+            *target = Some(Box::new(target_handshake(login, self.shared, self.limits)));
         }
         let early = match &mut self.phase {
             Phase::Handshake { early_target, .. } => std::mem::take(early_target),
@@ -253,6 +311,46 @@ impl<T: Tap> ProxySession<T> {
         if !early.is_empty() {
             let _ = self.receive_target(&early);
         }
+    }
+
+    /// The host has TLS up on the Target leg and accepts the Target's certificate: from now on
+    /// [`ProxySession::receive_target`] takes decrypted bytes, and what
+    /// [`ProxySession::poll_target`] gives, a password among it, goes out encrypted. Does nothing
+    /// unless the session waits for TLS ([`Event::StartTargetTls`]).
+    pub fn target_tls_started(&mut self) {
+        if let Some(handshake) = self.target_login() {
+            handshake.tls_started();
+        }
+    }
+
+    /// The host accepts the Target's key, and the login goes on with `client_key`, which must not be
+    /// used for another one. Making it ([`ClientKey::generate`]) takes long enough to hold up an
+    /// async runtime. `rng` gives the session's random number and the padding it is encrypted with.
+    /// Does nothing unless the session waits for the answer ([`Event::TargetKey`]).
+    #[cfg(feature = "rsa-aes")]
+    pub fn accept_target_key(
+        &mut self,
+        client_key: ClientKey,
+        rng: &mut impl rand_core::CryptoRng,
+    ) {
+        if let Some(handshake) = self.target_login() {
+            handshake.accept_server_key(client_key, rng);
+        }
+    }
+
+    /// Ends the session because the host cannot go on with the login to the Target, or will not. The
+    /// reason is for the host and the Tap: a 3.8 Viewer is told only that the connection to the
+    /// Target failed. Does nothing unless a login to the Target is under way.
+    pub fn fail_target(&mut self, failure: TargetFailure) {
+        if self.target_login().is_none() {
+            return;
+        }
+        let _ = self.guarded(|session| {
+            if let Phase::Handshake { viewer, .. } = &mut session.phase {
+                viewer.reject(TARGET_FAILED);
+            }
+            Err(Error::TargetLogin(failure))
+        });
     }
 
     /// Ends the session before the Target leg is up, telling a 3.8 Viewer `reason`: the host
@@ -293,6 +391,17 @@ impl<T: Tap> ProxySession<T> {
     /// Next event for the host, if any.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    fn target_login(&mut self) -> Option<&mut ClientHandshake> {
+        match &mut self.phase {
+            Phase::Handshake {
+                target: Some(handshake),
+                desktop: None,
+                ..
+            } if self.failed.is_none() => Some(handshake),
+            _ => None,
+        }
     }
 
     fn guarded(&mut self, step: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
@@ -352,9 +461,15 @@ impl<T: Tap> ProxySession<T> {
             early_target.extend_from_slice(data);
             return Ok(());
         };
+        let waited = awaited_from_host(handshake).is_some();
         let init = match handshake.receive(data) {
             Ok(Some(init)) => init,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                if !waited {
+                    self.events.extend(awaited_from_host(handshake));
+                }
+                return Ok(());
+            }
             Err(e) => {
                 viewer.reject(TARGET_FAILED);
                 return Err(Error::TargetHandshake(e));
@@ -362,6 +477,7 @@ impl<T: Tap> ProxySession<T> {
         };
         self.events.push_back(Event::TargetConnected {
             desktop: init.clone(),
+            encrypted: handshake.is_encrypted(),
         });
         *desktop = Some(init);
         // The Target is up: now the Viewer is told its security succeeded.
@@ -390,6 +506,7 @@ impl<T: Tap> ProxySession<T> {
         self.to_target.extend(target.take_transmit());
         let from_viewer = viewer.take_remaining();
         let from_target = target.take_remaining();
+        let target_channel = target.is_encrypted().then(|| target.take_channel());
         let desktop = desktop.clone();
         self.tap.relay_started(&desktop);
         self.phase = Phase::Relay {
@@ -400,11 +517,13 @@ impl<T: Tap> ProxySession<T> {
                 desktop.height,
                 self.limits,
             ),
+            target_channel,
             from_viewer: Vec::new(),
             from_target: Vec::new(),
         };
         self.relay_viewer(&from_viewer)?;
-        self.relay_target(&from_target)
+        self.relay_target_messages(&from_target)?;
+        self.relay_target(&[])
     }
 
     fn relay_viewer(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -413,6 +532,7 @@ impl<T: Tap> ProxySession<T> {
                 Phase::Relay {
                     viewer_reader,
                     target_reader,
+                    target_channel,
                     from_viewer,
                     ..
                 },
@@ -455,7 +575,10 @@ impl<T: Tap> ProxySession<T> {
                     }
                     _ => encoded(),
                 };
-                to_target.extend_from_slice(&forwarded);
+                match target_channel {
+                    Some(channel) => to_target.extend(channel.seal(&forwarded)),
+                    None => to_target.extend_from_slice(&forwarded),
+                }
                 tap.forwarded_to_target(&forwarded);
             }
             Ok(())
@@ -465,6 +588,25 @@ impl<T: Tap> ProxySession<T> {
     }
 
     fn relay_target(&mut self, data: &[u8]) -> Result<(), Error> {
+        match &mut self.phase {
+            Phase::Relay {
+                target_channel: Some(channel),
+                ..
+            } => channel.receive(data),
+            _ => return self.relay_target_messages(data),
+        }
+        while let Phase::Relay {
+            target_channel: Some(channel),
+            ..
+        } = &mut self.phase
+            && let Some(messages) = channel.read().map_err(|e| Error::Target(e.into()))?
+        {
+            self.relay_target_messages(&messages)?;
+        }
+        Ok(())
+    }
+
+    fn relay_target_messages(&mut self, data: &[u8]) -> Result<(), Error> {
         let Self {
             phase:
                 Phase::Relay {
@@ -521,6 +663,32 @@ impl<T: Tap> ProxySession<T> {
     }
 }
 
+fn target_handshake(login: TargetLogin, shared: bool, limits: Limits) -> ClientHandshake {
+    let mut handshake = ClientHandshake::new(shared, login.password, limits);
+    if let Some(username) = login.username {
+        handshake = handshake.with_username(username);
+    }
+    if login.require_encryption {
+        handshake = handshake.requiring_encryption();
+    }
+    if login.tls {
+        handshake = handshake.with_tls();
+    }
+    #[cfg(feature = "rsa-aes")]
+    if login.server_keys {
+        handshake = handshake.with_server_keys();
+    }
+    handshake
+}
+
+fn awaited_from_host(target: &ClientHandshake) -> Option<Event> {
+    #[cfg(feature = "rsa-aes")]
+    if let Some(key) = target.server_key() {
+        return Some(Event::TargetKey(key.clone()));
+    }
+    target.wants_tls().then_some(Event::StartTargetTls)
+}
+
 /// The encodings from `offered` whose rectangles the Proxy can frame, in the Viewer's order:
 /// Raw, CopyRect, Tight, ZRLE, DesktopSize and LastRect, and Tight's quality and compression
 /// levels, which change only what is inside a Tight rectangle.
@@ -551,6 +719,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::ViewerHandshake(_) => f.write_str("the Viewer's handshake failed"),
             Self::TargetHandshake(_) => f.write_str("the Target's handshake failed"),
+            Self::TargetLogin(_) => f.write_str("the login to the Target was ended"),
             Self::Viewer(_) => f.write_str("the Viewer sent a message that cannot be framed"),
             Self::Target(_) => f.write_str("the Target sent a message that cannot be framed"),
             Self::UnsupportedPixelFormat(format) => {
@@ -565,8 +734,24 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ViewerHandshake(e) | Self::TargetHandshake(e) => Some(e),
+            Self::TargetLogin(e) => Some(e),
             Self::Viewer(e) | Self::Target(e) => Some(e),
             Self::UnsupportedPixelFormat(_) | Self::Ended(_) => None,
         }
     }
 }
+
+impl std::fmt::Display for TargetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => {
+                f.write_str("the Target's name is neither a DNS name nor an IP address")
+            }
+            Self::Tls(reason) => write!(f, "TLS with the Target failed: {reason:?}"),
+            Self::CertificateRefused => f.write_str("the Target's certificate was not accepted"),
+            Self::KeyRefused => f.write_str("the Target's RSA key was not accepted"),
+        }
+    }
+}
+
+impl std::error::Error for TargetFailure {}

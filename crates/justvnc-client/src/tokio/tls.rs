@@ -2,18 +2,10 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use aws_lc_rs::digest;
-use rustls::client::Resumption;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use justvnc_tls::{Certificate, ServerName, StartTlsError, TlsStream, start_tls};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 
 use super::{ConnectError, Connection, READ_BUFFER, finish_handshake, next_event};
 use crate::{ClientConfig, ClientSession, Event, Host, ServerKey};
@@ -93,9 +85,9 @@ where
     F: FnOnce(UntrustedIdentity) -> Fut,
     Fut: Future<Output = bool>,
 {
-    let server_name = ServerName::try_from(server_name).map(|name| name.to_owned());
+    let server_name = ServerName::new(server_name);
     async move {
-        let server_name = server_name.map_err(|_| ConnectError::InvalidServerName)?;
+        let server_name = server_name.ok_or(ConnectError::InvalidServerName)?;
         let mut stream = stream;
         let host = Host {
             tls: true,
@@ -105,7 +97,22 @@ where
         let mut buf = vec![0; READ_BUFFER];
         let stream = match next_event(&mut stream, &mut session, &mut buf).await? {
             Event::StartTls => {
-                let stream = start_tls(stream, server_name, accept_untrusted).await?;
+                let (stream, certificate) = start_tls(stream, server_name).await?;
+                let Certificate {
+                    der,
+                    sha256,
+                    system_trust,
+                } = certificate;
+                if let Err(reason) = system_trust {
+                    let untrusted = UntrustedCertificate {
+                        der,
+                        sha256,
+                        reason,
+                    };
+                    if !accept_untrusted(UntrustedIdentity::Certificate(untrusted)).await {
+                        return Err(ConnectError::CertificateRefused);
+                    }
+                }
                 session.tls_started();
                 MaybeTls(Transport::Tls(Box::new(stream)))
             }
@@ -129,163 +136,12 @@ where
     }
 }
 
-async fn start_tls<S, F, Fut>(
-    stream: S,
-    server_name: ServerName<'static>,
-    accept_untrusted: F,
-) -> Result<TlsStream<S>, ConnectError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    F: FnOnce(UntrustedIdentity) -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = Arc::new(JudgedLater {
-        provider: provider.clone(),
-        presented: Mutex::new(None),
-    });
-    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs has cipher suites for the default versions")
-        .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_no_client_auth();
-    config.resumption = Resumption::disabled();
-
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(server_name.clone(), stream)
-        .await
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::UnexpectedEof => ConnectError::Closed,
-            _ => ConnectError::Tls(e),
-        })?;
-
-    let presented = verifier
-        .take_presented()
-        .expect("a full TLS handshake shows a certificate");
-    let der = presented.certificate.to_vec();
-    let Err(reason) = check_with_system(presented, server_name, provider).await else {
-        return Ok(stream);
-    };
-    let untrusted = UntrustedCertificate {
-        sha256: digest::digest(&digest::SHA256, &der)
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 gives 32 bytes"),
-        der,
-        reason: escape_controls(&reason),
-    };
-    if accept_untrusted(UntrustedIdentity::Certificate(untrusted)).await {
-        Ok(stream)
-    } else {
-        Err(ConnectError::CertificateRefused)
-    }
-}
-
-async fn check_with_system(
-    presented: Presented,
-    server_name: ServerName<'static>,
-    provider: Arc<CryptoProvider>,
-) -> Result<(), String> {
-    let check = move || {
-        rustls_platform_verifier::Verifier::new(provider)?.verify_server_cert(
-            &presented.certificate,
-            &presented.intermediates,
-            &server_name,
-            &presented.ocsp_response,
-            UnixTime::now(),
-        )
-    };
-    match tokio::task::spawn_blocking(check).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn escape_controls(text: &str) -> String {
-    let mut escaped = String::new();
-    for c in text.chars() {
-        match c {
-            '"' | '\'' => escaped.push(c),
-            _ => escaped.extend(c.escape_debug()),
+impl From<StartTlsError> for ConnectError {
+    fn from(e: StartTlsError) -> Self {
+        match e {
+            StartTlsError::Closed => Self::Closed,
+            StartTlsError::Handshake(e) => Self::Tls(e),
         }
-    }
-    escaped
-}
-
-#[derive(Debug)]
-struct Presented {
-    certificate: CertificateDer<'static>,
-    intermediates: Vec<CertificateDer<'static>>,
-    ocsp_response: Vec<u8>,
-}
-
-/// Keeps the certificate to be judged after the TLS handshake, since rustls cannot wait for a
-/// person there. That the server holds the certificate's key is checked in the handshake.
-#[derive(Debug)]
-struct JudgedLater {
-    provider: Arc<CryptoProvider>,
-    presented: Mutex<Option<Presented>>,
-}
-
-impl JudgedLater {
-    fn take_presented(&self) -> Option<Presented> {
-        self.presented
-            .lock()
-            .expect("nothing panics while it is held")
-            .take()
-    }
-}
-
-impl ServerCertVerifier for JudgedLater {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        ocsp_response: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let presented = Presented {
-            certificate: end_entity.clone().into_owned(),
-            intermediates: intermediates
-                .iter()
-                .map(|c| c.clone().into_owned())
-                .collect(),
-            ocsp_response: ocsp_response.to_vec(),
-        };
-        *self
-            .presented
-            .lock()
-            .expect("nothing panics while it is held") = Some(presented);
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls12_signature(message, cert, dss, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls13_signature(message, cert, dss, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 

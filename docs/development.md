@@ -43,12 +43,13 @@ JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" JUSTVNC_TIGERVNC_RSA_EXEC="podman e
 podman rm -f jv-tiger jv-tiger-auth jv-tiger-tls jv-tiger-rsa
 ```
 
-The Proxy's interop tests take the same variables and containers:
+The Proxy's interop tests take the same variables and containers, all but `JUSTVNC_TIGERVNC_RSA_EXEC`:
 
 ```sh
 JUSTVNC_TIGERVNC_ADDR=127.0.0.1:15900 JUSTVNC_TIGERVNC_AUTH_ADDR=127.0.0.1:15901 \
+JUSTVNC_TIGERVNC_TLS_ADDR=127.0.0.1:15902 JUSTVNC_TIGERVNC_RSA_ADDR=127.0.0.1:15903 \
 JUSTVNC_TIGERVNC_EXEC="podman exec jv-tiger" \
-  cargo test -p justvnc-proxy --features tokio --test interop -- --ignored --test-threads=1
+  cargo test -p justvnc-proxy --features tls,rsa-aes --test interop -- --ignored --test-threads=1
 ```
 
 The tests share one X server (its clipboard, pointer and size), so they run one at a time. `JUSTVNC_TIGERVNC_EXEC` is how a test runs X tools (`xsel`, `xev`, `xkbbell`, `xlogo`, `xdotool`) inside the container, and `JUSTVNC_TIGERVNC_RSA_EXEC` the same for the one with an RSA key.
@@ -89,7 +90,7 @@ python3 fuzz/seed_corpus.py
 cd fuzz && cargo +nightly fuzz run server_messages corpus/server_messages -- -max_total_time=60 -timeout=10
 ```
 
-The targets are `server_messages` and `client_messages` (framing in each direction), `client_handshake`, `client_session` (the whole client, decoding included), `server_session`, `proxy_session` (both legs, interleaved) and `record_replay` (a Recording read and replayed). On Windows, run them in a Linux container; see `docs/map/fuzzing.md`. A crash is fixed and its input kept as an ordinary test in the crate it was found in.
+The targets are `server_messages` and `client_messages` (framing in each direction), `client_handshake`, `client_session` (the whole client, decoding included), `server_session`, `proxy_session` (both legs, interleaved) and `record_replay` (a Recording read and replayed). On Windows, run them in a Linux container or WSL; see `docs/map/fuzzing.md`. A crash is fixed and its input kept as an ordinary test in the crate it was found in.
 
 `crates/justvnc-proto/tests/raised_limits.rs` only fails on a 32-bit target. CI runs it on i686: `cargo test -p justvnc-proto --target i686-unknown-linux-gnu`.
 
@@ -112,10 +113,14 @@ It serves a 640x480 gradient with a white square moving by CopyRect and prints t
 ## Example Proxy
 
 ```sh
-JUSTVNC_TOKEN=token123 cargo run -p justvnc-proxy --features tokio --example proxy -- 127.0.0.1:15952 127.0.0.1:15900
+JUSTVNC_TOKEN=token123 cargo run -p justvnc-proxy --features tls,rsa-aes --example proxy -- 127.0.0.1:15952 127.0.0.1:15900
 ```
 
-Viewers connect to 127.0.0.1:15952; with `JUSTVNC_TOKEN` set they authenticate with it. `JUSTVNC_TARGET_PASSWORD` is the Target's own password. `JUSTVNC_BLOCK_CLIPBOARD=1` drops clipboard text both ways; each session's lifecycle events are printed.
+Viewers connect to 127.0.0.1:15952; with `JUSTVNC_TOKEN` set they authenticate with it. `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and `JUSTVNC_TARGET_USERNAME` the user name for a Target that asks for both.
+
+Where the Target has a certificate or an RSA key, the example prints its SHA-256 fingerprint. It goes on where the fingerprint equals `JUSTVNC_TARGET_SHA256` (hex), or, with that unset, where the operating system trusts the certificate. `JUSTVNC_TARGET_REQUIRE_ENCRYPTION=1` refuses a Target whose leg would not be encrypted. Built with `--features tokio` alone, the example has no encrypted login. A dev build decrypts RSA-AES slowly (`docs/map/relaying-through-a-proxy.md`): add `--release` for a large screen.
+
+`JUSTVNC_BLOCK_CLIPBOARD=1` drops clipboard text both ways; each session's lifecycle events are printed.
 
 ## Recordings
 
