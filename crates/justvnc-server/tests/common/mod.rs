@@ -134,6 +134,8 @@ impl<F: Framebuffer> Pair<F> {
                     client::rsa_aes::client_key(),
                     &mut client::rsa_aes::FixedRng::starting_with(b"client"),
                 ),
+                #[cfg(not(feature = "rsa-aes"))]
+                ClientEvent::ServerKey(_) => self.client.accept_server_key(),
                 _ => {}
             }
             self.client_events.push(event);

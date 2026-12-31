@@ -77,29 +77,32 @@ pub enum SetContinuousUpdatesError {
 /// Runs the client handshake over `stream`. It cannot do TLS and cannot ask about a server's key, so
 /// it never chooses RSA-AES: it logs in unencrypted, and fails where [`ClientConfig::encryption`] is
 /// [`Encryption::Require`](crate::Encryption::Require).
-pub async fn connect<S>(stream: S, config: ClientConfig) -> Result<Connection<S>, ConnectError>
+pub async fn connect<S>(mut stream: S, config: ClientConfig) -> Result<Connection<S>, ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    finish_handshake(stream, ClientSession::new(config), vec![0; READ_BUFFER]).await
+    let mut session = ClientSession::new(config);
+    let mut buf = vec![0; READ_BUFFER];
+    let desktop = finish_handshake(&mut stream, &mut session, &mut buf).await?;
+    Ok(Connection {
+        stream,
+        session,
+        desktop,
+        buf,
+    })
 }
 
 async fn finish_handshake<S>(
-    mut stream: S,
-    mut session: ClientSession,
-    mut buf: Vec<u8>,
-) -> Result<Connection<S>, ConnectError>
+    stream: &mut S,
+    session: &mut ClientSession,
+    buf: &mut [u8],
+) -> Result<ServerInit, ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        if let Event::Connected(desktop) = next_event(&mut stream, &mut session, &mut buf).await? {
-            return Ok(Connection {
-                stream,
-                session,
-                desktop,
-                buf,
-            });
+        if let Event::Connected(desktop) = next_event(stream, session, buf).await? {
+            return Ok(desktop);
         }
     }
 }
@@ -243,7 +246,8 @@ impl<S> Connection<S> {
             .expect("a Connection exists only after the handshake")
     }
 
-    /// The stream and the session, to keep driving the connection.
+    /// The stream and the session, to keep driving the connection. A stream in TLS is ended with
+    /// `MaybeTls::close`.
     pub fn into_parts(self) -> (S, ClientSession) {
         (self.stream, self.session)
     }

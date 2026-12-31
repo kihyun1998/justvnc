@@ -57,8 +57,16 @@ pub enum UntrustedIdentity {
 /// Its other security types can then only be tried over a new connection, with
 /// [`connect`](super::connect), or `connect_rsa_aes` for RSA-AES.
 ///
+/// A login that fails inside TLS ends it with TLS's close_notify, which is waited for up to 5 seconds
+/// where the server does not read. To end the session that way too, call [`Connection::close`].
+/// Dropping the connection, or this future, leaves it out.
+///
 /// It runs on a Tokio runtime, whose blocking threads do the operating system's check and make the
 /// client's own RSA key.
+///
+/// # Panics
+///
+/// Where TLS is to start and the runtime has no timer (`enable_time`).
 pub fn connect_tls<S, F, Fut>(
     stream: S,
     server_name: &str,
@@ -80,9 +88,10 @@ where
         };
         let mut session = ClientSession::with_host(config, host);
         let mut buf = vec![0; READ_BUFFER];
-        let stream = match next_event(&mut stream, &mut session, &mut buf).await? {
+        let mut stream = match next_event(&mut stream, &mut session, &mut buf).await? {
             Event::StartTls => {
                 let (stream, certificate) = start_tls(stream, server_name).await?;
+                let stream = MaybeTls::tls(stream);
                 let Certificate {
                     der,
                     sha256,
@@ -95,11 +104,12 @@ where
                         reason,
                     };
                     if !accept_untrusted(UntrustedIdentity::Certificate(untrusted)).await {
+                        stream.close().await;
                         return Err(ConnectError::CertificateRefused);
                     }
                 }
                 session.tls_started();
-                MaybeTls::tls(stream)
+                stream
             }
             #[cfg(feature = "rsa-aes")]
             Event::ServerKey(key) => {
@@ -117,7 +127,30 @@ where
             }
             event => unreachable!("{event:?} before the handshake ended"),
         };
-        finish_handshake(stream, session, buf).await
+        match finish_handshake(&mut stream, &mut session, &mut buf).await {
+            Ok(desktop) => Ok(Connection {
+                stream,
+                session,
+                desktop,
+                buf,
+            }),
+            Err(e) => {
+                stream.close().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<S> Connection<MaybeTls<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Ends the session, with TLS's close_notify where it is in TLS
+    /// ([`MaybeTls::close`]). A server whose connection is only dropped cannot tell the end from a
+    /// connection that was cut off. Bytes that a cancelled call left unwritten are not sent.
+    pub async fn close(self) {
+        self.stream.close().await;
     }
 }
 

@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use justvnc_client::tokio::{
-    RequestDesktopSizeError, SendCutTextError, UntrustedIdentity, connect_tls,
+    Connection, RequestDesktopSizeError, SendCutTextError, UntrustedIdentity, connect_tls,
 };
 use justvnc_client::{
     ClientConfig, Cursor, DesktopSizeAnswer, Event, Framebuffer, Password, PixelFormat, Rect,
 };
 use minifb::{InputCallback, Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 /// What the window asks the connection to send.
@@ -54,6 +55,8 @@ enum ServerCursor {
 }
 
 const RESIZE_DELAY: Duration = Duration::from_millis(500);
+/// How long the program goes on after its window is closed, for the connection to be closed too.
+const CLOSE_WAIT: Duration = Duration::from_secs(6);
 
 /// 32 bits per pixel, little-endian, red in bits 16-23: each pixel read as a little-endian u32
 /// is 0x00RRGGBB, the layout minifb draws.
@@ -82,7 +85,9 @@ fn main() {
     let (update_tx, update_rx) = std_mpsc::channel();
     let newest_frame = NewestFrame::default();
     let frame_slot = newest_frame.clone();
+    let (ended_tx, ended_rx) = std_mpsc::channel::<()>();
     std::thread::spawn(move || {
+        let _ended = ended_tx;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -101,6 +106,7 @@ fn main() {
         let _ = update_tx.send(Update::Closed(reason));
     });
     run_window(command_tx, update_rx, newest_frame);
+    let _ = ended_rx.recv_timeout(CLOSE_WAIT);
 }
 
 /// Shows a certificate that is not trusted, or a server's key, on the terminal, and asks.
@@ -150,7 +156,7 @@ async fn run_connection(
     addr: String,
     username: Option<String>,
     password: Option<Password>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    commands: mpsc::UnboundedReceiver<Command>,
     updates: std_mpsc::Sender<Update>,
     newest_frame: NewestFrame,
 ) -> Result<(), String> {
@@ -169,6 +175,20 @@ async fn run_connection(
     let mut connection = connect_tls(stream, host, config, ask_on_the_terminal)
         .await
         .map_err(with_sources)?;
+    let ended = show(&mut connection, commands, updates, newest_frame).await;
+    connection.close().await;
+    ended
+}
+
+async fn show<S>(
+    connection: &mut Connection<S>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    updates: std_mpsc::Sender<Update>,
+    newest_frame: NewestFrame,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let desktop = connection.desktop().clone();
     eprintln!(
         "connected to {:?}, {}x{}, {}",

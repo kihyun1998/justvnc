@@ -16,6 +16,8 @@ mod rsa_aes;
 mod tls;
 
 #[cfg(feature = "tls")]
+use justvnc_tls::MaybeTls;
+#[cfg(feature = "tls")]
 pub use tls::{InvalidCertificate, ServerCertificate, serve_tls};
 
 const READ_BUFFER: usize = 64 * 1024;
@@ -163,12 +165,17 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Target<T> {
 /// Serves one Viewer on `viewer`, with `tap` looking at every relayed message and told every
 /// [`Event`]. `authenticate` decides every login that has credentials: from VNC authentication's
 /// challenge and response, or from a password and perhaps a user name. A Viewer it rejects is told
-/// "Authentication failure". Once the Viewer is through, `connect` connects to the Target and returns
-/// the stream and how to log in to it, or the reason the Viewer is refused. Then messages are relayed
-/// until either side closes.
+/// "Authentication failure", and `authenticate` can wait before it returns `false`, to slow down
+/// somebody who guesses passwords. Once the Viewer is through, `connect` connects to the Target and
+/// returns the stream and how to log in to it, or the reason the Viewer is refused. Then messages
+/// are relayed until either side closes.
 ///
 /// However it ends, the last event `tap` is told is [`Event::Closed`], once. It is not told where
 /// the future is dropped before it ends.
+///
+/// A connection in TLS is ended with TLS's close_notify, which is waited for up to 5 seconds where
+/// the other side does not read. Dropping the future leaves it out, and the other side cannot tell
+/// that from a connection that was cut off.
 ///
 /// With the feature `tls` or `rsa-aes` it runs on a Tokio runtime, whose blocking threads do the
 /// operating system's check of a certificate and make the Proxy's own RSA key. A Viewer's RSA-AES
@@ -178,7 +185,8 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Target<T> {
 ///
 /// If `config.security` holds a login over TLS
 /// ([`SecurityType::uses_tls`](crate::SecurityType::uses_tls)), which only `serve_tls` (feature
-/// `tls`) can do, and where [`ProxySession::new`] does.
+/// `tls`) can do, and where [`ProxySession::new`] does. Also where a Target is to be logged in to
+/// over TLS and the runtime has no timer (`enable_time`).
 pub async fn serve<V, T, P, A, AF, C, CF>(
     mut viewer: V,
     config: ProxyConfig,
@@ -200,15 +208,23 @@ where
         "a login over TLS needs a certificate: use serve_tls"
     );
     let mut session = ProxySession::new(config).with_tap(tap);
+    #[cfg(feature = "tls")]
+    let mut target_in_tls = None;
     let served = async {
         match log_viewer_in(&mut viewer, &mut session, &mut authenticate).await? {
+            #[cfg(not(feature = "tls"))]
             Reached::TargetNeeded => relay(viewer, &mut session, connect).await,
+            #[cfg(feature = "tls")]
+            Reached::TargetNeeded => relay(viewer, &mut session, connect, &mut target_in_tls).await,
             #[cfg(feature = "tls")]
             Reached::StartTls => unreachable!("no login over TLS is offered"),
         }
     }
     .await;
-    finish(session, served)
+    let ended = finish(session, served);
+    #[cfg(feature = "tls")]
+    tls::close(target_in_tls).await;
+    ended
 }
 
 fn finish<P: Tap>(
@@ -297,6 +313,7 @@ async fn relay<V, T, P, C, CF>(
     mut viewer: V,
     session: &mut ProxySession<P>,
     connect: C,
+    #[cfg(feature = "tls")] target_in_tls: &mut Option<MaybeTls<T>>,
 ) -> Result<Ended, Stopped>
 where
     V: AsyncRead + AsyncWrite + Unpin,
@@ -335,7 +352,11 @@ where
     match relay.run(&mut stream).await? {
         Stop::Ended(ended) => Ok(ended),
         #[cfg(feature = "tls")]
-        Stop::StartTls => relay.run_in_tls(stream, &target.server_name).await,
+        Stop::StartTls => {
+            relay
+                .run_in_tls(stream, &target.server_name, target_in_tls)
+                .await
+        }
     }
 }
 

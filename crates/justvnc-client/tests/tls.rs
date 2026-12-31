@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::in_time;
-use common::tls::{Identity, serve_tls, serve_tls_version, up_to_tls};
+use common::tls::{
+    Identity, StreamThatFills, everything_up_to_goodbye, serve_tls, serve_tls_version, up_to_tls,
+};
 use justvnc_client::tokio::{ConnectError, UntrustedIdentity, connect, connect_tls};
 use justvnc_client::{ClientConfig, Encryption, Error, HandshakeError, Rect};
 use rustls::version::{TLS12, TLS13};
@@ -39,6 +41,99 @@ fn with_user() -> ClientConfig {
 
 async fn never_asked(identity: UntrustedIdentity) -> bool {
     panic!("asked about {identity:?}");
+}
+
+#[tokio::test]
+async fn a_login_that_fails_inside_tls_ends_with_goodbye() {
+    let (client, server) = duplex(4096);
+    let server = async {
+        let mut tls = serve_tls(server, Identity::self_signed()).await.unwrap();
+        // VNC authentication's challenge and its answer, a SecurityResult of 1 and an empty reason.
+        tls.write_all(&[0; 16]).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.read_exact(&mut [0; 16]).await.unwrap();
+        tls.write_all(&[0, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
+        tls.flush().await.unwrap();
+        everything_up_to_goodbye(&mut tls).await
+    };
+
+    let accept = |_| async { true };
+    let (result, sent) = in_time(async {
+        tokio::join!(
+            connect_tls(client, "localhost", with_password(), accept),
+            server
+        )
+    })
+    .await;
+
+    assert!(
+        matches!(result, Err(ConnectError::Protocol(_))),
+        "{result:?}"
+    );
+    assert_eq!(sent, []);
+}
+
+#[tokio::test]
+async fn a_connection_the_caller_closes_ends_with_goodbye() {
+    let (client, server) = duplex(4096);
+    let server = async {
+        let mut tls = serve_tls(server, Identity::self_signed()).await.unwrap();
+        tls.write_all(IN_TLS).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.read_exact(&mut vec![0; ANSWER.len()]).await.unwrap();
+        everything_up_to_goodbye(&mut tls).await
+    };
+    let client = async {
+        let accept = |_| async { true };
+        let mut connection = connect_tls(client, "localhost", with_password(), accept)
+            .await
+            .unwrap();
+        connection.key_event(true, 0x61).await.unwrap();
+        connection.close().await;
+    };
+
+    let ((), sent) = in_time(async { tokio::join!(client, server) }).await;
+
+    // KeyEvent (RFC 6143 7.5.4), after SetEncodings.
+    assert!(sent.ends_with(&[4, 1, 0, 0, 0, 0, 0, 0x61]), "{sent:?}");
+}
+
+#[test]
+#[should_panic(expected = "timers are disabled")]
+fn tls_does_not_start_on_a_runtime_without_a_timer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (client, server) = duplex(4096);
+    let _ = runtime.block_on(async {
+        tokio::join!(
+            connect_tls(client, "localhost", with_user(), never_asked),
+            serve_tls(server, Identity::self_signed())
+        )
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stops_reading_does_not_hold_the_end_up() {
+    let (client, server) = duplex(4096);
+    let (client, full) = StreamThatFills::new(client);
+    let refuse = |_| async move {
+        full.store(true, Ordering::Relaxed);
+        false
+    };
+
+    let (result, _server) = in_time(async {
+        tokio::join!(
+            connect_tls(client, "localhost", with_user(), refuse),
+            serve_tls(server, Identity::self_signed())
+        )
+    })
+    .await;
+
+    assert!(
+        matches!(result, Err(ConnectError::CertificateRefused)),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -104,10 +199,7 @@ async fn a_refused_certificate_ends_the_connection_without_a_credential() {
         let server = async {
             let identity = Identity::self_signed();
             let mut tls = serve_tls_version(server, identity, version).await.unwrap();
-            let mut sent = Vec::new();
-            // The client may close without TLS's own goodbye, which is an error to read.
-            let _ = tls.read_to_end(&mut sent).await;
-            sent
+            everything_up_to_goodbye(&mut tls).await
         };
 
         let refuse = |_| async { false };

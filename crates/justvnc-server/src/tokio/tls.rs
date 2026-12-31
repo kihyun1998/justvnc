@@ -13,9 +13,14 @@ use crate::{Credentials, Framebuffer, ServerConfig};
 /// Make the certificate once and give each connection a clone. To replace it, make a new one and give
 /// that to the connections that follow: those already made go on with theirs.
 ///
+/// A login that fails inside TLS ends it with TLS's close_notify, which is waited for up to 5 seconds
+/// where the Viewer does not read. To end the session that way too, call [`Connection::close`].
+/// Dropping the connection, or this future, leaves it out.
+///
 /// # Panics
 ///
-/// Where [`ServerSession::new`](crate::ServerSession::new) does.
+/// Where [`ServerSession::new`](crate::ServerSession::new) does, and where TLS is to start and the
+/// runtime is not Tokio's or has no timer (`enable_time`).
 pub async fn accept_tls<S, F, A, AF>(
     stream: S,
     certificate: ServerCertificate,
@@ -43,11 +48,28 @@ where
             _ => ServeError::Tls(e),
         })?;
     let (mut link, ()) = link.with_stream(MaybeTls::tls(stream));
-    link.session
-        .tls_started(framebuffer)
-        .map_err(ServeError::Protocol)?;
-    match link.log_in(framebuffer, &mut authenticate).await? {
-        Reached::Connected { shared } => Ok(Connection { link, shared }),
-        Reached::StartTls => unreachable!("the login asks for TLS once"),
+    let reached = match link.session.tls_started(framebuffer) {
+        Ok(()) => link.log_in(framebuffer, &mut authenticate).await,
+        Err(e) => Err(ServeError::Protocol(e)),
+    };
+    match reached {
+        Ok(Reached::Connected { shared }) => Ok(Connection { link, shared }),
+        Ok(Reached::StartTls) => unreachable!("the login asks for TLS once"),
+        Err(e) => {
+            link.stream.close().await;
+            Err(e)
+        }
+    }
+}
+
+impl<S> Connection<MaybeTls<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Ends the session, with TLS's close_notify where it is in TLS
+    /// ([`MaybeTls::close`]). A Viewer whose connection is only dropped cannot tell the end from a
+    /// connection that was cut off. Bytes that a cancelled call left unwritten are not sent.
+    pub async fn close(self) {
+        self.link.stream.close().await;
     }
 }

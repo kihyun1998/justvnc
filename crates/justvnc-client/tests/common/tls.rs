@@ -1,6 +1,10 @@
 //! A TLS server for the driver's tests. Its keys are made when a test runs.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use justvnc_tls::ServerCertificate;
 use rcgen::{Certificate, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
@@ -10,9 +14,59 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::version::TLS13;
 use rustls::{ServerConfig, SupportedProtocolVersion};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+
+/// A stream that takes no more bytes once the flag that comes with it is set, as where the other end
+/// has stopped reading.
+#[derive(Debug)]
+pub struct StreamThatFills {
+    stream: DuplexStream,
+    full: Arc<AtomicBool>,
+}
+
+impl StreamThatFills {
+    pub fn new(stream: DuplexStream) -> (Self, Arc<AtomicBool>) {
+        let full = Arc::new(AtomicBool::new(false));
+        let stream = Self {
+            stream,
+            full: full.clone(),
+        };
+        (stream, full)
+    }
+}
+
+impl AsyncRead for StreamThatFills {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StreamThatFills {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.full.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 /// A certificate chain and the key the server signs with.
 #[derive(Debug)]
@@ -104,6 +158,15 @@ pub async fn up_to_tls(server: &mut DuplexStream) {
     server.write_all(UP_TO_TLS).await.unwrap();
     // The version, security type 19 and VeNCrypt's version 0.2, and then the subtype.
     server.read_exact(&mut [0; 12 + 1 + 2 + 4]).await.unwrap();
+}
+
+/// What the other side sent inside TLS, which it has to end with TLS's close_notify.
+pub async fn everything_up_to_goodbye(tls: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    let mut sent = Vec::new();
+    tls.read_to_end(&mut sent)
+        .await
+        .expect("TLS ends with close_notify");
+    sent
 }
 
 /// Plays TigerVNC up to and through the TLS handshake.

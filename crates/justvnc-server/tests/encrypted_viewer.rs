@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::future::{Ready, ready};
 
 use common::XRGB;
-use common::client::in_time;
+use common::client::{in_time, knowing};
 use justvnc_client::tokio::ConnectError;
 use justvnc_client::{ClientConfig, Event as ClientEvent};
 use justvnc_server::tokio::{Connection, ServeError};
@@ -61,14 +61,6 @@ fn offering(security: Vec<SecurityType>) -> ServerConfig {
             asks_username: true,
         }),
         ..ServerConfig::default()
-    }
-}
-
-fn knowing(password: &str) -> ClientConfig {
-    ClientConfig {
-        username: Some("alice".into()),
-        password: Some(Password::new(password)),
-        ..ClientConfig::default()
     }
 }
 
@@ -128,12 +120,18 @@ async fn assert_works<S, C>(
 
 #[cfg(feature = "tls")]
 mod tls {
-    use common::client::tls::{self_signed, server_certificate, viewer_up_to_tls};
+    use std::sync::atomic::Ordering;
+
+    use common::client::tls::{
+        StreamThatFills, everything_up_to_goodbye, self_signed, server_certificate,
+        viewer_up_to_tls,
+    };
     use justvnc_client::tokio::{MaybeTls as ClientStream, UntrustedIdentity, connect_tls};
     use justvnc_server::ProtocolVersion;
     use justvnc_server::tokio::{InvalidCertificate, MaybeTls, ServerCertificate, accept_tls};
     use justvnc_tls::{ServerName, start_tls};
     use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio_rustls::client::TlsStream;
 
     use super::*;
 
@@ -391,17 +389,128 @@ mod tls {
             let playing = async {
                 viewer_up_to_tls(&mut viewer, subtype, &[1]).await;
                 let name = ServerName::new("localhost").unwrap();
-                start_tls(viewer, name).await.map(|_| ()).unwrap();
+                let (mut viewer, _) = start_tls(viewer, name).await.unwrap();
+                everything_up_to_goodbye(&mut viewer).await
             };
 
-            let (served, ()) = in_time(async { tokio::join!(accepting, playing) }).await;
+            let (served, sent) = in_time(async { tokio::join!(accepting, playing) }).await;
 
             let Err(ServeError::Protocol(error)) = served else {
                 panic!("{served:?}");
             };
             assert_eq!(error, Error::Handshake(HandshakeError::DataBeforeTls));
+            assert_eq!(sent, []);
             assert_eq!(*seen.borrow(), []);
         }
+    }
+
+    /// Serves a Viewer that chose X509Plain on `stream`, whose other end is `viewer`, and is played
+    /// by `play` once it is in TLS.
+    async fn serve_one_in_tls<S, R>(
+        stream: S,
+        mut viewer: DuplexStream,
+        play: impl AsyncFnOnce(TlsStream<DuplexStream>) -> R,
+    ) -> (Result<Connection<MaybeTls<S>>, ServeError>, R)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut pattern = Pattern::default();
+        let seen = RefCell::default();
+        let accepting = accept_tls(
+            stream,
+            server_certificate(),
+            offering(vec![SecurityType::X509Plain]),
+            &mut pattern,
+            deciding(&seen),
+        );
+        let playing = async {
+            viewer_up_to_tls(&mut viewer, 262, &[]).await;
+            let name = ServerName::new("localhost").unwrap();
+            play(start_tls(viewer, name).await.unwrap().0).await
+        };
+        in_time(async { tokio::join!(accepting, playing) }).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_ends_with_goodbye() {
+        let (viewer, stream) = duplex(1 << 16);
+        let (served, sent) = serve_one_in_tls(stream, viewer, async |mut viewer| {
+            // The lengths of a user name and a password, and both.
+            viewer
+                .write_all(b"\0\0\0\x05\0\0\0\x05alicewrong")
+                .await
+                .unwrap();
+            viewer.flush().await.unwrap();
+            everything_up_to_goodbye(&mut viewer).await
+        })
+        .await;
+
+        assert!(matches!(served, Err(ServeError::Protocol(_))), "{served:?}");
+        // A SecurityResult of 1, and the reason.
+        assert_eq!(sent, b"\0\0\0\x01\0\0\0\x16Authentication failure");
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_host_closes_ends_with_goodbye() {
+        let (server, client) = log_in(
+            server_certificate(),
+            offering(vec![SecurityType::X509None]),
+            ClientConfig::default(),
+            &RefCell::default(),
+        )
+        .await;
+        let (mut stream, _) = client.unwrap().into_parts();
+
+        let closing = server.unwrap().close();
+        let ((), sent) =
+            in_time(async { tokio::join!(closing, everything_up_to_goodbye(&mut stream)) }).await;
+
+        assert_eq!(sent, []);
+    }
+
+    #[test]
+    #[should_panic(expected = "timers are disabled")]
+    fn tls_does_not_start_on_a_runtime_without_a_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (viewer, stream) = duplex(1 << 16);
+        let mut pattern = Pattern::default();
+        let config = offering(vec![SecurityType::X509None]);
+        let seen = RefCell::default();
+        let certificate = server_certificate();
+        let accepting = accept_tls(stream, certificate, config, &mut pattern, deciding(&seen));
+        let playing = async {
+            let mut viewer = viewer;
+            viewer_up_to_tls(&mut viewer, 260, &[]).await;
+        };
+        let _ = runtime.block_on(async { tokio::join!(accepting, playing) });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_that_stops_reading_does_not_hold_the_end_up() {
+        let (viewer, stream) = duplex(1 << 16);
+        let (stream, full) = StreamThatFills::new(stream);
+
+        let (served, _viewer) = serve_one_in_tls(stream, viewer, async |mut viewer| {
+            full.store(true, Ordering::Relaxed);
+            // A user name longer than any that is taken.
+            viewer.write_all(&[0xff; 8]).await.unwrap();
+            viewer.flush().await.unwrap();
+            viewer
+        })
+        .await;
+
+        let Err(ServeError::Protocol(error)) = served else {
+            panic!("the login went on");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Handshake(HandshakeError::LimitExceeded { .. })
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

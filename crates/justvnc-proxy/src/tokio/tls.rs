@@ -1,4 +1,4 @@
-use justvnc_tls::{Certificate, ServerName, StartTlsError, accept_tls, start_tls};
+use justvnc_tls::{Certificate, MaybeTls, ServerName, StartTlsError, accept_tls, start_tls};
 pub use justvnc_tls::{InvalidCertificate, ServerCertificate};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -16,7 +16,8 @@ use crate::{Credentials, ProxyConfig, ProxySession, Tap, TargetFailure};
 ///
 /// # Panics
 ///
-/// Where [`ProxySession::new`] does.
+/// Where [`ProxySession::new`] does, and where TLS is to start on either side and the runtime is not
+/// Tokio's or has no timer (`enable_time`).
 pub async fn serve_tls<V, T, P, A, AF, C, CF>(
     mut viewer: V,
     certificate: ServerCertificate,
@@ -35,14 +36,16 @@ where
     CF: Future<Output = Result<Target<T>, String>>,
 {
     let mut session = ProxySession::new(config).with_tap(tap);
+    let mut viewer_in_tls = None;
+    let mut target_in_tls = None;
     let served = async {
         if let Reached::TargetNeeded =
             log_viewer_in(&mut viewer, &mut session, &mut authenticate).await?
         {
-            return relay(viewer, &mut session, connect).await;
+            return relay(viewer, &mut session, connect, &mut target_in_tls).await;
         }
-        let mut viewer = match accept_tls(viewer, &certificate).await {
-            Ok(viewer) => viewer,
+        let viewer = match accept_tls(viewer, &certificate).await {
+            Ok(viewer) => viewer_in_tls.insert(MaybeTls::tls(viewer)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 session.viewer_closed();
                 return Err(Stopped::ViewerClosed);
@@ -50,13 +53,24 @@ where
             Err(e) => return Err(Stopped::ViewerTls(e)),
         };
         session.viewer_tls_started().map_err(Stopped::Protocol)?;
-        match log_viewer_in(&mut viewer, &mut session, &mut authenticate).await? {
-            Reached::TargetNeeded => relay(viewer, &mut session, connect).await,
+        match log_viewer_in(viewer, &mut session, &mut authenticate).await? {
+            Reached::TargetNeeded => relay(viewer, &mut session, connect, &mut target_in_tls).await,
             Reached::StartTls => unreachable!("the login asks for TLS once"),
         }
     }
     .await;
-    finish(session, served)
+    let ended = finish(session, served);
+    tokio::join!(close(viewer_in_tls), close(target_in_tls));
+    ended
+}
+
+pub(super) async fn close<S>(stream: Option<MaybeTls<S>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(stream) = stream {
+        stream.close().await;
+    }
 }
 
 impl<V, P> Relay<'_, V, P>
@@ -68,6 +82,7 @@ where
         &mut self,
         stream: T,
         server_name: &str,
+        in_tls: &mut Option<MaybeTls<T>>,
     ) -> Result<Ended, Stopped>
     where
         T: AsyncRead + AsyncWrite + Unpin,
@@ -78,7 +93,7 @@ where
         let started = self
             .while_the_viewer_waits(start_tls(stream, server_name))
             .await?;
-        let (mut stream, certificate) = match started {
+        let (stream, certificate) = match started {
             Some(Ok(started)) => started,
             Some(Err(StartTlsError::Closed)) => return Ok(self.target_closed().await),
             Some(Err(StartTlsError::Handshake(e))) => {
@@ -86,6 +101,7 @@ where
             }
             None => return Ok(self.viewer_closed()),
         };
+        let stream = in_tls.insert(MaybeTls::tls(stream));
         match self.judge(certificate.into()).await? {
             Some(true) => {
                 self.in_tls = true;
@@ -94,7 +110,7 @@ where
             Some(false) => return Err(self.fail_target(TargetFailure::CertificateRefused).await),
             None => return Ok(self.viewer_closed()),
         }
-        match self.run(&mut stream).await? {
+        match self.run(stream).await? {
             Stop::Ended(ended) => Ok(ended),
             Stop::StartTls => unreachable!("the login asks for TLS once"),
         }

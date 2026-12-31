@@ -64,10 +64,10 @@ fn server(login: SecurityType, asks_username: bool) -> ServerHandshake {
     RNG.set(FixedRng::starting_with(
         &SERVER_RANDOM[..random_len(number)],
     ));
-    let rsa_aes = RsaAes {
+    let rsa_aes = Some(RsaAes {
         key: SERVER_KEY.clone(),
         asks_username,
-    };
+    });
     ServerHandshake::with_rsa_aes(ProtocolVersion::V3_8, vec![login], [0; 16], rsa_aes, random)
 }
 
@@ -516,10 +516,10 @@ fn hands_over_what_arrives_before_server_init() {
 #[test]
 fn a_3_3_client_gets_no_rsa_aes() {
     let answer = |security| {
-        let rsa_aes = RsaAes {
+        let rsa_aes = Some(RsaAes {
             key: SERVER_KEY.clone(),
             asks_username: false,
-        };
+        });
         let mut handshake = ServerHandshake::with_rsa_aes(
             ProtocolVersion::V3_8,
             security,

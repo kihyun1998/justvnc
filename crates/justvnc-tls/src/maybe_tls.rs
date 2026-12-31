@@ -1,9 +1,16 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::TlsStream;
+
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+pub(crate) fn assert_the_runtime_can_time_the_close() {
+    drop(tokio::time::sleep(CLOSE_LIMIT));
+}
 
 /// The stream of a connection whose login may go through TLS: TLS over `S` where it did, and `S`
 /// alone otherwise. RSA-AES encrypts over `S` alone, so a session over either can be encrypted.
@@ -32,6 +39,22 @@ impl<S> MaybeTls<S> {
         match &self.0 {
             Transport::Plain(stream) => stream,
             Transport::Tls(stream) => stream.get_ref().0,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> MaybeTls<S> {
+    /// Ends the connection. TLS is closed with its close_notify, which tells the other side that
+    /// nothing was cut off (RFC 8446 6.1); dropping the stream leaves that out. It is waited for up
+    /// to 5 seconds where the other side does not read, and an error is not reported, since the
+    /// connection is over either way. A stream without TLS is only dropped.
+    ///
+    /// # Panics
+    ///
+    /// In TLS, if it does not run on a Tokio runtime with a timer (`enable_time`).
+    pub async fn close(self) {
+        if let Transport::Tls(mut stream) = self.0 {
+            let _ = tokio::time::timeout(CLOSE_LIMIT, stream.shutdown()).await;
         }
     }
 }

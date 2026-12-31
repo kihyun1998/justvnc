@@ -45,7 +45,7 @@ type Served = JoinHandle<Result<Ended, ProxyError>>;
 /// Serves a Viewer that needs no password in front of `target`.
 fn serve_viewer(
     viewer: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    target: Target<DuplexStream>,
+    target: Target<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
 ) -> (Served, Events) {
     let events = Events::default();
     let tap = events.clone();
@@ -60,14 +60,16 @@ fn serve_viewer(
 }
 
 /// [`serve_viewer`] with a Viewer the test plays, whose stream is returned too.
-fn proxy_to(target: Target<DuplexStream>) -> (DuplexStream, Served, Events) {
+fn proxy_to(
+    target: Target<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+) -> (DuplexStream, Served, Events) {
     let (viewer, proxy) = duplex(4096);
     let (served, events) = serve_viewer(proxy, target);
     (viewer, served, events)
 }
 
 /// A Target with a user, whose credentials the Proxy sends unasked once it is in TLS (X509Plain).
-fn with_user(stream: DuplexStream) -> Target<DuplexStream> {
+fn with_user<S>(stream: S) -> Target<S> {
     Target {
         username: Some("justvnc".into()),
         password: Some("justvnc-secret".into()),
@@ -106,8 +108,7 @@ async fn target_failure(viewer: DuplexStream, served: Served, events: Events) ->
 
 async fn everything_sent(target: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
     let mut sent = Vec::new();
-    // The Proxy may close without TLS's own goodbye, which is an error to read.
-    let _ = target.read_to_end(&mut sent).await;
+    target.read_to_end(&mut sent).await.unwrap();
     sent
 }
 
@@ -123,9 +124,13 @@ mod tls {
     use std::time::Duration;
 
     use rustls::version::{TLS12, TLS13};
+    use tokio::time::Instant;
 
     use super::common::server_init;
-    use super::common::tls::{Identity, serve_tls, serve_tls_version, up_to_tls};
+    use super::common::tls::{
+        Identity, StreamThatFills, everything_up_to_goodbye, serve_tls, serve_tls_version,
+        up_to_tls,
+    };
     use super::*;
 
     const IN_TLS: &[u8] = include_bytes!(
@@ -199,7 +204,7 @@ mod tls {
             let server = async {
                 let identity = Identity::self_signed();
                 let mut tls = serve_tls_version(server, identity, version).await.unwrap();
-                everything_sent(&mut tls).await
+                everything_up_to_goodbye(&mut tls).await
             };
 
             let (failure, sent) =
@@ -294,7 +299,7 @@ mod tls {
                 reason: CloseReason::Failed(Error::TooMuchFromViewer)
             }
         );
-        assert_eq!(in_time(everything_sent(&mut tls)).await, []);
+        assert_eq!(in_time(everything_up_to_goodbye(&mut tls)).await, []);
     }
 
     #[tokio::test]
@@ -318,13 +323,57 @@ mod tls {
 
         assert_eq!(in_time(served).await.unwrap().unwrap(), Ended::ViewerClosed);
         assert!(in_time(dropped).await.is_err());
-        assert_eq!(in_time(everything_sent(&mut tls)).await, []);
+        assert_eq!(in_time(everything_up_to_goodbye(&mut tls)).await, []);
         assert_eq!(
             events.last(),
             Event::Closed {
                 reason: CloseReason::ViewerClosed
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_the_viewer_ends_ends_with_goodbye_to_the_target() {
+        let (target, server) = duplex(4096);
+        let (viewer, served, _) = proxy_to(with_user(target).judged_by(|_| async { true }));
+        let server = async {
+            let mut tls = serve_tls(server, Identity::self_signed()).await.unwrap();
+            tls.write_all(IN_TLS).await.unwrap();
+            tls.flush().await.unwrap();
+            tls.read_exact(&mut [0; LOGIN.len()]).await.unwrap();
+            everything_up_to_goodbye(&mut tls).await
+        };
+        let viewer = async { drop(view(viewer).await.unwrap()) };
+
+        in_time(async { tokio::join!(viewer, server) }).await;
+
+        assert_eq!(in_time(served).await.unwrap().unwrap(), Ended::ViewerClosed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_stops_reading_holds_up_neither_the_end_nor_the_viewer() {
+        let (target, server) = duplex(4096);
+        let (target, full) = StreamThatFills::new(target);
+        let refused_at = Arc::new(Mutex::new(None));
+        let refusing = refused_at.clone();
+        let target = with_user(target).judged_by(move |_| async move {
+            full.store(true, Ordering::Relaxed);
+            *refusing.lock().unwrap() = Some(Instant::now());
+            false
+        });
+        let (mut viewer, served, _) = proxy_to(target);
+        let viewer = async {
+            choose_none(&mut viewer).await;
+            everything_sent(&mut viewer).await;
+            Instant::now()
+        };
+
+        let (left_at, _server) =
+            in_time(async { tokio::join!(viewer, serve_tls(server, Identity::self_signed())) })
+                .await;
+
+        assert_eq!(Some(left_at), *refused_at.lock().unwrap());
+        assert!(in_time(served).await.unwrap().is_err());
     }
 
     #[tokio::test]

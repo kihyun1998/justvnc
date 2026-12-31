@@ -54,7 +54,8 @@ enum Reached {
 /// Runs the server handshake over `stream`, for the logins that need no TLS. `authenticate`
 /// decides every one of them that has credentials: from VNC authentication's challenge and response,
 /// or from a password and perhaps a user name. A Viewer it rejects is told "Authentication failure",
-/// and the error is returned once that has been sent.
+/// and the error is returned once that has been sent. `authenticate` can wait before it returns
+/// `false`, to slow down somebody who guesses passwords.
 ///
 /// An RSA-AES login (feature `rsa-aes`) computes with the host's RSA key on the thread that polls
 /// the future.

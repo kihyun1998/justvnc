@@ -132,17 +132,21 @@ async fn serve(stream: TcpStream, logins: &Logins) -> ServeError {
     if let Some(certificate) = logins.certificate.clone() {
         use justvnc_server::tokio::accept_tls;
         return match accept_tls(stream, certificate, config, &mut pattern, authenticate).await {
-            Ok(connection) => show(connection, pattern).await,
+            Ok(mut connection) => {
+                let ended = show(&mut connection, pattern).await;
+                connection.close().await;
+                ended
+            }
             Err(e) => e,
         };
     }
     match accept(stream, config, &mut pattern, authenticate).await {
-        Ok(connection) => show(connection, pattern).await,
+        Ok(mut connection) => show(&mut connection, pattern).await,
         Err(e) => e,
     }
 }
 
-async fn show<S>(mut connection: Connection<S>, mut pattern: Pattern) -> ServeError
+async fn show<S>(connection: &mut Connection<S>, mut pattern: Pattern) -> ServeError
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

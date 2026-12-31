@@ -8,8 +8,10 @@ use justvnc_proto::client_message;
 use justvnc_proto::vnc_auth;
 use justvnc_server::{
     Credentials, CutText, Error, Event, Framebuffer, HandshakeError, Limits, MessageError,
-    Password, PixelFormat, ProtocolVersion, Rect, SecurityType, ServerConfig, ServerSession,
+    Password, PixelFormat, ProtocolVersion, Rect, RsaAes, RsaKey, SecurityType, ServerConfig,
+    ServerSession,
 };
+use rsa::pkcs8::EncodePrivateKey;
 
 const XRGB: PixelFormat = PixelFormat {
     bits_per_pixel: 32,
@@ -274,10 +276,32 @@ fn offering_rsa_aes_without_a_key_is_a_mistake_of_the_host() {
     });
 }
 
+#[test]
+fn a_key_logs_a_viewer_in_whichever_crate_turned_rsa_aes_on() {
+    let mut random = rsa::rand_core::UnwrapErr(getrandom::SysRng);
+    let key = rsa::PrivateKey::new(&mut random, 1024).unwrap();
+    let config = ServerConfig {
+        security: vec![SecurityType::RsaAes256],
+        rsa_aes: Some(RsaAes {
+            key: RsaKey::from_der(key.to_pkcs8_der().unwrap().as_bytes()).unwrap(),
+            asks_username: false,
+        }),
+        ..ServerConfig::default()
+    };
+    let client = ClientConfig {
+        password: Some(Password::new("secret")),
+        ..ClientConfig::default()
+    };
+    let mut pair = Pair::new(config, client);
+    pair.password = Some(b"secret");
+    pair.pump();
+
+    assert!(pair.server.is_encrypted());
+    assert_shows_the_pattern(&mut pair, "RsaAes256");
+}
+
 #[cfg(feature = "rsa-aes")]
 mod rsa_aes {
-    use justvnc_server::RsaAes;
-
     use super::common::client::rsa_aes::host_key;
     use super::*;
 

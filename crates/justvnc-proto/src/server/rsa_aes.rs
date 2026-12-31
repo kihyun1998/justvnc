@@ -13,8 +13,7 @@ use crate::rsa_aes::{
     self, ASKS_PASSWORD, ASKS_USERNAME_AND_PASSWORD, KINDS_BY_PREFERENCE, Kind, Strength,
     UnusableKey, key_message,
 };
-use crate::vnc_auth::CHALLENGE_LEN;
-use crate::{HandshakeError, Password, ProtocolVersion, RsaAes, RsaKey};
+use crate::{HandshakeError, Password, RsaAes, RsaKey};
 
 const LARGEST_CREDENTIALS: u16 = 1 + 255 + 1 + 255;
 
@@ -45,28 +44,6 @@ struct KeysExchanged {
 }
 
 impl ServerHandshake {
-    /// As [`ServerHandshake::new`], for a `security` that may hold RSA-AES logins. `random`
-    /// overwrites the bytes it is given with random ones. The keys of the session come from it, so
-    /// it has to be fit for cryptography.
-    ///
-    /// # Panics
-    ///
-    /// If `security` is empty or holds more than 255 types.
-    pub fn with_rsa_aes(
-        version: ProtocolVersion,
-        security: Vec<SecurityType>,
-        challenge: [u8; CHALLENGE_LEN],
-        rsa_aes: RsaAes,
-        random: fn(&mut [u8]),
-    ) -> Self {
-        let mut handshake = Self::start(version, security, challenge);
-        handshake.rsa_aes = Some(Host {
-            rsa_aes,
-            random: Random(random),
-        });
-        handshake
-    }
-
     pub(super) fn start_rsa_aes(&mut self, chosen: SecurityType) {
         let Some(host) = &self.rsa_aes else {
             return;
@@ -156,6 +133,13 @@ impl ServerHandshake {
 }
 
 impl Host {
+    pub(super) fn new(rsa_aes: RsaAes, random: fn(&mut [u8])) -> Self {
+        Self {
+            rsa_aes,
+            random: Random(random),
+        }
+    }
+
     fn answer_key(
         &mut self,
         strength: Strength,

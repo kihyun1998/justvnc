@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::maybe_tls::assert_the_runtime_can_time_the_close;
+
 /// The certificate a host shows its Viewers over TLS, with its private key. Clones share the one
 /// certificate and key. Its `Debug` output shows neither.
 #[derive(Clone)]
@@ -66,10 +68,16 @@ impl ServerCertificate {
 
 /// Does the TLS handshake over `stream` as the server, showing `certificate`. A client that closes
 /// the connection during it gives [`io::ErrorKind::UnexpectedEof`].
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, and if the runtime has no timer (`enable_time`), which
+/// [`MaybeTls::close`](crate::MaybeTls::close) needs.
 pub async fn accept_tls<S>(stream: S, certificate: &ServerCertificate) -> io::Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    assert_the_runtime_can_time_the_close();
     TlsAcceptor::from(certificate.0.clone())
         .accept(stream)
         .await

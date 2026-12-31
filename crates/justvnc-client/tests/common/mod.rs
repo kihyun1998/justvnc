@@ -58,6 +58,11 @@ pub fn config(username: Option<&str>, password: Option<&str>) -> ClientConfig {
     }
 }
 
+/// A client that logs in as "alice" with `password`.
+pub fn knowing(password: &str) -> ClientConfig {
+    config(Some("alice"), Some(password))
+}
+
 pub fn requiring_encryption(config: ClientConfig) -> ClientConfig {
     ClientConfig {
         encryption: Encryption::Require,

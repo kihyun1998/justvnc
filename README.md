@@ -102,11 +102,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let connection = connect_tls(stream, "vnc.example", config, accept).await?;
     assert!(connection.is_encrypted());
+    connection.close().await;
     Ok(())
 }
 ```
 
 Your function does not see every certificate. One that the operating system trusts for the server's name is accepted without it, so a stored fingerprint is not compared there. One of X.509 version 1 ends the connection with an error, because the TLS library takes only version 3.
+
+End the session with `close`: in TLS that tells the server that nothing was cut off, which dropping the connection does not. It waits at most 5 seconds for a server that does not read. TLS needs a Tokio runtime with its timer on (`enable_time`), and panics on one without.
 
 No credential is sent before the certificate or the key is accepted. By default (`Encryption::Prefer`) a server that offers no encrypted login this crate can do is still logged in to, unencrypted, and `is_encrypted` says so. TigerVNC's default settings are such a server: its encryption is anonymous, which this crate does not support. `Encryption::Require` makes that an error instead.
 
@@ -226,9 +229,13 @@ async fn serve(
     };
     let mut connection = accept_tls(stream, certificate, config, screen, authenticate).await?;
     assert!(connection.is_encrypted());
-    loop {
-        connection.serve(screen).await?;
-    }
+    let ended = loop {
+        if let Err(e) = connection.serve(screen).await {
+            break e;
+        }
+    };
+    connection.close().await;
+    Err(ended)
 }
 ```
 
@@ -242,7 +249,8 @@ async fn serve(
 
 - The Viewer chooses from the list, so it may take an unencrypted login wherever the list holds one. A list that holds only logins that encrypt the session demands encryption. A Viewer that has none of them, one that speaks RFB 3.3 among them, is then turned away before it is asked for a credential.
 - After RA2ne and RA2ne_256 the session is not encrypted: what is typed and what is on the screen can be read on the network. `Connection::is_encrypted` is `false` after them.
-- One function decides every login that has credentials. `Credentials::matches_password` checks the password in whichever form it came, but not the user name.
+- One function decides every login that has credentials. `Credentials::matches_password` checks the password in whichever form it came, but not the user name. The function can wait before it returns `false`, to slow down somebody who guesses passwords.
+- End a session of `accept_tls` with `Connection::close`, for the reason given under the client role's encryption. A login that fails is ended that way for you.
 - A clone of a `ServerCertificate` or an `RsaKey` shares the one certificate or key. To replace a certificate, make a new one and give it to the connections that follow; those already made go on with theirs. Making and renewing certificates is up to you.
 - Nothing vouches for an RSA key: a Viewer shows its fingerprint, `ServerKey::fingerprint`, to its user, who has to know the right one from you. Keep the key, since a new one looks to the user like somebody else's server.
 - Without `tls`, `accept` serves the RSA-AES logins. Give it no login over TLS: it panics.
@@ -350,7 +358,7 @@ async fn connect() -> Result<Target<TcpStream>, String> {
 
 ### Encryption to the Viewer
 
-`ProxyConfig::security` is the same list as the server role's, with the same `rsa_aes` beside it, and what is said there holds here too. `serve_tls` takes a `ServerCertificate` after the Viewer's stream, and otherwise what `serve` takes. The two connections are encrypted independently of each other: `Event::ViewerAuthenticated` tells the Tap whether the Viewer's is, and `Event::TargetConnected` whether the Target's is. The Tap sees every message in the clear.
+`ProxyConfig::security` is the same list as the server role's, with the same `rsa_aes` beside it, and what is said there holds here too. `serve_tls` takes a `ServerCertificate` after the Viewer's stream, and otherwise what `serve` takes. Both functions close TLS themselves when the session ends. The two connections are encrypted independently of each other: `Event::ViewerAuthenticated` tells the Tap whether the Viewer's is, and `Event::TargetConnected` whether the Target's is. The Tap sees every message in the clear.
 
 ## Development
 

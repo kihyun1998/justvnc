@@ -4,13 +4,15 @@
 #[path = "../../justvnc-client/tests/common/mod.rs"]
 mod common;
 
+use common::knowing;
 use justvnc_client::{ClientConfig, ClientSession, Event as ClientEvent, Host};
 use justvnc_proto::client_message::ClientMessage;
 use justvnc_proxy::{
     CloseReason, Credentials, Error, Event, HandshakeError, Password, PixelFormat, ProtocolVersion,
-    ProxyConfig, ProxySession, SecurityType, Tap, TargetLogin, Verdict,
+    ProxyConfig, ProxySession, RsaAes, RsaKey, SecurityType, Tap, TargetLogin, Verdict,
 };
 use justvnc_server::{Framebuffer, Rect, ServerConfig, ServerSession};
+use rsa::pkcs8::EncodePrivateKey;
 
 const XRGB: PixelFormat = PixelFormat {
     bits_per_pixel: 32,
@@ -65,19 +67,11 @@ fn offering(security: Vec<SecurityType>) -> ProxyConfig {
     ProxyConfig {
         security,
         #[cfg(feature = "rsa-aes")]
-        rsa_aes: Some(justvnc_proxy::RsaAes {
+        rsa_aes: Some(RsaAes {
             key: common::rsa_aes::host_key(),
             asks_username: true,
         }),
         ..ProxyConfig::default()
-    }
-}
-
-fn knowing(password: &str) -> ClientConfig {
-    ClientConfig {
-        username: Some("alice".into()),
-        password: Some(Password::new(password)),
-        ..ClientConfig::default()
     }
 }
 
@@ -205,6 +199,8 @@ impl Chain {
                     common::rsa_aes::client_key(),
                     &mut common::rsa_aes::FixedRng::starting_with(b"viewer"),
                 ),
+                #[cfg(not(feature = "rsa-aes"))]
+                ClientEvent::ServerKey(_) => self.viewer.accept_server_key(),
                 _ => {}
             }
             self.viewer_events.push(event);
@@ -295,6 +291,25 @@ fn a_viewer_reaches_the_target_with_every_encrypted_login() {
             }
         }
     }
+}
+
+#[test]
+fn a_key_logs_a_viewer_in_whichever_crate_turned_rsa_aes_on() {
+    let mut random = rsa::rand_core::UnwrapErr(getrandom::SysRng);
+    let key = rsa::PrivateKey::new(&mut random, 1024).unwrap();
+    let proxy = ProxyConfig {
+        security: vec![SecurityType::RsaAes256],
+        rsa_aes: Some(RsaAes {
+            key: RsaKey::from_der(key.to_pkcs8_der().unwrap().as_bytes()).unwrap(),
+            asks_username: false,
+        }),
+        ..ProxyConfig::default()
+    };
+    let mut chain = Chain::new(proxy, knowing(TOKEN));
+    chain.pump();
+
+    assert!(chain.viewer.is_encrypted());
+    chain.assert_relays(SecurityType::RsaAes256);
 }
 
 #[test]
@@ -491,12 +506,20 @@ mod driver {
 
     #[cfg(feature = "tls")]
     mod tls {
-        use justvnc_client::tokio::{UntrustedIdentity, connect_tls};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use justvnc_client::tokio::{MaybeTls, UntrustedIdentity, connect_tls};
         use justvnc_proxy::tokio::{ProxyError, ServerCertificate, serve_tls};
         use justvnc_tls::{ServerName, start_tls};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::Instant;
 
-        use super::super::common::tls::{self_signed, server_certificate, viewer_up_to_tls};
+        use super::super::common::tls::{
+            StreamThatFills, everything_up_to_goodbye, self_signed, server_certificate,
+            viewer_up_to_tls,
+        };
         use super::*;
 
         fn closed(events: &Events) -> CloseReason {
@@ -688,9 +711,7 @@ mod driver {
                         viewer_up_to_tls(&mut stream, subtype, &[1]).await;
                         let name = ServerName::new("localhost").unwrap();
                         let (mut stream, _) = start_tls(stream, name).await.unwrap();
-                        let mut after_tls = Vec::new();
-                        let _ = stream.read_to_end(&mut after_tls).await;
-                        after_tls
+                        everything_up_to_goodbye(&mut stream).await
                     },
                 )
                 .await;
@@ -703,6 +724,89 @@ mod driver {
                 assert_eq!(closed(&events), CloseReason::Failed(refused));
                 assert_eq!(after_tls, [], "{login:?}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_refused_login_ends_with_goodbye() {
+            let config = offering(vec![SecurityType::X509Plain]);
+            let (_, _, sent, _) = serve_one(server_certificate(), config, async |mut stream| {
+                viewer_up_to_tls(&mut stream, 262, &[]).await;
+                let name = ServerName::new("localhost").unwrap();
+                let (mut stream, _) = start_tls(stream, name).await.unwrap();
+                // The lengths of a user name and a password, and both.
+                let login = b"\0\0\0\x05\0\0\0\x05alicewrong";
+                stream.write_all(login).await.unwrap();
+                stream.flush().await.unwrap();
+                everything_up_to_goodbye(&mut stream).await
+            })
+            .await;
+
+            // A SecurityResult of 1, and the reason.
+            assert_eq!(sent, b"\0\0\0\x01\0\0\0\x16Authentication failure");
+        }
+
+        /// Keeps the time at which the session was reported closed.
+        #[derive(Clone, Default)]
+        struct ClosedAt(Rc<Cell<Option<Instant>>>);
+
+        impl Tap for ClosedAt {
+            fn event(&mut self, event: &Event) {
+                if matches!(event, Event::Closed { .. }) {
+                    self.0.set(Some(Instant::now()));
+                }
+            }
+        }
+
+        /// A session whose Target closes once the Viewer is in and `before_the_end` has run. Returns
+        /// how it ended, what the Viewer has of its stream, and how long the Tap waited for the end.
+        async fn end_by_the_target(
+            before_the_end: impl FnOnce(&AtomicBool),
+        ) -> (Result<Ended, ProxyError>, MaybeTls<DuplexStream>, Duration) {
+            let (viewer, stream) = duplex(1 << 16);
+            let (stream, full) = StreamThatFills::new(stream);
+            let (target_stream, target) = duplex(1 << 16);
+            let tap = ClosedAt::default();
+            let served = serve_tls(
+                stream,
+                server_certificate(),
+                offering(vec![SecurityType::X509None]),
+                tap.clone(),
+                authenticate,
+                || async { Ok(Target::new(target_stream, "127.0.0.1")) },
+            );
+            let mut pattern = Pattern::default();
+            let config = ServerConfig::default();
+            let target =
+                justvnc_server::tokio::accept(target, config, &mut pattern, |_| async { false });
+            let viewer = connect_tls(viewer, "proxy", ClientConfig::default(), async |_| true);
+            let playing = async {
+                let (target, viewer) = tokio::join!(target, viewer);
+                let mut target = target.unwrap();
+                target.serve(&mut Pattern::default()).await.unwrap();
+                before_the_end(&full);
+                drop(target);
+                (viewer.unwrap().into_parts().0, Instant::now())
+            };
+            let (served, (viewer, ended_at)) =
+                in_time(async { tokio::join!(served, playing) }).await;
+            (served, viewer, tap.0.get().unwrap() - ended_at)
+        }
+
+        #[tokio::test]
+        async fn a_session_the_target_ends_ends_with_goodbye_to_the_viewer() {
+            let (served, mut viewer, _) = end_by_the_target(|_| {}).await;
+
+            assert_eq!(served.unwrap(), Ended::TargetClosed);
+            in_time(everything_up_to_goodbye(&mut viewer)).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_viewer_that_stops_reading_holds_up_neither_the_end_nor_the_tap() {
+            let (served, _viewer, tap_waited) =
+                end_by_the_target(|full| full.store(true, Ordering::Relaxed)).await;
+
+            assert_eq!(served.unwrap(), Ended::TargetClosed);
+            assert_eq!(tap_waited, Duration::ZERO);
         }
 
         #[tokio::test]

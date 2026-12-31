@@ -60,6 +60,10 @@ pub enum StartTlsError {
 /// the server holds the certificate's key, takes only version 3.
 ///
 /// It runs on a Tokio runtime, whose blocking threads do the operating system's check.
+///
+/// # Panics
+///
+/// If the runtime has no timer (`enable_time`), which [`MaybeTls::close`] needs.
 pub async fn start_tls<S>(
     stream: S,
     server_name: ServerName,
@@ -67,6 +71,7 @@ pub async fn start_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    maybe_tls::assert_the_runtime_can_time_the_close();
     let ServerName(server_name) = server_name;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(JudgedLater {

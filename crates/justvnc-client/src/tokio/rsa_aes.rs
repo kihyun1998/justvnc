@@ -41,19 +41,20 @@ where
     };
     let mut session = ClientSession::with_host(config, host);
     let mut buf = vec![0; READ_BUFFER];
-    match next_event(&mut stream, &mut session, &mut buf).await? {
+    let desktop = match next_event(&mut stream, &mut session, &mut buf).await? {
         Event::ServerKey(key) => {
-            let session = go_on_if_accepted(session, accept_server_key(key)).await?;
-            finish_handshake(stream, session, buf).await
+            session = go_on_if_accepted(session, accept_server_key(key)).await?;
+            finish_handshake(&mut stream, &mut session, &mut buf).await?
         }
-        Event::Connected(desktop) => Ok(Connection {
-            stream,
-            session,
-            desktop,
-            buf,
-        }),
+        Event::Connected(desktop) => desktop,
         event => unreachable!("{event:?} before the handshake ended"),
-    }
+    };
+    Ok(Connection {
+        stream,
+        session,
+        desktop,
+        buf,
+    })
 }
 
 pub(super) async fn go_on_if_accepted(

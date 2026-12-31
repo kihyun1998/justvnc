@@ -1,5 +1,5 @@
-//! What an RSA-AES server computes. The fuzz targets `client_handshake` and `proxy_session` include it
-//! too.
+//! What either side of an RSA-AES login computes, apart from the library's own code. The tests of both
+//! roles and of the Proxy use it, and so do the fuzz targets that log in with RSA-AES.
 
 use std::convert::Infallible;
 
@@ -11,7 +11,7 @@ use rsa::{BoxedUint, PublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-/// The length of the client's key message.
+/// The length of the key message of a client, whose key has 2048 bits.
 pub const CLIENT_KEY_LEN: usize = 4 + 2 * 256;
 
 pub fn encrypts_session(security_type: u8) -> bool {
@@ -42,9 +42,10 @@ pub fn aes_key(security_type: u8, receiver_random: &[u8], sender_random: &[u8]) 
     key
 }
 
-/// The server's random number as it goes to the client, whose key message is `client_key`.
-pub fn encrypt_random(client_key: &[u8], random: &[u8]) -> Vec<u8> {
-    let (modulus, exponent) = client_key[4..].split_at(256);
+/// One side's random number as it goes to the other, whose key message is `receiver_key`, of a key
+/// of 2048 bits.
+pub fn encrypt_random(receiver_key: &[u8], random: &[u8]) -> Vec<u8> {
+    let (modulus, exponent) = receiver_key[4..].split_at(256);
     let public = PublicKey::new(
         BoxedUint::from_be_slice_vartime(modulus),
         BoxedUint::from_be_slice_vartime(exponent),

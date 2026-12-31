@@ -140,6 +140,10 @@ They go out after the session's own SetPixelFormat and SetEncodings: an update r
 - **The reason is escaped.** rustls's text can hold names from the server's certificate as they are, terminal escapes among them.
 - **No session resumption.** A resumed TLS session shows no certificate to judge.
 - **A close without `close_notify`** reaches a driver as `UnexpectedEof`, and is reported as on a plain stream: `Closed` in the client role, `Ended::TargetClosed` in the Proxy.
+- **A driver that ends TLS sends `close_notify`** (RFC 8446 6.1; #46): after a refused certificate, a failed login, an error or the end of a relayed session, in the client role, the server role and on both legs of the Proxy. All of them do it with `MaybeTls::close`. tokio-rustls sends nothing when its stream is dropped. Where the TLS handshake itself fails, rustls has sent its own alert, or the other side has closed.
+- **What the host holds, the host closes.** After the login the client role's and the server role's `Connection` is the host's, and dropping it cannot send anything, since that takes waiting. `Connection::close` ends it with `close_notify`, and `MaybeTls::close` does so for a stream taken out with `into_parts`. A future of `connect_tls`, `accept_tls`, `serve` or `serve_tls` that is dropped ends TLS without it.
+- **It is waited for up to 5 seconds**, so that a peer that does not read cannot hold the end up. The 5 is **not measured**. The timeout needs the runtime's timer, and a runtime without one (`enable_time`) panics where a timeout is made. The TLS handshake therefore checks for it on every connection: otherwise such a host would find out only at its first refused login.
+- **A plain stream is only dropped**, by `MaybeTls::close` too.
 
 ## Untrusted lengths
 

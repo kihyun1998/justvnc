@@ -6,7 +6,7 @@ How the server role takes a Viewer from TCP connect to served updates. The hands
 
 - **Version.** The server offers its configured version; the client's answer decides. A minor of 8 or more is spoken as 3.8, 7 as 3.7, and anything else as 3.3 (rfbproto: 3.5 was wrongly reported by some clients and is taken as 3.3). The result is never above what the server offered. A major other than 3 is `UnsupportedClientVersion`.
 - **Security type.** Under 3.3 the server picks, and it picks the first configured type that 3.3 has, None or VNC authentication. Where there is none it sends security type 0 with a reason and fails with `NoSecurityTypeForVersion`, before anything is asked. Under 3.7 and 3.8 it lists them in order and refuses a choice it did not list (`UnexpectedSecurityType`).
-- **SecurityResult.** After None it is sent only under 3.8. A rejected response is followed by a reason string only under 3.8; under 3.3 and 3.7 the server just closes.
+- **SecurityResult.** After None outside TLS it is sent only under 3.8. After every other login, X509None included, it is sent under every version. A rejected response is followed by a reason string only under 3.8; under 3.3 and 3.7 the server just closes.
 
 The handshake is checked against real servers: fed the bytes the recorder sent TigerVNC 1.13.1 and x11vnc 0.9.16, configured with the version, security types and challenge each one offered, it must send exactly what that server sent (`crates/justvnc-proto/tests/server_handshake.rs`). x11vnc writes the true-colour flag of ServerInit as 0xff; justvnc writes 1, and the test compares that byte as a boolean.
 
@@ -15,6 +15,8 @@ The handshake is checked against real servers: fed the bytes the recorder sent T
 **Maintainer's call (#11):** the decision is an event, `Event::Authenticate(Credentials)`, answered with `accept` or `reject(reason)`, rather than a closure in `ServerConfig`. The maintainer was shown both. The event lets a decision wait on something slow, such as a Proxy asking a broker whether a one-time token is valid, without blocking a thread. The tokio driver takes a closure returning a future and handles the event inside, so a fixed-password server is still one line with `Credentials::matches_password`. It takes the credentials by value so that `accept` can run in `tokio::spawn` (`relaying-through-a-proxy.md`, "The tokio driver").
 
 The challenge comes from `getrandom` in `ServerSession::new`. `ServerSession::with_challenge` takes one instead: tests replay recordings with the challenge the recording holds, and a host with its own random source can use that one. The challenge must never repeat; a repeated one lets a recorded response be replayed.
+
+The library answers a failed login at once and does not count them. A host that wants to slow down guessing waits in its `authenticate` function before it returns `false`, or before it calls `reject`.
 
 VNC authentication keys DES with the first 8 bytes of the password, so a host using tokens as passwords should put 8 bytes of randomness at the start of each token.
 
@@ -59,6 +61,7 @@ That is why the driver does not hand it to a blocking thread, as it does the mak
 - **Replacing a certificate** is giving the next connection another one. Nothing is reloaded, and a running session keeps what it was made with.
 - **A Viewer that does not accept the certificate** can end the TLS handshake with an alert (`ServeError::Tls`) or by closing (`ServeError::Closed`). No credential has been asked for by then.
 - **A close without `close_notify`** is reported as `Closed`, as on a plain stream.
+- **`close_notify` is sent** where `accept_tls` ends a login inside TLS, and by `Connection::close`, which the host calls to end a session (`rfb-handshake.md`, "TLS in the tokio drivers").
 
 ## Updates
 

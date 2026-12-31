@@ -23,8 +23,8 @@ pub struct ServerConfig {
     /// authentication: the first of them is used, and without either a 3.3 Viewer is refused before
     /// it is asked for a credential.
     pub security: Vec<SecurityType>,
-    /// How RSA-AES logs Viewers in. It is needed where `security` holds one of its logins, and comes
-    /// only with the feature `rsa-aes`.
+    /// How RSA-AES logs Viewers in. It is needed where `security` holds one of its logins. The
+    /// feature `rsa-aes` gives the key for it, whichever crate of the program turned that on.
     pub rsa_aes: Option<RsaAes>,
     /// The desktop name sent in ServerInit.
     pub name: DesktopName,
@@ -132,41 +132,30 @@ impl ServerSession {
     /// If `config.security` is empty, holds more than 255 types, or holds an RSA-AES login while
     /// `config.rsa_aes` is `None`.
     pub fn with_challenge(config: ServerConfig, challenge: [u8; CHALLENGE_LEN]) -> Self {
-        #[cfg(feature = "rsa-aes")]
-        return Self::with_challenge_and_random(config, challenge, |bytes| {
+        Self::with_challenge_and_random(config, challenge, |bytes| {
             getrandom::fill(bytes).expect("the system random number source works");
-        });
-        #[cfg(not(feature = "rsa-aes"))]
-        {
-            let handshake = ServerHandshake::new(config.version, config.security, challenge);
-            Self::start(handshake, config.name, config.limits)
-        }
+        })
     }
 
     /// As [`ServerSession::with_challenge`], with the host's own random source for RSA-AES:
     /// `random` overwrites the bytes it is given with random ones. The session's keys come from it,
     /// so it has to be fit for cryptography.
-    #[cfg(feature = "rsa-aes")]
     pub fn with_challenge_and_random(
         config: ServerConfig,
         challenge: [u8; CHALLENGE_LEN],
         random: fn(&mut [u8]),
     ) -> Self {
-        let (version, security) = (config.version, config.security);
-        let handshake = match config.rsa_aes {
-            Some(rsa_aes) => {
-                ServerHandshake::with_rsa_aes(version, security, challenge, rsa_aes, random)
-            }
-            None => ServerHandshake::new(version, security, challenge),
-        };
-        Self::start(handshake, config.name, config.limits)
-    }
-
-    fn start(handshake: ServerHandshake, name: DesktopName, limits: Limits) -> Self {
+        let handshake = ServerHandshake::with_rsa_aes(
+            config.version,
+            config.security,
+            challenge,
+            config.rsa_aes,
+            random,
+        );
         Self {
             phase: Phase::Handshake(handshake),
-            name,
-            limits,
+            name: config.name,
+            limits: config.limits,
             events: VecDeque::new(),
             handshake_sent: Vec::new(),
             unsealed: Vec::new(),

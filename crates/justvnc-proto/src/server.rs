@@ -6,7 +6,7 @@ mod rsa_aes;
 use crate::limits::check_limit;
 use crate::vencrypt::{self, X509};
 use crate::vnc_auth::{self, CHALLENGE_LEN};
-use crate::{Channel, HandshakeError, Password, ProtocolVersion, ServerInit};
+use crate::{Channel, HandshakeError, Password, ProtocolVersion, RsaAes, ServerInit};
 
 const SECURITY_VENCRYPT: u8 = 19;
 const VENCRYPT_VERSION_REFUSED: u8 = 0xff;
@@ -169,27 +169,38 @@ impl ServerHandshake {
     /// # Panics
     ///
     /// If `security` is empty, holds more than 255 types, or holds an RSA-AES login: that needs a
-    /// key, which `ServerHandshake::with_rsa_aes` takes (feature `rsa-aes`).
+    /// key, which [`ServerHandshake::with_rsa_aes`] takes.
     pub fn new(
         version: ProtocolVersion,
         security: Vec<SecurityType>,
         challenge: [u8; CHALLENGE_LEN],
     ) -> Self {
-        assert!(
-            !security.iter().any(|login| login.uses_rsa_aes()),
-            "an RSA-AES login needs a key"
-        );
-        Self::start(version, security, challenge)
+        Self::with_rsa_aes(version, security, challenge, None, |_| {})
     }
 
-    fn start(
+    /// As [`ServerHandshake::new`], for a `security` that may hold RSA-AES logins, for which
+    /// `rsa_aes` has the key. `random` overwrites the bytes it is given with random ones. The keys
+    /// of an RSA-AES session come from it, so it has to be fit for cryptography. Without `rsa_aes`
+    /// it is not called.
+    ///
+    /// # Panics
+    ///
+    /// If `security` is empty, holds more than 255 types, or holds an RSA-AES login while `rsa_aes`
+    /// is `None`.
+    pub fn with_rsa_aes(
         version: ProtocolVersion,
         security: Vec<SecurityType>,
         challenge: [u8; CHALLENGE_LEN],
+        rsa_aes: Option<RsaAes>,
+        #[cfg_attr(not(feature = "rsa-aes"), expect(unused_variables))] random: fn(&mut [u8]),
     ) -> Self {
         assert!(
             (1..=255).contains(&security.len()),
             "one to 255 security types"
+        );
+        assert!(
+            rsa_aes.is_some() || !security.iter().any(|login| login.uses_rsa_aes()),
+            "an RSA-AES login needs a key"
         );
         Self {
             offered: version,
@@ -200,7 +211,7 @@ impl ServerHandshake {
             chosen: None,
             encrypted: false,
             #[cfg(feature = "rsa-aes")]
-            rsa_aes: None,
+            rsa_aes: rsa_aes.map(|rsa_aes| rsa_aes::Host::new(rsa_aes, random)),
             state: State::Version,
             step: None,
             channel: Channel::default(),
@@ -426,8 +437,6 @@ impl ServerHandshake {
         Ok(Some(1))
     }
 
-    /// Whether a SecurityResult follows the chosen login: always under 3.8, and after every login but
-    /// None before it.
     fn has_security_result(&self) -> bool {
         self.version == ProtocolVersion::V3_8 || self.chosen != Some(SecurityType::None)
     }
