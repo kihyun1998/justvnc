@@ -19,7 +19,7 @@ The umbrella crate `justvnc` is checked with every combination of its features (
 cargo hack check -p justvnc --feature-powerset --no-dev-deps
 ```
 
-Its README examples are doc tests, compiled when `client`, `server`, `proxy`, `tokio` and `tls` are all on, so `cargo test --workspace --all-features` fails if they drift from the API.
+Its README examples are doc tests, compiled when `client`, `server`, `proxy`, `tokio`, `tls` and `rsa-aes` are all on, so `cargo test --workspace --all-features` fails if they drift from the API.
 
 The JPEG tests run only with the feature: `cargo test --workspace --all-features`. CI also runs `cargo test --workspace` to cover the session without it.
 
@@ -105,10 +105,21 @@ cargo run -p justvnc-client --features tls,rsa-aes --example viewer -- 127.0.0.1
 ## Example server
 
 ```sh
-cargo run -p justvnc-server --features tokio --example pattern -- 127.0.0.1:15950
+cargo run -p justvnc-server --features tls,rsa-aes --example pattern -- 127.0.0.1:15950
 ```
 
-It serves a 640x480 gradient with a white square moving by CopyRect and prints the Viewer's input. The `r` key switches the desktop to 800x600 and back. `JUSTVNC_PASSWORD` turns on VNC authentication.
+It serves a 640x480 gradient with a white square moving by CopyRect and prints the Viewer's input. The `r` key switches the desktop to 800x600 and back. `JUSTVNC_PASSWORD` turns on VNC authentication. Built with `--features tokio` alone, the example has no encrypted login.
+
+`JUSTVNC_LOGINS` names the logins it offers instead, most preferred first and separated by commas: `None`, `VncAuth`, `X509None`, `X509Vnc`, `X509Plain`, `RA2`, `RA2_256`, `RA2ne` and `RA2ne_256`. The ones that start with `X509` need `JUSTVNC_CERTIFICATE` and `JUSTVNC_CERTIFICATE_KEY`, the ones with `RA2` need `JUSTVNC_RSA_KEY`, all three PEM files. With `JUSTVNC_USERNAME` set, a login that asks for a user name takes only that one. Make the files outside the repository, which is public:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+openssl genrsa -out rsa.pem 2048
+JUSTVNC_LOGINS=X509Plain,RA2_256 JUSTVNC_USERNAME=alice JUSTVNC_PASSWORD=secret \
+JUSTVNC_CERTIFICATE=cert.pem JUSTVNC_CERTIFICATE_KEY=key.pem JUSTVNC_RSA_KEY=rsa.pem \
+  cargo run -p justvnc-server --features tls,rsa-aes --example pattern -- 127.0.0.1:15950
+```
 
 ## Example Proxy
 
@@ -116,7 +127,7 @@ It serves a 640x480 gradient with a white square moving by CopyRect and prints t
 JUSTVNC_TOKEN=token123 cargo run -p justvnc-proxy --features tls,rsa-aes --example proxy -- 127.0.0.1:15952 127.0.0.1:15900
 ```
 
-Viewers connect to 127.0.0.1:15952; with `JUSTVNC_TOKEN` set they authenticate with it. `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and `JUSTVNC_TARGET_USERNAME` the user name for a Target that asks for both.
+Viewers connect to 127.0.0.1:15952; with `JUSTVNC_TOKEN` set they authenticate with it. `JUSTVNC_LOGINS` and the variables that go with it choose their logins, as in the example server. `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and `JUSTVNC_TARGET_USERNAME` the user name for a Target that asks for both.
 
 Where the Target has a certificate or an RSA key, the example prints its SHA-256 fingerprint. It goes on where the fingerprint equals `JUSTVNC_TARGET_SHA256` (hex), or, with that unset, where the operating system trusts the certificate. `JUSTVNC_TARGET_REQUIRE_ENCRYPTION=1` refuses a Target whose leg would not be encrypted. Built with `--features tokio` alone, the example has no encrypted login. A dev build decrypts RSA-AES slowly (`docs/map/relaying-through-a-proxy.md`): add `--release` for a large screen.
 

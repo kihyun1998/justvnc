@@ -4,8 +4,8 @@
 use justvnc_client::{ClientConfig, Event as ClientEvent};
 use justvnc_server::tokio::ServeError;
 use justvnc_server::{
-    Error, Framebuffer, HandshakeError, Password, PixelFormat, Rect, SecurityType, ServerConfig,
-    verify,
+    Credentials, Error, Framebuffer, HandshakeError, Password, PixelFormat, Rect, SecurityType,
+    ServerConfig,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -56,8 +56,8 @@ fn config() -> ServerConfig {
     }
 }
 
-async fn authenticate(challenge: [u8; 16], response: [u8; 16]) -> bool {
-    verify(b"secret", &challenge, &response)
+async fn authenticate(credentials: Credentials) -> bool {
+    credentials.matches_password(b"secret")
 }
 
 #[tokio::test]
@@ -210,9 +210,9 @@ async fn a_serve_cancelled_while_writing_loses_no_bytes() {
 /// owned password.
 #[allow(dead_code)]
 fn accept_can_be_spawned(stream: tokio::net::TcpStream, password: String) {
-    let authenticate = move |challenge, response| {
+    let authenticate = move |credentials: Credentials| {
         let password = password.clone();
-        async move { verify(password.as_bytes(), &challenge, &response) }
+        async move { credentials.matches_password(password.as_bytes()) }
     };
     tokio::spawn(async move {
         let mut pattern = Pattern::default();

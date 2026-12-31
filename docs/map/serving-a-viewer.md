@@ -5,18 +5,60 @@ How the server role takes a Viewer from TCP connect to served updates. The hands
 ## Handshake
 
 - **Version.** The server offers its configured version; the client's answer decides. A minor of 8 or more is spoken as 3.8, 7 as 3.7, and anything else as 3.3 (rfbproto: 3.5 was wrongly reported by some clients and is taken as 3.3). The result is never above what the server offered. A major other than 3 is `UnsupportedClientVersion`.
-- **Security type.** Under 3.3 the server picks, and it picks the first configured type. Under 3.7 and 3.8 it lists them in order and refuses a choice it did not list (`UnexpectedSecurityType`).
+- **Security type.** Under 3.3 the server picks, and it picks the first configured type that 3.3 has, None or VNC authentication. Where there is none it sends security type 0 with a reason and fails with `NoSecurityTypeForVersion`, before anything is asked. Under 3.7 and 3.8 it lists them in order and refuses a choice it did not list (`UnexpectedSecurityType`).
 - **SecurityResult.** After None it is sent only under 3.8. A rejected response is followed by a reason string only under 3.8; under 3.3 and 3.7 the server just closes.
 
 The handshake is checked against real servers: fed the bytes the recorder sent TigerVNC 1.13.1 and x11vnc 0.9.16, configured with the version, security types and challenge each one offered, it must send exactly what that server sent (`crates/justvnc-proto/tests/server_handshake.rs`). x11vnc writes the true-colour flag of ServerInit as 0xff; justvnc writes 1, and the test compares that byte as a boolean.
 
 ## Authentication
 
-**Maintainer's call (#11):** the decision is an event, `Event::Authenticate { challenge, response }`, answered with `accept` or `reject(reason)`, rather than a closure in `ServerConfig`. The maintainer was shown both. The event lets a decision wait on something slow, such as a Proxy asking a broker whether a one-time token is valid, without blocking a thread. The tokio driver takes a closure returning a future and handles the event inside, so a fixed-password server is still one line with `verify`. It takes the challenge and response by value so that `accept` can run in `tokio::spawn` (`relaying-through-a-proxy.md`, "The tokio driver").
+**Maintainer's call (#11):** the decision is an event, `Event::Authenticate(Credentials)`, answered with `accept` or `reject(reason)`, rather than a closure in `ServerConfig`. The maintainer was shown both. The event lets a decision wait on something slow, such as a Proxy asking a broker whether a one-time token is valid, without blocking a thread. The tokio driver takes a closure returning a future and handles the event inside, so a fixed-password server is still one line with `Credentials::matches_password`. It takes the credentials by value so that `accept` can run in `tokio::spawn` (`relaying-through-a-proxy.md`, "The tokio driver").
 
 The challenge comes from `getrandom` in `ServerSession::new`. `ServerSession::with_challenge` takes one instead: tests replay recordings with the challenge the recording holds, and a host with its own random source can use that one. The challenge must never repeat; a repeated one lets a recorded response be replayed.
 
 VNC authentication keys DES with the first 8 bytes of the password, so a host using tokens as passwords should put 8 bytes of randomness at the start of each token.
+
+**Maintainer's call (#46):** one function decides every login. `Credentials` is either VNC authentication's challenge and response or a password with perhaps a user name, because VNC authentication never shows the host the password. Before #46 the function took the challenge and the response as two arguments.
+
+## Encrypted logins
+
+`ServerConfig::security` and `ProxyConfig::security` are one list of logins (`SecurityType`), in the host's order of preference (maintainer's call, #46). There is no separate setting that demands encryption: a list that holds only logins that encrypt the session does. The rules of each login on the wire are in `rfb-handshake.md`, "VeNCrypt" and "RSA-AES"; here is what the server's side adds.
+
+- **The Viewer chooses.** Where the list holds an unencrypted login as well, somebody on the network can make a Viewer take it. A host that cannot accept that leaves it out.
+- **The offer.** The three logins over TLS are one security type (19), offered where the first of them stands, with their subtypes in the list's order. Type 256 (Plain without TLS) and the anonymous TLS subtypes are never offered.
+- **What is not offered is refused.** A VeNCrypt version other than 0.2 is answered with 0xff, as TigerVNC 1.13.1 does, and a subtype that was not listed with 0, since rfbproto takes any value but 1 for a failure. TigerVNC sends a failed SecurityResult there. Either way the login ends.
+- **Bytes before TLS** are an error (`DataBeforeTls`), as in the client role: a Viewer waits for the go-ahead before its ClientHello, and what is read after TLS has started has to have come inside it.
+- **X509Plain's lengths** are U32s from the peer. Each field may have 1024 bytes, TigerVNC 1.13.1's limit, and more is `LimitExceeded` before it is waited for. A user name that is not UTF-8 is rejected with a reason and the host is not asked.
+- **`is_encrypted`** is `true` inside TLS and after RSA-AES 5 and 129. After 6 and 130 only the login was protected.
+
+The handshake with each VeNCrypt login must be, byte for byte, what TigerVNC 1.13.1 sent up to TLS (`tests/server_handshake.rs`).
+
+### RSA-AES
+
+- **The host's key** is given once (`RsaKey`) and shared by all connections, so that a Viewer that kept its fingerprint knows it again. The `rsa` crate reads private keys below 1024 bits without an error; `RsaKey` refuses them, and those above 8192, because no Viewer would take them.
+- **A random number that does not decrypt is not reported.** The key is kept, so a Viewer that could tell a message with good padding from one with bad could use many logins to have the key decrypt a recorded one for it (Bleichenbacher's attack). A made-up number takes the place of the missing one, also where the number has the wrong length, and the login goes on until the Viewer's hash does not decrypt (`AlteredMessage`). The decryption is blinded with the host's random numbers, which the client's side does not need. Whether the time it takes gives anything away was **not measured**.
+- **The hash is checked before the credentials are asked for**, and a mismatch is `ClientHashMismatch`.
+- **Messages of the login are limited** to the length that step can have, 20 or 32 bytes for the hash and 512 for the credentials, so that a length that was changed fails at once instead of being waited for.
+- **The random numbers** come as a function that fills a buffer, as for MS-Logon. `ServerSession::new` and `with_challenge` use the operating system's (`getrandom`), and `with_challenge_and_random` is for a host that has its own, and for tests.
+- **It runs where the session is fed**, in the tokio driver on the thread that polls the future. What one login costs there, the RSA decryption and encryption together, on an i7-1360P with Rust 1.101.0 and rsa 0.10.0, median of 20:
+
+| host's key | release build | dev build |
+|---|---|---|
+| 1024 bits | 0.5 ms | 5 ms |
+| 2048 bits | 1.9 ms | 17 ms |
+| 3072 bits | 4.0 ms | 53 ms |
+| 4096 bits | 9.3 ms | 101 ms |
+
+That is why the driver does not hand it to a blocking thread, as it does the making of a key (92 ms, `rfb-handshake.md`). A Viewer needs no password to cause it, so a host open to strangers with a large key should limit how many connect at once.
+
+### TLS
+
+`tokio::accept_tls` takes a `ServerCertificate` for each connection and does the TLS handshake where the Viewer chooses a login over TLS; the other logins of the list go on without. It gives back a `Connection<MaybeTls<S>>`, since which one it was is known only then. `accept` takes no certificate and panics where the list holds a login over TLS: that is a mistake of the host's, and refusing every Viewer would hide it.
+
+- **From contents, not from files (maintainer's call, #46):** PEM or DER. A host reads its files, or its secret store, itself.
+- **Replacing a certificate** is giving the next connection another one. Nothing is reloaded, and a running session keeps what it was made with.
+- **A Viewer that does not accept the certificate** can end the TLS handshake with an alert (`ServeError::Tls`) or by closing (`ServeError::Closed`). No credential has been asked for by then.
+- **A close without `close_notify`** is reported as `Closed`, as on a plain stream.
 
 ## Updates
 

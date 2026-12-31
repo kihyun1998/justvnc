@@ -27,11 +27,10 @@ record = ["dep:justvnc-record"]
 frames = ["record", "client", "justvnc-record/frames"]
 # The tokio drivers of whichever roles are on.
 tokio = ["justvnc-client?/tokio", "justvnc-server?/tokio", "justvnc-proxy?/tokio"]
-# TLS in the tokio drivers of the client role and of the Proxy's Target leg, with rustls; includes
-# those drivers.
-tls = ["justvnc-client?/tls", "justvnc-proxy?/tls"]
-# RSA-AES in the client role and on the Proxy's Target leg, in pure Rust.
-rsa-aes = ["justvnc-client?/rsa-aes", "justvnc-proxy?/rsa-aes"]
+# TLS in the tokio drivers of whichever roles are on, with rustls; includes those drivers.
+tls = ["justvnc-client?/tls", "justvnc-server?/tls", "justvnc-proxy?/tls"]
+# RSA-AES in whichever roles are on, in pure Rust.
+rsa-aes = ["justvnc-client?/rsa-aes", "justvnc-server?/rsa-aes", "justvnc-proxy?/rsa-aes"]
 # MS-Logon, UltraVNC's login with a Windows account, in the client role, in pure Rust.
 ms-logon = ["justvnc-client?/ms-logon"]
 # Tight JPEG, for the client role and the decoder.

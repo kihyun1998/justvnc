@@ -137,7 +137,7 @@ async fn tls_reaches_the_proxys_tokio_driver() {
     let offer: &[u8] = b"RFB 003.008\n\x01\x13\x00\x02\x00\x01\x00\x00\x01\x04\x01";
     let stream = tokio::io::join(offer, tokio::io::sink());
     let target = Target::new(stream, "").judged_by(|_| async { false });
-    let authenticate = |_, _| async { false };
+    let authenticate = |_| async { false };
 
     let result = serve(
         proxy,
@@ -154,4 +154,21 @@ async fn tls_reaches_the_proxys_tokio_driver() {
         "{result:?}"
     );
     viewer.read_exact(&mut [0; 14]).await.unwrap();
+}
+
+#[cfg(all(feature = "server", feature = "rsa-aes"))]
+#[test]
+fn rsa_aes_reaches_the_server_role() {
+    use justvnc::server::{InvalidRsaKey, RsaKey};
+
+    assert_eq!(RsaKey::from_pem("no key").unwrap_err(), InvalidRsaKey);
+}
+
+#[cfg(all(feature = "server", feature = "tls"))]
+#[test]
+fn tls_reaches_the_server_roles_tokio_driver() {
+    use justvnc::server::tokio::{InvalidCertificate, ServerCertificate};
+
+    let made = ServerCertificate::from_pem("no certificate", "no key");
+    assert_eq!(made.unwrap_err(), InvalidCertificate::NoKey);
 }

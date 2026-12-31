@@ -29,10 +29,9 @@ pub fn verify(
     challenge: &[u8; CHALLENGE_LEN],
     received: &[u8; CHALLENGE_LEN],
 ) -> bool {
-    let expected = response(password, challenge);
-    expected
-        .iter()
-        .zip(received)
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
+    equal(&response(password, challenge), received)
+}
+
+pub(crate) fn equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }

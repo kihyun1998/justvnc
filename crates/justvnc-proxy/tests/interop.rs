@@ -11,7 +11,7 @@ use common::tigervnc::server_at;
 
 use justvnc_client::{ClientConfig, Event, Framebuffer, Rect};
 use justvnc_proxy::tokio::{Target, serve};
-use justvnc_proxy::{ForwardAll, Password, ProxyConfig, SecurityType, Tap, verify};
+use justvnc_proxy::{Credentials, ForwardAll, Password, ProxyConfig, SecurityType, Tap};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -35,7 +35,7 @@ where
             ..ProxyConfig::default()
         };
         let authenticate =
-            |challenge, response| async move { verify(b"token123", &challenge, &response) };
+            |credentials: Credentials| async move { credentials.matches_password(b"token123") };
         let _ = serve(stream, config, tap, authenticate, || async { Ok(target) }).await;
     });
     address

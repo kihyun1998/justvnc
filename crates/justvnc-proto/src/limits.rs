@@ -1,4 +1,4 @@
-use crate::MessageError;
+use crate::{HandshakeError, MessageError};
 
 /// Upper bounds on lengths a peer announces, checked before anything is allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,17 @@ fn check(field: &'static str, length: u16, max: u32) -> Result<(), MessageError>
     let length = u32::from(length);
     if length > max {
         return Err(MessageError::LimitExceeded { field, length, max });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_limit(
+    field: &'static str,
+    length: u32,
+    max: u32,
+) -> Result<(), HandshakeError> {
+    if length > max {
+        return Err(HandshakeError::LimitExceeded { field, length, max });
     }
     Ok(())
 }

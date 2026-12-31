@@ -41,6 +41,7 @@ fn every_error_type_is_a_std_error_that_can_cross_threads() {
     is_error::<justvnc::proxy::Error>();
     is_error::<TargetFailure>();
     is_error::<ProxyError>();
+    is_error::<justvnc::proto::InvalidRsaKey>();
 }
 
 const XRGB: PixelFormat = PixelFormat {
@@ -113,7 +114,7 @@ fn says_what_happened() {
         ),
         (
             Box::new(HandshakeError::UnsupportedVeNCryptVersion { major: 0, minor: 1 }),
-            "the server speaks VeNCrypt 0.1, which is not supported",
+            "the peer speaks VeNCrypt 0.1, which is not supported",
         ),
         (
             Box::new(HandshakeError::VeNCryptVersionRefused),
@@ -135,7 +136,33 @@ fn says_what_happened() {
         ),
         (
             Box::new(HandshakeError::DataBeforeTls),
-            "the server sent data before TLS was started",
+            "the peer sent data before TLS was started",
+        ),
+        (
+            Box::new(HandshakeError::NoSecurityTypeForVersion {
+                version: ProtocolVersion::V3_3,
+            }),
+            "RFB 3.3 has none of the logins this server offers",
+        ),
+        (
+            Box::new(HandshakeError::UnexpectedVeNCryptSubtype { value: 257 }),
+            "the client chose VeNCrypt subtype 257, which was not offered",
+        ),
+        (
+            Box::new(HandshakeError::UnsupportedClientKeySize { bits: 512 }),
+            "the client's RSA key has 512 bits, and only 1024 to 8192 are supported",
+        ),
+        (
+            Box::new(HandshakeError::InvalidClientKey),
+            "the client's RSA key is not valid",
+        ),
+        (
+            Box::new(HandshakeError::ClientHashMismatch),
+            "the client saw other RSA keys than the ones exchanged here",
+        ),
+        (
+            Box::new(justvnc::proto::InvalidRsaKey),
+            "not an RSA private key of 1024 to 8192 bits in PKCS#8 or PKCS#1 without a passphrase",
         ),
         (
             Box::new(HandshakeError::CredentialsTooLong {
@@ -182,7 +209,7 @@ fn says_what_happened() {
         ),
         (
             Box::new(HandshakeError::AlteredMessage),
-            "an encrypted message from the server was changed on its way",
+            "an encrypted message was changed on its way",
         ),
         (
             Box::new(HandshakeError::ServerHashMismatch),
@@ -194,7 +221,7 @@ fn says_what_happened() {
         ),
         (
             Box::new(MessageError::AlteredMessage),
-            "an encrypted message from the server was changed on its way",
+            "an encrypted message was changed on its way",
         ),
         (
             Box::new(HandshakeError::SecurityFailed { reason: None }),
@@ -477,5 +504,44 @@ fn says_what_went_wrong_with_tls() {
     assert_eq!(
         ConnectError::CertificateRefused.to_string(),
         "the server's certificate is not trusted and was not accepted"
+    );
+}
+
+#[test]
+fn says_what_went_wrong_with_a_viewers_tls() {
+    let why = || std::io::Error::other("received fatal alert: UnknownCA");
+    let cases: [(Box<dyn Error>, &str); 2] = [
+        (Box::new(ServeError::Tls(why())), "the TLS handshake failed"),
+        (
+            Box::new(ProxyError::ViewerTls(why())),
+            "the TLS handshake with the Viewer failed",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            error.source().unwrap().to_string(),
+            "received fatal alert: UnknownCA"
+        );
+    }
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn says_what_is_wrong_with_a_certificate() {
+    use justvnc::server::tokio::InvalidCertificate;
+
+    is_error::<InvalidCertificate>();
+    assert_eq!(
+        InvalidCertificate::NoCertificate.to_string(),
+        "no certificate was found"
+    );
+    assert_eq!(
+        InvalidCertificate::NoKey.to_string(),
+        "no private key was found in PKCS#8, PKCS#1 or SEC1 without a passphrase"
+    );
+    assert_eq!(
+        InvalidCertificate::Unusable("keys may not be consistent".into()).to_string(),
+        "the certificate cannot be used with the key: keys may not be consistent"
     );
 }

@@ -3,9 +3,10 @@
 
 mod common;
 
+use common::rsa_aes::answers::{AES_128, AES_256, CLIENT_RANDOM};
 use common::rsa_aes::{
-    ASKS_PASSWORD, ASKS_USERNAME_AND_PASSWORD, CLIENT_KEY_LEN, CLIENT_RANDOM, FixedRng,
-    ScriptedServer, client_key, encrypts_session, key_message,
+    ASKS_PASSWORD, ASKS_USERNAME_AND_PASSWORD, CLIENT_KEY_LEN, FixedRng, ScriptedServer,
+    client_key, encrypts_session, key_message,
 };
 use common::{
     INPUT, VERSION_3_8, bytes, config, drain_events, drain_transmit, give_input, offering, receive,
@@ -25,38 +26,6 @@ const SERVER_KEYS: Host = Host {
 };
 
 const TYPES: [u8; 4] = [129, 5, 130, 6];
-
-/// Messages of a login with the password `justvnc-secret`, encrypted by pycryptodome
-/// (`interop/rsa_aes_answers.py`).
-struct Answers {
-    asks_password: &'static str,
-    security_result: &'static str,
-    server_init: &'static str,
-    credentials: &'static str,
-    client_init: &'static str,
-}
-
-const AES_128: Answers = Answers {
-    asks_password: "00013e7df2151970582d137376d5d16c47e167",
-    security_result: "0004e5f00a8dcf538dafa15b3056dfe621fe69f3d0b0",
-    server_init: concat!(
-        "002448a6fce5f362fc1d06494f9f8548aca32f5fe59ca4ceb0cdd8883f9fcb8a99859d48",
-        "7028e13dcc735860502231d847d76756fe4c"
-    ),
-    credentials: "0010c53b77381b99e30c283dcda4d9f0b9f314133652c00acf0cf9f274643b1a4c2e",
-    client_init: "00015dc2407d5c639e142e347a8e418a99c9f5",
-};
-
-const AES_256: Answers = Answers {
-    asks_password: "0001f478eb609c688f91c7efd9a7d329080742",
-    security_result: "0004abaeedda54bd2030149b156c89572479139d97ac",
-    server_init: concat!(
-        "00244ea130fff71758dda9e4521b42e36d28b94feb0ba8cbbd6093a5fa95c3f574c39993",
-        "b9bde72cf59517fb54ea9b0b921ee35152e4"
-    ),
-    credentials: "00106cfd9d068cd7cd694785570b27fd2d97378f4c97368dd1222622dfced9d5c458",
-    client_init: "00016d240e90f414029c28cbb16af429b2b73e",
-};
 
 fn with_password() -> ClientConfig {
     config(None, Some("justvnc-secret"))

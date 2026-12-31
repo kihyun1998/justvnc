@@ -162,6 +162,55 @@ def write_proxy_logins():
                     proxy_chunks(True, b"\1\0" + b"\x5a" * 400))
 
 
+def write_viewer_logins():
+    """Encrypted logins of a Viewer to the server role and through the Proxy: accepted and rejected,
+    and with the Viewer's bytes put before TLS."""
+    messages = (FIXTURES / "tigervnc-3.8-none-copyrect.client.bin").read_bytes()[14:]
+    target = proxy_chunks(True, (FIXTURES / "tigervnc-3.8-none-copyrect.server.bin").read_bytes())
+    v3_7, v3_8, accepts, encrypted = 1, 2, 8, 128
+    plays, asks_username = 1, 2
+    proxy_accepts, proxy_encrypted, proxy_plays = 2, 32, 64
+
+    for name in ("3.8-vencrypt-x509none", "3.8-vencrypt-x509vnc", "3.8-vencrypt-x509plain",
+                 "3.7-vencrypt-x509none"):
+        before = (FIXTURES / f"tigervnc-{name}.client.bin").read_bytes()
+        inside = (FIXTURES / f"tigervnc-{name}.tls.client.bin").read_bytes()
+        version = v3_7 if name.startswith("3.7") else v3_8
+        for suffix, decision, size in (("accepted", accepts, len(before)), ("rejected", 0, len(before)),
+                                       ("before-tls", accepts, 255)):
+            for chunk in (0, 7):
+                write("server_session", f"viewer-{name}-{suffix}-{chunk}",
+                      bytes([version | decision | encrypted, chunk, size, 0]) + before + inside)
+        for suffix, decision in (("accepted", proxy_accepts), ("rejected", 0)):
+            write("proxy_session", f"viewer-{name}-{suffix}",
+                  bytes([decision | proxy_encrypted, 0]) + proxy_chunks(False, before)
+                  + proxy_chunks(False, inside) + target + proxy_chunks(False, messages))
+
+    # The credentials, ClientInit and the recorded messages.
+    contents = b"\x05alice\x0ejustvnc-secret", b"\1", messages
+    for security_type in (5, 129, 6, 130):
+        before = b"RFB 003.008\n" + bytes([security_type])
+        for suffix, decision in (("accepted", accepts), ("rejected", 0)):
+            for asks in (0, asks_username):
+                for chunk in (0, 7):
+                    write("server_session",
+                          f"viewer-rsa-aes-{security_type}-{suffix}-{asks}-{chunk}",
+                          bytes([v3_8 | decision | encrypted, chunk, len(before), plays | asks])
+                          + before + b"".join(contents))
+        write("server_session", f"viewer-rsa-aes-{security_type}-raw",
+              bytes([v3_8 | accepts | encrypted, 0, len(before), 0]) + before + RSA_KEY
+              + b"\1\0" + b"\x5a" * 400)
+        for suffix, decision in (("accepted", proxy_accepts), ("rejected", 0)):
+            write("proxy_session", f"viewer-rsa-aes-{security_type}-{suffix}",
+                  bytes([decision | proxy_encrypted | proxy_plays, 0]) + proxy_chunks(False, before)
+                  + proxy_chunks(False, contents[0]) + target
+                  + b"".join(proxy_chunks(False, content) for content in contents[1:]))
+
+    only_encrypted = b"RFB 003.003\n"
+    write("server_session", "viewer-3.3-only-encrypted",
+          bytes([v3_8 | accepts | encrypted, 0, len(only_encrypted), 0]) + only_encrypted)
+
+
 def main():
     for fixture in sorted(FIXTURES.glob("*.server.bin")):
         b = fixture.read_bytes()
@@ -249,6 +298,7 @@ def main():
     write("proxy_session", "viewer-flood",
           bytes([2, 0]) + proxy_chunks(False, b"RFB 003.008\n\x01" + bytes(65537 + 127)))
     write_proxy_logins()
+    write_viewer_logins()
 
     write("record_replay", "tigervnc-copyrect", recording_from(
         (FIXTURES / "tigervnc-3.8-none-copyrect.server.bin").read_bytes()))

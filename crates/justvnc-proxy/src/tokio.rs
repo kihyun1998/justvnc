@@ -6,14 +6,17 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    CHALLENGE_LEN, Error, Event, Password, ProxyConfig, ProxySession, ServerKey, Tap,
-    TargetFailure, TargetLogin,
+    Credentials, Error, Event, Password, ProxyConfig, ProxySession, ServerKey, Tap, TargetFailure,
+    TargetLogin,
 };
 
 #[cfg(feature = "rsa-aes")]
 mod rsa_aes;
 #[cfg(feature = "tls")]
 mod tls;
+
+#[cfg(feature = "tls")]
+pub use tls::{InvalidCertificate, ServerCertificate, serve_tls};
 
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -31,6 +34,9 @@ pub enum Ended {
 pub enum ProxyError {
     Protocol(Error),
     Io(std::io::Error),
+    /// The TLS handshake with the Viewer failed: a Viewer that does not accept the certificate can
+    /// end it so. No credential was asked for. Only `serve_tls` (feature `tls`) gives this.
+    ViewerTls(std::io::Error),
     /// The Viewer closed the connection before the relay started.
     ViewerClosed,
 }
@@ -155,40 +161,71 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Target<T> {
 }
 
 /// Serves one Viewer on `viewer`, with `tap` looking at every relayed message and told every
-/// [`Event`]. `authenticate` decides VNC authentication from the challenge and the Viewer's
-/// response; a Viewer it rejects is told "Authentication failure". Once the Viewer is through,
-/// `connect` connects to the Target and returns the stream and how to log in to it, or the reason
-/// the Viewer is refused. Then messages are relayed until either side closes.
+/// [`Event`]. `authenticate` decides every login that has credentials: from VNC authentication's
+/// challenge and response, or from a password and perhaps a user name. A Viewer it rejects is told
+/// "Authentication failure". Once the Viewer is through, `connect` connects to the Target and returns
+/// the stream and how to log in to it, or the reason the Viewer is refused. Then messages are relayed
+/// until either side closes.
 ///
 /// However it ends, the last event `tap` is told is [`Event::Closed`], once. It is not told where
 /// the future is dropped before it ends.
 ///
 /// With the feature `tls` or `rsa-aes` it runs on a Tokio runtime, whose blocking threads do the
-/// operating system's check of a certificate and make the Proxy's own RSA key.
+/// operating system's check of a certificate and make the Proxy's own RSA key. A Viewer's RSA-AES
+/// login computes with the host's RSA key on the thread that polls the future.
+///
+/// # Panics
+///
+/// If `config.security` holds a login over TLS
+/// ([`SecurityType::uses_tls`](crate::SecurityType::uses_tls)), which only `serve_tls` (feature
+/// `tls`) can do, and where [`ProxySession::new`] does.
 pub async fn serve<V, T, P, A, AF, C, CF>(
-    viewer: V,
+    mut viewer: V,
     config: ProxyConfig,
     tap: P,
-    authenticate: A,
+    mut authenticate: A,
     connect: C,
 ) -> Result<Ended, ProxyError>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     T: AsyncRead + AsyncWrite + Unpin,
     P: Tap,
-    A: FnMut([u8; CHALLENGE_LEN], [u8; CHALLENGE_LEN]) -> AF,
+    A: FnMut(Credentials) -> AF,
     AF: Future<Output = bool>,
     C: FnOnce() -> CF,
     CF: Future<Output = Result<Target<T>, String>>,
 {
+    assert!(
+        !config.security.iter().any(|login| login.uses_tls()),
+        "a login over TLS needs a certificate: use serve_tls"
+    );
     let mut session = ProxySession::new(config).with_tap(tap);
-    let served = serve_session(viewer, &mut session, authenticate, connect).await;
+    let served = async {
+        match log_viewer_in(&mut viewer, &mut session, &mut authenticate).await? {
+            Reached::TargetNeeded => relay(viewer, &mut session, connect).await,
+            #[cfg(feature = "tls")]
+            Reached::StartTls => unreachable!("no login over TLS is offered"),
+        }
+    }
+    .await;
+    finish(session, served)
+}
+
+fn finish<P: Tap>(
+    mut session: ProxySession<P>,
+    served: Result<Ended, Stopped>,
+) -> Result<Ended, ProxyError> {
     let result = served.map_err(|stopped| match stopped {
         Stopped::Protocol(error) => ProxyError::Protocol(error),
         Stopped::ViewerClosed => ProxyError::ViewerClosed,
         Stopped::ViewerLost(error) => {
             session.viewer_lost(&error.to_string());
             ProxyError::Io(error)
+        }
+        #[cfg(feature = "tls")]
+        Stopped::ViewerTls(error) => {
+            session.viewer_lost(&error.to_string());
+            ProxyError::ViewerTls(error)
         }
         Stopped::TargetLost(error) => {
             session.target_lost(&error.to_string());
@@ -203,56 +240,71 @@ enum Stopped {
     Protocol(Error),
     ViewerClosed,
     ViewerLost(std::io::Error),
+    #[cfg(feature = "tls")]
+    ViewerTls(std::io::Error),
     TargetLost(std::io::Error),
 }
 
-async fn serve_session<V, T, P, A, AF, C, CF>(
+enum Reached {
+    #[cfg(feature = "tls")]
+    StartTls,
+    TargetNeeded,
+}
+
+async fn log_viewer_in<V, P, A, AF>(
+    viewer: &mut V,
+    session: &mut ProxySession<P>,
+    authenticate: &mut A,
+) -> Result<Reached, Stopped>
+where
+    V: AsyncRead + AsyncWrite + Unpin,
+    P: Tap,
+    A: FnMut(Credentials) -> AF,
+    AF: Future<Output = bool>,
+{
+    let mut buf = vec![0u8; READ_BUFFER];
+    flush_viewer(viewer, session).await?;
+    loop {
+        while let Some(event) = next_event(session) {
+            match event {
+                Event::Authenticate(credentials) => {
+                    if authenticate(credentials).await {
+                        session.accept();
+                    } else {
+                        session.reject("Authentication failure");
+                        flush_viewer(viewer, session).await?;
+                        return Err(ended(session));
+                    }
+                }
+                #[cfg(feature = "tls")]
+                Event::StartViewerTls => return Ok(Reached::StartTls),
+                Event::TargetNeeded => return Ok(Reached::TargetNeeded),
+                _ => {}
+            }
+        }
+        let n = read_viewer(viewer, &mut buf).await?;
+        if n == 0 {
+            session.viewer_closed();
+            return Err(Stopped::ViewerClosed);
+        }
+        let received = session.receive_viewer(&buf[..n]);
+        flush_viewer(viewer, session).await?;
+        received.map_err(Stopped::Protocol)?;
+    }
+}
+
+async fn relay<V, T, P, C, CF>(
     mut viewer: V,
     session: &mut ProxySession<P>,
-    mut authenticate: A,
     connect: C,
 ) -> Result<Ended, Stopped>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     T: AsyncRead + AsyncWrite + Unpin,
     P: Tap,
-    A: FnMut([u8; CHALLENGE_LEN], [u8; CHALLENGE_LEN]) -> AF,
-    AF: Future<Output = bool>,
     C: FnOnce() -> CF,
     CF: Future<Output = Result<Target<T>, String>>,
 {
-    let mut buf = vec![0u8; READ_BUFFER];
-    flush_viewer(&mut viewer, session).await?;
-    // The viewer leg, until the Viewer is through security.
-    'viewer: loop {
-        while let Some(event) = next_event(session) {
-            match event {
-                Event::Authenticate {
-                    challenge,
-                    response,
-                } => {
-                    if authenticate(challenge, response).await {
-                        session.accept();
-                    } else {
-                        session.reject("Authentication failure");
-                        flush_viewer(&mut viewer, session).await?;
-                        return Err(ended(session));
-                    }
-                }
-                Event::TargetNeeded => break 'viewer,
-                _ => {}
-            }
-        }
-        let n = viewer.read(&mut buf).await.map_err(Stopped::ViewerLost)?;
-        if n == 0 {
-            session.viewer_closed();
-            return Err(Stopped::ViewerClosed);
-        }
-        session
-            .receive_viewer(&buf[..n])
-            .map_err(Stopped::Protocol)?;
-        flush_viewer(&mut viewer, session).await?;
-    }
     let target = match connect().await {
         Ok(target) => target,
         Err(reason) => {
@@ -276,7 +328,7 @@ where
         judge: target.judge,
         #[cfg(feature = "tls")]
         in_tls: false,
-        viewer_buf: buf,
+        viewer_buf: vec![0u8; READ_BUFFER],
         target_buf: vec![0u8; READ_BUFFER],
     };
     let mut stream = target.stream;
@@ -318,7 +370,7 @@ where
             // Reads are cancel-safe, so whichever completes first is handled and the other is
             // started again; writes happen outside the select.
             let result = tokio::select! {
-                n = self.viewer.read(&mut self.viewer_buf) => match n.map_err(Stopped::ViewerLost)? {
+                n = read_viewer(&mut self.viewer, &mut self.viewer_buf) => match n? {
                     0 => return Ok(Stop::Ended(self.viewer_closed())),
                     n => self.session.receive_viewer(&self.viewer_buf[..n]),
                 },
@@ -405,7 +457,7 @@ where
         loop {
             tokio::select! {
                 done = &mut work => return Ok(Some(done)),
-                n = self.viewer.read(&mut self.viewer_buf) => match n.map_err(Stopped::ViewerLost)? {
+                n = read_viewer(&mut self.viewer, &mut self.viewer_buf) => match n? {
                     0 => return Ok(None),
                     n => self
                         .session
@@ -425,7 +477,14 @@ where
     }
 }
 
-/// rustls gives `UnexpectedEof` where the Target closes without TLS's close_notify.
+async fn read_viewer<V>(viewer: &mut V, buf: &mut [u8]) -> Result<usize, Stopped>
+where
+    V: AsyncRead + Unpin,
+{
+    closed_without_goodbye(viewer.read(buf).await).map_err(Stopped::ViewerLost)
+}
+
+/// rustls gives `UnexpectedEof` where the peer closes without TLS's close_notify.
 fn closed_without_goodbye(read: std::io::Result<usize>) -> std::io::Result<usize> {
     match read {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
@@ -485,6 +544,7 @@ impl std::fmt::Display for ProxyError {
         match self {
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
+            Self::ViewerTls(_) => f.write_str("the TLS handshake with the Viewer failed"),
             Self::ViewerClosed => {
                 f.write_str("the Viewer closed the connection before the relay started")
             }
@@ -497,6 +557,7 @@ impl std::error::Error for ProxyError {
         match self {
             Self::Protocol(e) => e.source(),
             Self::Io(e) => e.source(),
+            Self::ViewerTls(e) => Some(e),
             Self::ViewerClosed => None,
         }
     }

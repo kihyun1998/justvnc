@@ -7,8 +7,8 @@ use justvnc_client::{ClientConfig, Event as ClientEvent};
 use justvnc_proto::client_message;
 use justvnc_proto::vnc_auth;
 use justvnc_server::{
-    CutText, Error, Event, Framebuffer, HandshakeError, Limits, MessageError, Password,
-    PixelFormat, ProtocolVersion, Rect, SecurityType, ServerConfig, ServerSession,
+    Credentials, CutText, Error, Event, Framebuffer, HandshakeError, Limits, MessageError,
+    Password, PixelFormat, ProtocolVersion, Rect, SecurityType, ServerConfig, ServerSession,
 };
 
 const XRGB: PixelFormat = PixelFormat {
@@ -133,6 +133,38 @@ fn a_viewer_sees_the_test_pattern() {
     assert_eq!((pair.server_error, pair.client_error), (None, None));
 }
 
+/// A server that offers `security` alone, and a client that knows its user name and password.
+fn logging_in(version: ProtocolVersion, security: SecurityType) -> Pair {
+    let mut pair = Pair::new(
+        ServerConfig {
+            version,
+            security: vec![security],
+            #[cfg(feature = "rsa-aes")]
+            rsa_aes: Some(rsa_aes::asking_for_a_user_name(true)),
+            ..ServerConfig::default()
+        },
+        ClientConfig {
+            username: Some("alice".into()),
+            password: Some(Password::new("secret")),
+            ..ClientConfig::default()
+        },
+    );
+    pair.password = Some(b"secret");
+    pair
+}
+
+fn assert_shows_the_pattern(pair: &mut Pair, what: &str) {
+    pair.client.request_update(false, whole());
+    pair.pump();
+    assert_eq!(
+        (&pair.server_error, &pair.client_error),
+        (&None, &None),
+        "{what}"
+    );
+    let events = pair.client_events();
+    assert_eq!(picture(&events).pixels(), pattern_picture(0), "{what}");
+}
+
 #[test]
 fn completes_every_version_with_every_security_type() {
     for version in [
@@ -141,26 +173,234 @@ fn completes_every_version_with_every_security_type() {
         ProtocolVersion::V3_8,
     ] {
         for security in [SecurityType::None, SecurityType::VncAuth] {
-            let mut pair = Pair::new(
-                ServerConfig {
-                    version,
-                    security: vec![security],
-                    ..ServerConfig::default()
-                },
-                ClientConfig {
-                    password: Some(Password::new("secret")),
-                    ..ClientConfig::default()
-                },
-            );
-            pair.password = Some(b"secret");
+            let mut pair = logging_in(version, security);
             pair.pump();
 
-            let connected = pair
-                .client_events()
-                .into_iter()
-                .any(|e| matches!(e, ClientEvent::Connected(_)));
-            assert!(connected, "{version:?} {security:?}");
-            assert_eq!(pair.server_error, None, "{version:?} {security:?}");
+            assert_shows_the_pattern(&mut pair, &format!("{version:?} {security:?}"));
+            assert!(!pair.server.is_encrypted());
+        }
+    }
+}
+
+#[test]
+fn logs_a_viewer_in_over_tls() {
+    let logins = [
+        (SecurityType::X509None, None),
+        (
+            SecurityType::X509Vnc,
+            Some(Credentials::VncAuth {
+                challenge: [0x5a; 16],
+                response: vnc_auth::response(b"secret", &[0x5a; 16]),
+            }),
+        ),
+        (
+            SecurityType::X509Plain,
+            Some(Credentials::Password {
+                username: Some("alice".into()),
+                password: Password::new("secret"),
+            }),
+        ),
+    ];
+    for version in [ProtocolVersion::V3_7, ProtocolVersion::V3_8] {
+        for (security, credentials) in logins.clone() {
+            let mut pair = logging_in(version, security);
+            assert!(!pair.server.is_encrypted());
+            pair.pump();
+
+            let mut expected = vec![Event::StartTls];
+            expected.extend(credentials.map(Event::Authenticate));
+            expected.push(Event::Connected { shared: true });
+            assert_eq!(pair.server_events, expected, "{version:?}");
+            assert!(pair.server.is_encrypted() && pair.client.is_encrypted());
+            assert_shows_the_pattern(&mut pair, &format!("{version:?} {security:?}"));
+        }
+    }
+}
+
+#[test]
+fn keeps_what_a_viewer_sends_while_the_host_decides() {
+    for security in [
+        SecurityType::VncAuth,
+        SecurityType::X509Vnc,
+        SecurityType::X509Plain,
+        #[cfg(feature = "rsa-aes")]
+        SecurityType::RsaAes128LoginOnly,
+        #[cfg(feature = "rsa-aes")]
+        SecurityType::RsaAes256LoginOnly,
+    ] {
+        let mut pair = logging_in(ProtocolVersion::V3_8, security);
+        pair.decides = false;
+        pair.pump();
+        // ClientInit, and a key.
+        let early = [&[1][..], &client_message::key_event(true, 0x61)].concat();
+        pair.server.receive(&early, &mut pair.pattern).unwrap();
+        assert_eq!(pair.pattern.keys, [], "{security:?}");
+
+        pair.server.accept(&mut pair.pattern).unwrap();
+
+        assert_eq!(pair.pattern.keys, [(true, 0x61)], "{security:?}");
+    }
+}
+
+#[test]
+fn refuses_a_3_3_viewer_where_only_encrypted_logins_are_offered() {
+    let config = ServerConfig {
+        security: vec![SecurityType::X509Vnc, SecurityType::X509Plain],
+        ..ServerConfig::default()
+    };
+    let mut server = ServerSession::with_challenge(config, [0x5a; 16]);
+    let mut pattern = Pattern::default();
+    server.poll_transmit();
+
+    let result = server.receive(b"RFB 003.003\n", &mut pattern);
+
+    let version = ProtocolVersion::V3_3;
+    let refused = HandshakeError::NoSecurityTypeForVersion { version };
+    assert_eq!(result, Err(Error::Handshake(refused)));
+    let sent = server.poll_transmit().unwrap();
+    // RFC 6143 7.1.2: security type 0, and the reason's length and text. No challenge follows.
+    let (header, reason) = sent.split_at(8);
+    assert_eq!(header[..4], [0; 4]);
+    assert_eq!(header[4..], (reason.len() as u32).to_be_bytes());
+    assert_eq!(server.poll_event(), None);
+}
+
+#[test]
+#[should_panic(expected = "an RSA-AES login needs a key")]
+fn offering_rsa_aes_without_a_key_is_a_mistake_of_the_host() {
+    ServerSession::new(ServerConfig {
+        security: vec![SecurityType::RsaAes128],
+        ..ServerConfig::default()
+    });
+}
+
+#[cfg(feature = "rsa-aes")]
+mod rsa_aes {
+    use justvnc_server::RsaAes;
+
+    use super::common::client::rsa_aes::host_key;
+    use super::*;
+
+    const LOGINS: [(SecurityType, bool); 4] = [
+        (SecurityType::RsaAes128, true),
+        (SecurityType::RsaAes256, true),
+        (SecurityType::RsaAes128LoginOnly, false),
+        (SecurityType::RsaAes256LoginOnly, false),
+    ];
+
+    pub fn asking_for_a_user_name(asks_username: bool) -> RsaAes {
+        RsaAes {
+            key: host_key(),
+            asks_username,
+        }
+    }
+
+    #[test]
+    fn logs_a_viewer_in_and_serves_it() {
+        for version in [ProtocolVersion::V3_7, ProtocolVersion::V3_8] {
+            for (security, encrypts_the_session) in LOGINS {
+                let mut pair = logging_in(version, security);
+                pair.pump();
+
+                let credentials = Credentials::Password {
+                    username: Some("alice".into()),
+                    password: Password::new("secret"),
+                };
+                assert_eq!(
+                    pair.server_events,
+                    [
+                        Event::Authenticate(credentials),
+                        Event::Connected { shared: true }
+                    ],
+                    "{version:?} {security:?}"
+                );
+                assert_eq!(pair.server.is_encrypted(), encrypts_the_session);
+                assert_eq!(pair.client.is_encrypted(), encrypts_the_session);
+                assert_shows_the_pattern(&mut pair, &format!("{version:?} {security:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn asks_for_a_password_alone_where_the_host_wants_no_user_name() {
+        let config = ServerConfig {
+            security: vec![SecurityType::RsaAes256],
+            rsa_aes: Some(asking_for_a_user_name(false)),
+            ..ServerConfig::default()
+        };
+        let client = ClientConfig {
+            username: Some("alice".into()),
+            password: Some(Password::new("secret")),
+            ..ClientConfig::default()
+        };
+        let mut pair = Pair::new(config, client);
+        pair.password = Some(b"secret");
+        pair.pump();
+
+        let credentials = Credentials::Password {
+            username: None,
+            password: Password::new("secret"),
+        };
+        assert_eq!(pair.server_events[0], Event::Authenticate(credentials));
+        assert_eq!(pair.server_events[1], Event::Connected { shared: true });
+    }
+
+    #[test]
+    fn serves_a_viewer_whose_bytes_come_one_at_a_time() {
+        for (security, _) in LOGINS {
+            let mut pair = logging_in(ProtocolVersion::V3_8, security);
+            pair.chunk = 1;
+            pair.pump();
+            pair.client.key_event(true, 0x61);
+            pair.pump();
+
+            assert_eq!(pair.pattern.keys, [(true, 0x61)], "{security:?}");
+            assert_shows_the_pattern(&mut pair, &format!("{security:?}"));
+        }
+    }
+
+    #[test]
+    fn serves_a_viewer_whose_bytes_come_all_at_once() {
+        for (security, _) in LOGINS {
+            let with_the_same_random_numbers = || {
+                let config = ServerConfig {
+                    security: vec![security],
+                    rsa_aes: Some(asking_for_a_user_name(true)),
+                    ..ServerConfig::default()
+                };
+                ServerSession::with_challenge_and_random(config, [0x5a; 16], |bytes| {
+                    bytes.fill(0x77);
+                })
+            };
+            let mut pair = logging_in(ProtocolVersion::V3_8, security);
+            pair.server = with_the_same_random_numbers();
+            pair.pump();
+            pair.client.key_event(true, 0x61);
+            pair.pump();
+            assert_eq!(pair.pattern.keys, [(true, 0x61)], "{security:?}");
+            let (mut server, mut pattern) = (with_the_same_random_numbers(), Pattern::default());
+
+            server.receive(&pair.client_sent, &mut pattern).unwrap();
+            server.accept(&mut pattern).unwrap();
+
+            assert_eq!(pattern.keys, [(true, 0x61)], "{security:?}");
+        }
+    }
+
+    #[test]
+    fn ends_where_a_viewers_message_was_altered_on_its_way() {
+        for security in [SecurityType::RsaAes128, SecurityType::RsaAes256] {
+            let mut pair = logging_in(ProtocolVersion::V3_8, security);
+            pair.pump();
+            pair.client.key_event(true, 0x61);
+            let mut sent = pair.client.poll_transmit().unwrap();
+            *sent.last_mut().unwrap() ^= 1;
+
+            let result = pair.server.receive(&sent, &mut pair.pattern);
+
+            let altered = Error::Message(MessageError::AlteredMessage);
+            assert_eq!(result, Err(altered), "{security:?}");
+            assert_eq!(pair.pattern.keys, [], "{security:?}");
         }
     }
 }
@@ -180,15 +420,11 @@ fn hands_the_challenge_and_response_to_the_host() {
     pair.password = Some(b"secret");
     pair.pump();
 
-    let Some(Event::Authenticate {
-        challenge,
-        response,
-    }) = pair.server_events.first()
-    else {
-        panic!("{:?}", pair.server_events);
+    let credentials = Credentials::VncAuth {
+        challenge: [0x5a; 16],
+        response: vnc_auth::response(b"secret", &[0x5a; 16]),
     };
-    assert_eq!(*challenge, [0x5a; 16]);
-    assert_eq!(*response, vnc_auth::response(b"secret", &[0x5a; 16]));
+    assert_eq!(pair.server_events[0], Event::Authenticate(credentials));
     assert_eq!(pair.server_events[1], Event::Connected { shared: true });
 }
 

@@ -4,7 +4,13 @@ use std::future::Future;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{CHALLENGE_LEN, Error, Event, Framebuffer, Rect, ServerConfig, ServerSession};
+use crate::{Credentials, Error, Event, Framebuffer, Rect, ServerConfig, ServerSession};
+
+#[cfg(feature = "tls")]
+mod tls;
+
+#[cfg(feature = "tls")]
+pub use tls::{InvalidCertificate, MaybeTls, ServerCertificate, accept_tls};
 
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -20,6 +26,9 @@ pub struct Connection<S> {
 pub enum ServeError {
     Protocol(Error),
     Io(std::io::Error),
+    /// The TLS handshake failed: a Viewer that does not accept the certificate can end it so. No
+    /// credential was asked for. Only `accept_tls` (feature `tls`) gives this.
+    Tls(std::io::Error),
     /// The Viewer closed the connection.
     Closed,
 }
@@ -34,9 +43,27 @@ struct Link<S> {
     written: usize,
 }
 
-/// Runs the server handshake over `stream`. `authenticate` decides VNC authentication from
-/// the challenge and the Viewer's response; a Viewer it rejects is told "Authentication
-/// failure", and the error is returned once that has been sent.
+enum Reached {
+    #[cfg(feature = "tls")]
+    StartTls,
+    Connected {
+        shared: bool,
+    },
+}
+
+/// Runs the server handshake over `stream`, for the logins that need no TLS. `authenticate`
+/// decides every one of them that has credentials: from VNC authentication's challenge and response,
+/// or from a password and perhaps a user name. A Viewer it rejects is told "Authentication failure",
+/// and the error is returned once that has been sent.
+///
+/// An RSA-AES login (feature `rsa-aes`) computes with the host's RSA key on the thread that polls
+/// the future.
+///
+/// # Panics
+///
+/// If `config.security` holds a login over TLS
+/// ([`SecurityType::uses_tls`](crate::SecurityType::uses_tls)), which only `accept_tls` (feature
+/// `tls`) can do, and where [`ServerSession::new`] does.
 pub async fn accept<S, F, A, AF>(
     stream: S,
     config: ServerConfig,
@@ -46,41 +73,18 @@ pub async fn accept<S, F, A, AF>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Framebuffer,
-    A: FnMut([u8; CHALLENGE_LEN], [u8; CHALLENGE_LEN]) -> AF,
+    A: FnMut(Credentials) -> AF,
     AF: Future<Output = bool>,
 {
-    let mut link = Link {
-        stream,
-        session: ServerSession::new(config),
-        buf: vec![0u8; READ_BUFFER],
-        outgoing: Vec::new(),
-        written: 0,
-    };
-    link.flush().await?;
-    loop {
-        while let Some(event) = link.session.poll_event() {
-            match event {
-                Event::Authenticate {
-                    challenge,
-                    response,
-                } => {
-                    if authenticate(challenge, response).await {
-                        let accepted = link.session.accept(framebuffer);
-                        link.flush().await?;
-                        accepted.map_err(ServeError::Protocol)?;
-                    } else {
-                        link.session.reject("Authentication failure");
-                        link.flush().await?;
-                        let rejected = link.session.receive(&[], framebuffer);
-                        return Err(ServeError::Protocol(
-                            rejected.expect_err("a rejected session has ended"),
-                        ));
-                    }
-                }
-                Event::Connected { shared } => return Ok(Connection { link, shared }),
-            }
-        }
-        link.read(framebuffer).await?;
+    assert!(
+        !config.security.iter().any(|login| login.uses_tls()),
+        "a login over TLS needs a certificate: use accept_tls"
+    );
+    let mut link = Link::new(stream, config);
+    match link.log_in(framebuffer, &mut authenticate).await? {
+        Reached::Connected { shared } => Ok(Connection { link, shared }),
+        #[cfg(feature = "tls")]
+        Reached::StartTls => unreachable!("no login over TLS is offered"),
     }
 }
 
@@ -140,6 +144,12 @@ impl<S> Connection<S> {
         self.shared
     }
 
+    /// Whether the session is encrypted. A login can protect the credentials and leave the session
+    /// unencrypted: [`ServerSession::is_encrypted`] names those that do.
+    pub fn is_encrypted(&self) -> bool {
+        self.link.session.is_encrypted()
+    }
+
     /// The stream and the session, to keep driving the connection, and bytes taken from the
     /// session that were not written yet.
     pub fn into_parts(self) -> (S, ServerSession, Vec<u8>) {
@@ -149,12 +159,79 @@ impl<S> Connection<S> {
     }
 }
 
+impl<S> Link<S> {
+    fn new(stream: S, config: ServerConfig) -> Self {
+        Self {
+            stream,
+            session: ServerSession::new(config),
+            buf: vec![0u8; READ_BUFFER],
+            outgoing: Vec::new(),
+            written: 0,
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn with_stream<T>(self, stream: T) -> (Link<T>, S) {
+        let link = Link {
+            stream,
+            session: self.session,
+            buf: self.buf,
+            outgoing: self.outgoing,
+            written: self.written,
+        };
+        (link, self.stream)
+    }
+}
+
 impl<S> Link<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    async fn log_in<F, A, AF>(
+        &mut self,
+        framebuffer: &mut F,
+        authenticate: &mut A,
+    ) -> Result<Reached, ServeError>
+    where
+        F: Framebuffer,
+        A: FnMut(Credentials) -> AF,
+        AF: Future<Output = bool>,
+    {
+        self.flush().await?;
+        loop {
+            while let Some(event) = self.session.poll_event() {
+                match event {
+                    Event::Authenticate(credentials) => {
+                        if authenticate(credentials).await {
+                            let accepted = self.session.accept(framebuffer);
+                            self.flush().await?;
+                            accepted.map_err(ServeError::Protocol)?;
+                        } else {
+                            self.session.reject("Authentication failure");
+                            self.flush().await?;
+                            let rejected = self.session.receive(&[], framebuffer);
+                            return Err(ServeError::Protocol(
+                                rejected.expect_err("a rejected session has ended"),
+                            ));
+                        }
+                    }
+                    #[cfg(feature = "tls")]
+                    Event::StartTls => return Ok(Reached::StartTls),
+                    #[cfg(not(feature = "tls"))]
+                    Event::StartTls => unreachable!("no login over TLS is offered"),
+                    Event::Connected { shared } => return Ok(Reached::Connected { shared }),
+                }
+            }
+            self.read(framebuffer).await?;
+        }
+    }
+
     async fn read<F: Framebuffer>(&mut self, framebuffer: &mut F) -> Result<(), ServeError> {
-        let n = self.stream.read(&mut self.buf).await?;
+        let n = match self.stream.read(&mut self.buf).await {
+            // rustls gives this where the Viewer closes without TLS's close_notify.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            read => read?,
+        };
         if n == 0 {
             return Err(ServeError::Closed);
         }
@@ -192,6 +269,7 @@ impl std::fmt::Display for ServeError {
         match self {
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
+            Self::Tls(_) => f.write_str("the TLS handshake failed"),
             Self::Closed => f.write_str("the Viewer closed the connection"),
         }
     }
@@ -202,6 +280,7 @@ impl std::error::Error for ServeError {
         match self {
             Self::Protocol(e) => e.source(),
             Self::Io(e) => e.source(),
+            Self::Tls(e) => Some(e),
             Self::Closed => None,
         }
     }

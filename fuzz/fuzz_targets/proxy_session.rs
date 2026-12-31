@@ -5,7 +5,10 @@
 //! VNC authentication instead of None on the viewer leg; bit 1, the Viewer accepted; bit 2, the
 //! Target given a password; bit 3, the host refuses the Target instead of connecting; bit 4, a Tap
 //! that drops every third Viewer message, replaces SetEncodings, swaps the Target's Bell and
-//! clipboard text, and ends the session at the 200th update piece.
+//! clipboard text, and ends the session at the 200th update piece; bit 5, the encrypted logins
+//! offered on the viewer leg, before the one of bit 0; bit 6, once the Proxy has sent its RSA key,
+//! the target plays the RSA-AES Viewer, and each later chunk from the Viewer is the content of one of
+//! its messages.
 //!
 //! The second flags say how the host logs in to the Target: bit 0, it can judge the Target, so TLS
 //! and RSA-AES may be chosen; bit 1, it accepts the certificate or the key; bit 2, encryption is
@@ -17,6 +20,7 @@
 
 #[path = "../../crates/justvnc-client/tests/common/rsa_aes/crypto.rs"]
 mod crypto;
+mod rsa_aes_viewer;
 
 use std::sync::LazyLock;
 
@@ -28,6 +32,7 @@ use justvnc_proxy::{
     TargetFailure, TargetLogin, TargetMessage, UpdateVerdict, Verdict,
 };
 use libfuzzer_sys::fuzz_target;
+use rsa_aes_viewer::{Messages, Viewer};
 
 /// A Tap whose verdicts change from message to message.
 struct Meddler {
@@ -68,6 +73,9 @@ impl Tap for Meddler {
     }
 }
 
+const ENCRYPTED_LOGINS: u8 = 32;
+const PLAYS_VIEWER: u8 = 64;
+
 const JUDGES: u8 = 1;
 const ACCEPTS: u8 = 2;
 const REQUIRES_ENCRYPTION: u8 = 4;
@@ -80,43 +88,16 @@ const SERVER_RANDOM: [u8; 32] = [0x5a; 32];
 static CLIENT_KEY: LazyLock<ClientKey> =
     LazyLock::new(|| ClientKey::generate(&mut FixedRng::starting_with(&[])));
 
-/// The RSA-AES server, once it has the client's key.
-struct Server {
-    security_type: u8,
-    key: Vec<u8>,
-    sealed: u128,
-}
-
-impl Server {
-    /// Also returns the server's random number and hash. `sent` starts with the client's key
-    /// message.
-    fn new(security_type: u8, server_key: &[u8], sent: &[u8]) -> (Self, Vec<u8>) {
-        let client_key = &sent[..CLIENT_KEY_LEN];
-        let size = crypto::random_len(security_type);
-        let (client_random, server_random) = (&CLIENT_RANDOM[..size], &SERVER_RANDOM[..size]);
-        let mut server = Self {
-            security_type,
-            key: crypto::aes_key(security_type, client_random, server_random),
-            sealed: 0,
-        };
-        let mut reply = crypto::encrypt_random(client_key, server_random);
-        reply.extend(server.seal(&crypto::hash(security_type, server_key, client_key)));
-        (server, reply)
-    }
-
-    fn seal(&mut self, content: &[u8]) -> Vec<u8> {
-        self.sealed += 1;
-        crypto::seal(&self.key, self.sealed - 1, content)
-    }
-
-    fn message(&mut self, content: &[u8]) -> Vec<u8> {
-        // The hash and the question for the credentials.
-        if self.sealed < 2 || crypto::encrypts_session(self.security_type) {
-            self.seal(content)
-        } else {
-            content.to_vec()
-        }
-    }
+/// The RSA-AES server, once it has the client's key, and its random number and hash. `sent` starts with
+/// the client's key message.
+fn play_server(security_type: u8, server_key: &[u8], sent: &[u8]) -> (Messages, Vec<u8>) {
+    let client_key = &sent[..CLIENT_KEY_LEN];
+    let size = crypto::random_len(security_type);
+    let (client_random, server_random) = (&CLIENT_RANDOM[..size], &SERVER_RANDOM[..size]);
+    let mut server = Messages::new(security_type, client_random, server_random);
+    let mut reply = crypto::encrypt_random(client_key, server_random);
+    reply.extend(server.message(&crypto::hash(security_type, server_key, client_key)));
+    (server, reply)
 }
 
 fn everything_for_the_target(proxy: &mut ProxySession<Meddler>) -> Vec<u8> {
@@ -129,25 +110,33 @@ fuzz_target!(|data: &[u8]| {
     let Some((&[flags, login], mut chunks)) = data.split_first_chunk::<2>() else {
         return;
     };
-    let security = if flags & 1 != 0 {
+    let mut security = Vec::new();
+    if flags & ENCRYPTED_LOGINS != 0 {
+        security.extend(rsa_aes_viewer::ENCRYPTED_LOGINS);
+    }
+    security.push(if flags & 1 != 0 {
         SecurityType::VncAuth
     } else {
         SecurityType::None
-    };
-    let mut proxy = ProxySession::with_challenge(
+    });
+    let mut proxy = ProxySession::with_challenge_and_random(
         ProxyConfig {
             version: ProtocolVersion::V3_8,
-            security: vec![security],
+            security,
+            rsa_aes: Some(rsa_aes_viewer::host(true)),
             ..ProxyConfig::default()
         },
         [0x22; 16],
+        rsa_aes_viewer::random,
     )
     .with_tap(Meddler {
         on: flags & 16 != 0,
         count: 0,
     });
     let mut to_target = Vec::new();
-    let mut server: Option<Server> = None;
+    let mut server: Option<Messages> = None;
+    let mut viewer: Option<Viewer> = None;
+    let (mut from_viewer, mut to_viewer) = (Vec::new(), Vec::new());
     while let Some((&header, rest)) = chunks.split_first() {
         let len = usize::from(header & 0x7f).min(rest.len());
         let (bytes, after) = rest.split_at(len);
@@ -158,13 +147,23 @@ fuzz_target!(|data: &[u8]| {
                 None => proxy.receive_target(bytes),
             }
         } else {
-            proxy.receive_viewer(bytes)
+            if from_viewer.len() < 13 {
+                from_viewer.extend(bytes);
+            }
+            match &mut viewer {
+                Some(viewer) => proxy.receive_viewer(&viewer.message(bytes)),
+                None => proxy.receive_viewer(bytes),
+            }
         };
         while let Some(event) = proxy.poll_event() {
             to_target.extend(everything_for_the_target(&mut proxy));
             match event {
-                Event::Authenticate { .. } if flags & 2 != 0 => proxy.accept(),
-                Event::Authenticate { .. } => proxy.reject("no"),
+                Event::StartViewerTls => {
+                    while proxy.poll_viewer().is_some() {}
+                    result = result.and(proxy.viewer_tls_started());
+                }
+                Event::Authenticate(_) if flags & 2 != 0 => proxy.accept(),
+                Event::Authenticate(_) => proxy.reject("no"),
                 Event::TargetNeeded if flags & 8 != 0 => proxy.refuse("unreachable"),
                 Event::TargetNeeded => {
                     proxy.connect_target(TargetLogin {
@@ -190,7 +189,7 @@ fuzz_target!(|data: &[u8]| {
                     let sent = everything_for_the_target(&mut proxy);
                     if login & PLAYS_SERVER != 0 {
                         let security_type = *to_target.last().unwrap();
-                        let (playing, reply) = Server::new(security_type, &key.encoded, &sent);
+                        let (playing, reply) = play_server(security_type, &key.encoded, &sent);
                         server = Some(playing);
                         result = proxy.receive_target(&reply);
                     }
@@ -205,10 +204,28 @@ fuzz_target!(|data: &[u8]| {
                         "logged in to a Target nobody accepted"
                     );
                 }
-                Event::ViewerAuthenticated | Event::Closed { .. } => {}
+                Event::ViewerAuthenticated { encrypted } => {
+                    let chosen = from_viewer.get(12).copied().unwrap_or_default();
+                    let expected = !from_viewer.starts_with(b"RFB 003.003\n")
+                        && rsa_aes_viewer::encrypts(chosen);
+                    assert_eq!(encrypted, expected);
+                }
+                Event::Closed { .. } => {}
             }
         }
-        while proxy.poll_viewer().is_some() {}
+        to_viewer.extend(std::iter::from_fn(|| proxy.poll_viewer()).flatten());
+        if flags & PLAYS_VIEWER != 0
+            && viewer.is_none()
+            && result.is_ok()
+            && let Some((playing, reply)) = Viewer::answering(&from_viewer, &to_viewer)
+        {
+            viewer = Some(playing);
+            assert_eq!(
+                proxy.receive_viewer(&reply),
+                Ok(()),
+                "refused what a Viewer sends"
+            );
+        }
         let sent = everything_for_the_target(&mut proxy);
         if matches!(result, Err(Error::TargetLogin(_))) {
             assert_eq!(sent, [], "sent to a Target that was refused");

@@ -12,6 +12,9 @@ mod limits;
 mod password;
 mod pixel_format;
 mod rect;
+#[cfg(feature = "rsa-aes")]
+mod rsa_aes;
+mod rsa_key;
 mod screen;
 pub mod server;
 mod server_init;
@@ -29,6 +32,7 @@ pub use limits::Limits;
 pub use password::Password;
 pub use pixel_format::{PixelFormat, scale_colour};
 pub use rect::Rect;
+pub use rsa_key::{InvalidRsaKey, RsaAes, RsaKey};
 pub use screen::Screen;
 pub use server_init::{DesktopName, ServerInit};
 pub use server_key::ServerKey;

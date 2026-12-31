@@ -9,8 +9,8 @@ use std::task::{Context, Poll};
 use justvnc_client::{ClientConfig, Event as ClientEvent};
 use justvnc_proxy::tokio::{Ended, ProxyError, Target, serve};
 use justvnc_proxy::{
-    ClientMessage, CloseReason, Error, Event, ForwardAll, HandshakeError, Password, PixelFormat,
-    ProxyConfig, SecurityType, Tap, TargetFailure, Verdict, verify,
+    ClientMessage, CloseReason, Credentials, Error, Event, ForwardAll, HandshakeError, Password,
+    PixelFormat, ProxyConfig, SecurityType, Tap, TargetFailure, Verdict,
 };
 use justvnc_server::{Framebuffer, Rect, ServerConfig};
 use tokio::io::{
@@ -78,7 +78,7 @@ async fn target(listener: TcpListener, pattern: &mut Pattern) {
         ..ServerConfig::default()
     };
     let authenticate =
-        |challenge, response| async move { verify(b"target-secret", &challenge, &response) };
+        |credentials: Credentials| async move { credentials.matches_password(b"target-secret") };
     let mut connection = justvnc_server::tokio::accept(stream, config, pattern, authenticate)
         .await
         .unwrap();
@@ -102,7 +102,7 @@ async fn proxy_with(
         ..ProxyConfig::default()
     };
     let authenticate =
-        |challenge, response| async move { verify(b"token123", &challenge, &response) };
+        |credentials: Credentials| async move { credentials.matches_password(b"token123") };
     let connect = || async move {
         let stream = TcpStream::connect(target)
             .await
@@ -174,7 +174,7 @@ async fn a_viewer_is_told_when_the_target_cannot_be_reached() {
             stream,
             ProxyConfig::default(),
             ForwardAll,
-            |_, _| async { true },
+            |_| async { true },
             connect,
         )
         .await
@@ -204,9 +204,9 @@ async fn a_viewer_is_told_when_the_target_cannot_be_reached() {
 /// owned password, as a host serving many Viewers writes them.
 #[allow(dead_code)]
 fn serve_can_be_spawned(viewer: TcpStream, token: String, target_password: String) {
-    let authenticate = move |challenge, response| {
+    let authenticate = move |credentials: Credentials| {
         let token = token.clone();
-        async move { verify(token.as_bytes(), &challenge, &response) }
+        async move { credentials.matches_password(token.as_bytes()) }
     };
     let connect = move || async move {
         let stream = TcpStream::connect("127.0.0.1:1")
@@ -368,7 +368,7 @@ async fn serve_streams(
         viewer,
         ProxyConfig::default(),
         events.clone(),
-        |_, _| async { false },
+        |_| async { false },
         || async { target.map(|stream| Target::new(stream, "127.0.0.1")) },
     );
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), served)

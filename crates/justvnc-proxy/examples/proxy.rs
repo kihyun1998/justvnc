@@ -2,10 +2,11 @@
 //!
 //! Usage: cargo run -p justvnc-proxy --features tls,rsa-aes --example proxy -- [LISTEN] [TARGET]
 //! (defaults 127.0.0.1:15952 and 127.0.0.1:15900). `--features tokio` alone leaves out the
-//! encrypted logins to the Target.
+//! encrypted logins, of Viewers and to the Target.
 //!
-//! `JUSTVNC_TOKEN` is the password Viewers give, with VNC authentication; without it Viewers get
-//! security type None. `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and
+//! `JUSTVNC_TOKEN` is the password Viewers give. `JUSTVNC_LOGINS` and the variables that go with it
+//! choose their logins: see `logins/mod.rs` beside justvnc-server's `pattern` example.
+//! `JUSTVNC_TARGET_PASSWORD` is the Target's own password, and
 //! `JUSTVNC_TARGET_USERNAME` the user name for a Target that asks for both.
 //!
 //! `JUSTVNC_TARGET_SHA256` is the fingerprint, in hex, of the certificate or the key the Target
@@ -17,6 +18,9 @@
 //! to a directory records each session there, as `<time>-<port>.jvrec`; play one back with
 //! justvnc-record's `replay` example. Each session's events are printed.
 
+#[path = "../../justvnc-server/examples/logins/mod.rs"]
+mod logins;
+
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -24,10 +28,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use justvnc_proxy::tokio::{Target, TargetIdentity, serve};
 use justvnc_proxy::{
-    ClientMessage, Event, ProxyConfig, SecurityType, ServerInit, Tap, TargetMessage, Verdict,
-    verify,
+    ClientMessage, Credentials, Event, ProxyConfig, ServerInit, Tap, TargetMessage, Verdict,
 };
 use justvnc_record::{Direction, RecordingWriter};
+use logins::Logins;
 use tokio::net::{TcpListener, TcpStream};
 
 /// Prints the session's events, drops clipboard text and records the session if asked to.
@@ -102,7 +106,7 @@ impl Tap for Log {
             let _ = writer.flush();
         }
         match event {
-            Event::Authenticate { .. } => {}
+            Event::Authenticate(_) => {}
             Event::TargetConnected { desktop, encrypted } => println!(
                 "{} target connected: {}x{} {:?}, encrypted: {encrypted}",
                 self.peer,
@@ -143,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let listen = args.next().unwrap_or_else(|| "127.0.0.1:15952".into());
     let target = args.next().unwrap_or_else(|| "127.0.0.1:15900".into());
-    let token = std::env::var("JUSTVNC_TOKEN").ok();
+    let logins = Logins::from_env(std::env::var("JUSTVNC_TOKEN").ok())?;
     let target_username = std::env::var("JUSTVNC_TARGET_USERNAME").ok();
     let target_password = std::env::var("JUSTVNC_TARGET_PASSWORD").ok();
     let target_sha256 = std::env::var("JUSTVNC_TARGET_SHA256").ok();
@@ -151,10 +155,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let block_clipboard = std::env::var_os("JUSTVNC_BLOCK_CLIPBOARD").is_some();
     let record_in = std::env::var_os("JUSTVNC_RECORD").map(PathBuf::from);
     let listener = TcpListener::bind(&listen).await?;
-    println!("listening on {listen}, relaying to {target}");
+    println!(
+        "listening on {listen}, offering {:?}, relaying to {target}",
+        logins.security
+    );
     loop {
         let (stream, peer) = listener.accept().await?;
-        let (target, token, record_in) = (target.clone(), token.clone(), record_in.clone());
+        let (target, logins, record_in) = (target.clone(), logins.clone(), record_in.clone());
         let (target_username, target_password, target_sha256) = (
             target_username.clone(),
             target_password.clone(),
@@ -163,16 +170,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             println!("{peer} connected");
             let config = ProxyConfig {
-                security: vec![if token.is_some() {
-                    SecurityType::VncAuth
-                } else {
-                    SecurityType::None
-                }],
+                security: logins.security.clone(),
+                rsa_aes: logins.rsa_aes.clone(),
                 ..ProxyConfig::default()
             };
-            let authenticate = |challenge, response| {
-                let token = token.clone().unwrap_or_default();
-                async move { verify(token.as_bytes(), &challenge, &response) }
+            let authenticate = |credentials: Credentials| {
+                let allowed = logins.allow(&credentials);
+                async move { allowed }
             };
             let connect = || async move {
                 let stream = TcpStream::connect(&target)
@@ -190,20 +194,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     is_the_target(&identity, target_sha256.as_deref())
                 }))
             };
-            match serve(
-                stream,
-                config,
-                Log {
-                    peer,
-                    block_clipboard,
-                    record_in,
-                    recording: None,
-                },
-                authenticate,
-                connect,
-            )
-            .await
-            {
+            let tap = Log {
+                peer,
+                block_clipboard,
+                record_in,
+                recording: None,
+            };
+            #[cfg(feature = "tls")]
+            let served = match logins.certificate.clone() {
+                Some(certificate) => {
+                    use justvnc_proxy::tokio::serve_tls;
+                    serve_tls(stream, certificate, config, tap, authenticate, connect).await
+                }
+                None => serve(stream, config, tap, authenticate, connect).await,
+            };
+            #[cfg(not(feature = "tls"))]
+            let served = serve(stream, config, tap, authenticate, connect).await;
+            match served {
                 Ok(ended) => println!("{peer} {ended:?}"),
                 Err(e) => println!("{peer} ended: {e:?}"),
             }

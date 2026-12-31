@@ -1,8 +1,63 @@
-use justvnc_tls::{Certificate, ServerName, StartTlsError, start_tls};
+use justvnc_tls::{Certificate, ServerName, StartTlsError, accept_tls, start_tls};
+pub use justvnc_tls::{InvalidCertificate, ServerCertificate};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{Ended, Relay, Stop, Stopped, TargetCertificate, TargetIdentity};
-use crate::{Tap, TargetFailure};
+use super::{
+    Ended, ProxyError, Reached, Relay, Stop, Stopped, Target, TargetCertificate, TargetIdentity,
+    finish, log_viewer_in, relay,
+};
+use crate::{Credentials, ProxyConfig, ProxySession, Tap, TargetFailure};
+
+/// As [`serve`](super::serve), for the logins over TLS too: `certificate` is what their Viewers are
+/// shown. The other logins of `config.security` go on without TLS.
+///
+/// Make the certificate once and give each connection a clone. To replace it, make a new one and give
+/// that to the connections that follow: those already made go on with theirs.
+///
+/// # Panics
+///
+/// Where [`ProxySession::new`] does.
+pub async fn serve_tls<V, T, P, A, AF, C, CF>(
+    mut viewer: V,
+    certificate: ServerCertificate,
+    config: ProxyConfig,
+    tap: P,
+    mut authenticate: A,
+    connect: C,
+) -> Result<Ended, ProxyError>
+where
+    V: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: Tap,
+    A: FnMut(Credentials) -> AF,
+    AF: Future<Output = bool>,
+    C: FnOnce() -> CF,
+    CF: Future<Output = Result<Target<T>, String>>,
+{
+    let mut session = ProxySession::new(config).with_tap(tap);
+    let served = async {
+        if let Reached::TargetNeeded =
+            log_viewer_in(&mut viewer, &mut session, &mut authenticate).await?
+        {
+            return relay(viewer, &mut session, connect).await;
+        }
+        let mut viewer = match accept_tls(viewer, &certificate).await {
+            Ok(viewer) => viewer,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                session.viewer_closed();
+                return Err(Stopped::ViewerClosed);
+            }
+            Err(e) => return Err(Stopped::ViewerTls(e)),
+        };
+        session.viewer_tls_started().map_err(Stopped::Protocol)?;
+        match log_viewer_in(&mut viewer, &mut session, &mut authenticate).await? {
+            Reached::TargetNeeded => relay(viewer, &mut session, connect).await,
+            Reached::StartTls => unreachable!("the login asks for TLS once"),
+        }
+    }
+    .await;
+    finish(session, served)
+}
 
 impl<V, P> Relay<'_, V, P>
 where

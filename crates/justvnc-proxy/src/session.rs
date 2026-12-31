@@ -4,12 +4,12 @@ use justvnc_proto::client::ClientHandshake;
 #[cfg(feature = "rsa-aes")]
 use justvnc_proto::client::{ClientKey, rand_core};
 use justvnc_proto::client_message::{self, ClientMessage, ClientMessageReader};
-use justvnc_proto::server::{SecurityType, ServerHandshake, Step};
+use justvnc_proto::server::{Credentials, SecurityType, ServerHandshake, Step};
 use justvnc_proto::server_message::{self, Framed, ServerMessageReader};
 use justvnc_proto::vnc_auth::CHALLENGE_LEN;
 use justvnc_proto::{
-    Channel, HandshakeError, Limits, MessageError, Password, PixelFormat, ProtocolVersion,
-    ServerInit, ServerKey, encoding,
+    AlteredMessage, Channel, HandshakeError, Limits, MessageError, Password, PixelFormat,
+    ProtocolVersion, RsaAes, ServerInit, ServerKey, encoding,
 };
 
 use crate::tap::{ForwardAll, Tap, TargetMessage, UpdateVerdict, Verdict};
@@ -19,8 +19,15 @@ use crate::tap::{ForwardAll, Tap, TargetMessage, UpdateVerdict, Verdict};
 pub struct ProxyConfig {
     /// The highest version offered to the Viewer: 3.3, 3.7 or 3.8.
     pub version: ProtocolVersion,
-    /// The security types offered to the Viewer, most preferred first.
+    /// The logins offered to the Viewer, most preferred first. The Viewer chooses, and may take an
+    /// unencrypted one wherever the list holds one. A list that holds only logins that encrypt the
+    /// session demands encryption: it keeps out every Viewer that has none of them. RFB 3.3 has only
+    /// None and VNC authentication: the first of them is used, and without either a 3.3 Viewer is
+    /// refused before it is asked for a credential.
     pub security: Vec<SecurityType>,
+    /// How RSA-AES logs Viewers in. It is needed where `security` holds one of its logins, and comes
+    /// only with the feature `rsa-aes`.
+    pub rsa_aes: Option<RsaAes>,
     /// The ClientInit shared-flag sent to the Target: whether other clients stay connected.
     pub shared: bool,
     pub limits: Limits,
@@ -31,6 +38,7 @@ impl Default for ProxyConfig {
         Self {
             version: ProtocolVersion::V3_8,
             security: vec![SecurityType::None],
+            rsa_aes: None,
             shared: true,
             limits: Limits::default(),
         }
@@ -64,17 +72,23 @@ pub struct TargetLogin {
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The Viewer answered the VNC authentication challenge. Decide with
-    /// [`ProxySession::accept`] or [`ProxySession::reject`].
+    /// The Viewer chose a login over TLS. The host sends what [`ProxySession::poll_viewer`] still
+    /// has, does the TLS handshake as the server over the same stream, and calls
+    /// [`ProxySession::viewer_tls_started`]. No credential has been asked for yet.
+    StartViewerTls,
+    /// The Viewer sent its credentials. Decide with [`ProxySession::accept`] or
+    /// [`ProxySession::reject`]: for a fixed password, [`Credentials::matches_password`].
     ///
     /// VNC authentication uses only the first 8 bytes of a password. A host that takes one-time
     /// tokens as passwords should make each token's first 8 bytes as random as it can.
-    Authenticate {
-        challenge: [u8; CHALLENGE_LEN],
-        response: [u8; CHALLENGE_LEN],
+    Authenticate(Credentials),
+    /// The Viewer passed security: its credentials were accepted, or it chose a login without any.
+    ViewerAuthenticated {
+        /// Whether the Viewer leg is encrypted: inside TLS, or by RSA-AES. It is not after a login
+        /// that protected the credentials alone ([`SecurityType::RsaAes128LoginOnly`],
+        /// [`SecurityType::RsaAes256LoginOnly`]).
+        encrypted: bool,
     },
-    /// The Viewer passed security: its response was accepted, or it chose None.
-    ViewerAuthenticated,
     /// Follows [`Event::ViewerAuthenticated`]. Connect to the Target and call
     /// [`ProxySession::connect_target`], or [`ProxySession::refuse`] it.
     TargetNeeded,
@@ -196,9 +210,8 @@ enum Phase {
     Relay {
         viewer_reader: ClientMessageReader,
         target_reader: ServerMessageReader,
-        target_channel: Option<Channel>,
-        from_viewer: Vec<u8>,
-        from_target: Vec<u8>,
+        viewer: Leg,
+        target: Leg,
     },
 }
 
@@ -207,7 +220,8 @@ impl ProxySession {
     ///
     /// # Panics
     ///
-    /// If the operating system's random number source fails.
+    /// Where [`ProxySession::with_challenge`] does, and if the operating system's random number source
+    /// fails.
     pub fn new(config: ProxyConfig) -> Self {
         let mut challenge = [0; CHALLENGE_LEN];
         getrandom::fill(&mut challenge).expect("the system random number source works");
@@ -219,13 +233,43 @@ impl ProxySession {
     ///
     /// # Panics
     ///
-    /// If `config.security` is empty or holds more than 255 types.
+    /// If `config.security` is empty, holds more than 255 types, or holds an RSA-AES login while
+    /// `config.rsa_aes` is `None`.
     pub fn with_challenge(config: ProxyConfig, challenge: [u8; CHALLENGE_LEN]) -> Self {
-        let viewer =
-            ServerHandshake::new(config.version, config.security, challenge).confirming_none();
+        #[cfg(feature = "rsa-aes")]
+        return Self::with_challenge_and_random(config, challenge, |bytes| {
+            getrandom::fill(bytes).expect("the system random number source works");
+        });
+        #[cfg(not(feature = "rsa-aes"))]
+        {
+            let viewer = ServerHandshake::new(config.version, config.security, challenge);
+            Self::start(viewer, config.shared, config.limits)
+        }
+    }
+
+    /// As [`ProxySession::with_challenge`], with the host's own random source for RSA-AES on the
+    /// Viewer leg: `random` overwrites the bytes it is given with random ones. The leg's keys come
+    /// from it, so it has to be fit for cryptography.
+    #[cfg(feature = "rsa-aes")]
+    pub fn with_challenge_and_random(
+        config: ProxyConfig,
+        challenge: [u8; CHALLENGE_LEN],
+        random: fn(&mut [u8]),
+    ) -> Self {
+        let (version, security) = (config.version, config.security);
+        let viewer = match config.rsa_aes {
+            Some(rsa_aes) => {
+                ServerHandshake::with_rsa_aes(version, security, challenge, rsa_aes, random)
+            }
+            None => ServerHandshake::new(version, security, challenge),
+        };
+        Self::start(viewer, config.shared, config.limits)
+    }
+
+    fn start(viewer: ServerHandshake, shared: bool, limits: Limits) -> Self {
         Self {
             phase: Phase::Handshake {
-                viewer,
+                viewer: viewer.confirming_none(),
                 target: None,
                 desktop: None,
                 early_target: Vec::new(),
@@ -234,8 +278,8 @@ impl ProxySession {
             },
             tap: ForwardAll,
             closed: false,
-            shared: config.shared,
-            limits: config.limits,
+            shared,
+            limits,
             events: VecDeque::new(),
             to_viewer: Vec::new(),
             to_target: Vec::new(),
@@ -312,19 +356,34 @@ impl<T: Tap> ProxySession<T> {
         self.guarded(|session| session.target_bytes(data))
     }
 
-    /// Accepts the Viewer's response to the last [`Event::Authenticate`]. The Viewer is not told
+    /// The host has TLS up on the Viewer leg: from now on [`ProxySession::receive_viewer`] takes
+    /// decrypted bytes, and what [`ProxySession::poll_viewer`] gives goes out encrypted. Does nothing
+    /// unless the session waits for TLS ([`Event::StartViewerTls`]). Fails where the Viewer had sent
+    /// more before TLS was up ([`HandshakeError::DataBeforeTls`]); the session has then ended.
+    pub fn viewer_tls_started(&mut self) -> Result<(), Error> {
+        if let Phase::Handshake { viewer, .. } = &mut self.phase {
+            viewer.tls_started();
+        }
+        self.receive_viewer(&[])
+    }
+
+    /// Accepts the credentials of the last [`Event::Authenticate`]. The Viewer is not told
     /// until the Target leg is up; [`Event::TargetNeeded`] follows.
     pub fn accept(&mut self) {
-        if let Phase::Handshake { settled, .. } = &mut self.phase
+        if let Phase::Handshake {
+            viewer, settled, ..
+        } = &mut self.phase
             && !*settled
         {
             *settled = true;
-            self.events.push_back(Event::ViewerAuthenticated);
+            let encrypted = viewer.is_encrypted();
+            self.events
+                .push_back(Event::ViewerAuthenticated { encrypted });
             self.events.push_back(Event::TargetNeeded);
         }
     }
 
-    /// Rejects the Viewer's response to the last [`Event::Authenticate`]. A 3.8 Viewer is told
+    /// Rejects the credentials of the last [`Event::Authenticate`]. A 3.8 Viewer is told
     /// `reason`; then the session has ended.
     pub fn reject(&mut self, reason: &str) {
         self.refuse(reason);
@@ -494,13 +553,10 @@ impl<T: Tap> ProxySession<T> {
             }
         }
         match viewer.receive(data).map_err(Error::ViewerHandshake)? {
-            Some(Step::Authenticate {
-                challenge,
-                response,
-            }) => self.events.push_back(Event::Authenticate {
-                challenge,
-                response,
-            }),
+            Some(Step::StartTls) => self.events.push_back(Event::StartViewerTls),
+            Some(Step::Authenticate(credentials)) => {
+                self.events.push_back(Event::Authenticate(credentials));
+            }
             Some(Step::NoAuthentication) => self.accept(),
             Some(Step::ClientInit { .. }) => self.start_relay()?,
             None => {}
@@ -566,9 +622,14 @@ impl<T: Tap> ProxySession<T> {
         viewer.server_init(desktop);
         self.to_viewer.extend(viewer.take_transmit());
         self.to_target.extend(target.take_transmit());
-        let from_viewer = viewer.take_remaining();
-        let from_target = target.take_remaining();
-        let target_channel = target.is_encrypted().then(|| target.take_channel());
+        let viewer = Leg {
+            received: viewer.take_remaining(),
+            channel: viewer.is_encrypted().then(|| viewer.take_channel()),
+        };
+        let target = Leg {
+            received: target.take_remaining(),
+            channel: target.is_encrypted().then(|| target.take_channel()),
+        };
         let desktop = desktop.clone();
         self.tap.relay_started(&desktop);
         self.phase = Phase::Relay {
@@ -579,24 +640,34 @@ impl<T: Tap> ProxySession<T> {
                 desktop.height,
                 self.limits,
             ),
-            target_channel,
-            from_viewer: Vec::new(),
-            from_target: Vec::new(),
+            viewer,
+            target,
         };
-        self.relay_viewer(&from_viewer)?;
-        self.relay_target_messages(&from_target)?;
+        self.relay_viewer(&[])?;
         self.relay_target(&[])
     }
 
     fn relay_viewer(&mut self, data: &[u8]) -> Result<(), Error> {
+        if let Phase::Relay { viewer, .. } = &mut self.phase {
+            viewer.receive(data);
+        }
+        self.relay_viewer_messages()?;
+        while let Phase::Relay { viewer, .. } = &mut self.phase
+            && viewer.decrypt_next().map_err(|e| Error::Viewer(e.into()))?
+        {
+            self.relay_viewer_messages()?;
+        }
+        Ok(())
+    }
+
+    fn relay_viewer_messages(&mut self) -> Result<(), Error> {
         let Self {
             phase:
                 Phase::Relay {
                     viewer_reader,
                     target_reader,
-                    target_channel,
-                    from_viewer,
-                    ..
+                    viewer,
+                    target,
                 },
             tap,
             to_target,
@@ -605,14 +676,13 @@ impl<T: Tap> ProxySession<T> {
         else {
             return Ok(());
         };
-        from_viewer.extend_from_slice(data);
         let mut at = 0;
         let result = (|| {
             while let Some((message, used)) = viewer_reader
-                .next(&from_viewer[at..])
+                .next(&viewer.received[at..])
                 .map_err(Error::Viewer)?
             {
-                let bytes = &from_viewer[at..at + used];
+                let bytes = &viewer.received[at..at + used];
                 at += used;
                 let (message, bytes) = match tap.viewer_message(&message) {
                     Verdict::Forward => (message, Some(bytes)),
@@ -637,43 +707,35 @@ impl<T: Tap> ProxySession<T> {
                     }
                     _ => encoded(),
                 };
-                match target_channel {
-                    Some(channel) => to_target.extend(channel.seal(&forwarded)),
-                    None => to_target.extend_from_slice(&forwarded),
-                }
+                target.send(to_target, &forwarded);
                 tap.forwarded_to_target(&forwarded);
             }
             Ok(())
         })();
-        from_viewer.drain(..at);
+        viewer.received.drain(..at);
         result
     }
 
     fn relay_target(&mut self, data: &[u8]) -> Result<(), Error> {
-        match &mut self.phase {
-            Phase::Relay {
-                target_channel: Some(channel),
-                ..
-            } => channel.receive(data),
-            _ => return self.relay_target_messages(data),
+        if let Phase::Relay { target, .. } = &mut self.phase {
+            target.receive(data);
         }
-        while let Phase::Relay {
-            target_channel: Some(channel),
-            ..
-        } = &mut self.phase
-            && let Some(messages) = channel.read().map_err(|e| Error::Target(e.into()))?
+        self.relay_target_messages()?;
+        while let Phase::Relay { target, .. } = &mut self.phase
+            && target.decrypt_next().map_err(|e| Error::Target(e.into()))?
         {
-            self.relay_target_messages(&messages)?;
+            self.relay_target_messages()?;
         }
         Ok(())
     }
 
-    fn relay_target_messages(&mut self, data: &[u8]) -> Result<(), Error> {
+    fn relay_target_messages(&mut self) -> Result<(), Error> {
         let Self {
             phase:
                 Phase::Relay {
                     target_reader,
-                    from_target,
+                    viewer,
+                    target,
                     ..
                 },
             tap,
@@ -683,22 +745,21 @@ impl<T: Tap> ProxySession<T> {
         else {
             return Ok(());
         };
-        from_target.extend_from_slice(data);
         let mut at = 0;
         let result = (|| {
             while let Some((framed, used)) = target_reader
-                .next(&from_target[at..])
+                .next(&target.received[at..])
                 .map_err(Error::Target)?
             {
-                let bytes = &from_target[at..at + used];
+                let bytes = &target.received[at..at + used];
                 at += used;
                 let message = match framed {
                     Framed::Bell => TargetMessage::Bell,
                     Framed::CutText(text) => TargetMessage::CutText(text),
                     piece => match tap.target_update(&piece) {
                         UpdateVerdict::Forward => {
-                            to_viewer.extend_from_slice(bytes);
                             if !bytes.is_empty() {
+                                viewer.send(to_viewer, bytes);
                                 tap.forwarded_to_viewer(bytes);
                             }
                             continue;
@@ -715,13 +776,44 @@ impl<T: Tap> ProxySession<T> {
                     }
                     Verdict::End(reason) => return Err(Error::Ended(reason)),
                 };
-                to_viewer.extend_from_slice(&forwarded);
+                viewer.send(to_viewer, &forwarded);
                 tap.forwarded_to_viewer(&forwarded);
             }
             Ok(())
         })();
-        from_target.drain(..at);
+        target.received.drain(..at);
         result
+    }
+}
+
+#[derive(Debug)]
+struct Leg {
+    channel: Option<Channel>,
+    received: Vec<u8>,
+}
+
+impl Leg {
+    fn receive(&mut self, data: &[u8]) {
+        match &mut self.channel {
+            Some(channel) => channel.receive(data),
+            None => self.received.extend_from_slice(data),
+        }
+    }
+
+    fn decrypt_next(&mut self) -> Result<bool, AlteredMessage> {
+        let Some(channel) = &mut self.channel else {
+            return Ok(false);
+        };
+        let decrypted = channel.read()?;
+        self.received.extend(decrypted.iter().flatten());
+        Ok(decrypted.is_some())
+    }
+
+    fn send(&mut self, waiting: &mut Vec<u8>, message: &[u8]) {
+        match &mut self.channel {
+            Some(channel) => waiting.extend(channel.seal(message)),
+            None => waiting.extend_from_slice(message),
+        }
     }
 }
 

@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 
 use justvnc_proto::client_message::{ClientMessage, ClientMessageReader};
-use justvnc_proto::server::{SecurityType, ServerHandshake, Step};
+use justvnc_proto::server::{Credentials, SecurityType, ServerHandshake, Step};
 use justvnc_proto::vnc_auth::CHALLENGE_LEN;
 use justvnc_proto::{
-    DesktopName, HandshakeError, Limits, MessageError, PixelFormat, ProtocolVersion, Rect,
-    ServerInit, encoding, server_message,
+    Channel, DesktopName, HandshakeError, Limits, MessageError, PixelFormat, ProtocolVersion, Rect,
+    RsaAes, ServerInit, encoding, server_message,
 };
 
 use crate::Framebuffer;
@@ -17,8 +17,15 @@ use crate::region::{Region, clip};
 pub struct ServerConfig {
     /// The highest version offered: 3.3, 3.7 or 3.8.
     pub version: ProtocolVersion,
-    /// The security types offered, most preferred first. Under 3.3 the first is used.
+    /// The logins offered, most preferred first. The Viewer chooses, and may take an unencrypted one
+    /// wherever the list holds one. A list that holds only logins that encrypt the session demands
+    /// encryption: it keeps out every Viewer that has none of them. RFB 3.3 has only None and VNC
+    /// authentication: the first of them is used, and without either a 3.3 Viewer is refused before
+    /// it is asked for a credential.
     pub security: Vec<SecurityType>,
+    /// How RSA-AES logs Viewers in. It is needed where `security` holds one of its logins, and comes
+    /// only with the feature `rsa-aes`.
+    pub rsa_aes: Option<RsaAes>,
     /// The desktop name sent in ServerInit.
     pub name: DesktopName,
     pub limits: Limits,
@@ -29,6 +36,7 @@ impl Default for ServerConfig {
         Self {
             version: ProtocolVersion::V3_8,
             security: vec![SecurityType::None],
+            rsa_aes: None,
             name: DesktopName::new(b"justvnc".to_vec()),
             limits: Limits::default(),
         }
@@ -38,16 +46,16 @@ impl Default for ServerConfig {
 /// What the session reports to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The Viewer answered the VNC authentication challenge. Decide with
-    /// [`ServerSession::accept`] or [`ServerSession::reject`]: for a fixed password,
-    /// `justvnc_server::verify(password, &challenge, &response)`.
+    /// The Viewer sent its credentials. Decide with [`ServerSession::accept`] or
+    /// [`ServerSession::reject`]: for a fixed password, [`Credentials::matches_password`].
     ///
     /// VNC authentication uses only the first 8 bytes of a password. A host that takes one-time
     /// tokens as passwords should make each token's first 8 bytes as random as it can.
-    Authenticate {
-        challenge: [u8; CHALLENGE_LEN],
-        response: [u8; CHALLENGE_LEN],
-    },
+    Authenticate(Credentials),
+    /// The Viewer chose a login over TLS. The host sends what [`ServerSession::poll_transmit`]
+    /// still has, does the TLS handshake as the server over the same stream, and calls
+    /// [`ServerSession::tls_started`]. No credential has been asked for yet.
+    StartTls,
     /// The handshake completed; `shared` is the Viewer's ClientInit shared-flag.
     Connected { shared: bool },
 }
@@ -72,7 +80,8 @@ pub struct ServerSession {
     name: DesktopName,
     limits: Limits,
     events: VecDeque<Event>,
-    transmit: Vec<u8>,
+    handshake_sent: Vec<u8>,
+    unsealed: Vec<u8>,
     failed: Option<Error>,
     /// An incremental request waiting for a change.
     pending: Option<Rect>,
@@ -97,6 +106,8 @@ enum Phase {
     Messages {
         reader: ClientMessageReader,
         received: Vec<u8>,
+        channel: Channel,
+        encrypted: bool,
     },
 }
 
@@ -105,7 +116,8 @@ impl ServerSession {
     ///
     /// # Panics
     ///
-    /// If the operating system's random number source fails.
+    /// Where [`ServerSession::with_challenge`] does, and if the operating system's random number
+    /// source fails.
     pub fn new(config: ServerConfig) -> Self {
         let mut challenge = [0; CHALLENGE_LEN];
         getrandom::fill(&mut challenge).expect("the system random number source works");
@@ -117,18 +129,47 @@ impl ServerSession {
     ///
     /// # Panics
     ///
-    /// If `config.security` is empty or holds more than 255 types.
+    /// If `config.security` is empty, holds more than 255 types, or holds an RSA-AES login while
+    /// `config.rsa_aes` is `None`.
     pub fn with_challenge(config: ServerConfig, challenge: [u8; CHALLENGE_LEN]) -> Self {
+        #[cfg(feature = "rsa-aes")]
+        return Self::with_challenge_and_random(config, challenge, |bytes| {
+            getrandom::fill(bytes).expect("the system random number source works");
+        });
+        #[cfg(not(feature = "rsa-aes"))]
+        {
+            let handshake = ServerHandshake::new(config.version, config.security, challenge);
+            Self::start(handshake, config.name, config.limits)
+        }
+    }
+
+    /// As [`ServerSession::with_challenge`], with the host's own random source for RSA-AES:
+    /// `random` overwrites the bytes it is given with random ones. The session's keys come from it,
+    /// so it has to be fit for cryptography.
+    #[cfg(feature = "rsa-aes")]
+    pub fn with_challenge_and_random(
+        config: ServerConfig,
+        challenge: [u8; CHALLENGE_LEN],
+        random: fn(&mut [u8]),
+    ) -> Self {
+        let (version, security) = (config.version, config.security);
+        let handshake = match config.rsa_aes {
+            Some(rsa_aes) => {
+                ServerHandshake::with_rsa_aes(version, security, challenge, rsa_aes, random)
+            }
+            None => ServerHandshake::new(version, security, challenge),
+        };
+        Self::start(handshake, config.name, config.limits)
+    }
+
+    fn start(handshake: ServerHandshake, name: DesktopName, limits: Limits) -> Self {
         Self {
-            phase: Phase::Handshake(ServerHandshake::new(
-                config.version,
-                config.security,
-                challenge,
-            )),
-            name: config.name,
-            limits: config.limits,
+            phase: Phase::Handshake(handshake),
+            name,
+            limits,
             events: VecDeque::new(),
-            transmit: Vec::new(),
+            handshake_sent: Vec::new(),
+            unsealed: Vec::new(),
             failed: None,
             pending: None,
             damaged: Region::default(),
@@ -158,7 +199,17 @@ impl ServerSession {
         result
     }
 
-    /// Accepts the response of the last [`Event::Authenticate`], and goes on with any bytes
+    /// The host has TLS up: what [`ServerSession::receive`] takes from now on is decrypted, and what
+    /// [`ServerSession::poll_transmit`] gives goes out encrypted. Does nothing unless the session
+    /// waits for TLS ([`Event::StartTls`]).
+    pub fn tls_started<F: Framebuffer>(&mut self, framebuffer: &mut F) -> Result<(), Error> {
+        if let Phase::Handshake(handshake) = &mut self.phase {
+            handshake.tls_started();
+        }
+        self.receive(&[], framebuffer)
+    }
+
+    /// Accepts the credentials of the last [`Event::Authenticate`], and goes on with any bytes
     /// already received.
     pub fn accept<F: Framebuffer>(&mut self, framebuffer: &mut F) -> Result<(), Error> {
         if let Phase::Handshake(handshake) = &mut self.phase {
@@ -167,7 +218,7 @@ impl ServerSession {
         self.receive(&[], framebuffer)
     }
 
-    /// Rejects the response of the last [`Event::Authenticate`]. A 3.8 Viewer is told `reason`;
+    /// Rejects the credentials of the last [`Event::Authenticate`]. A 3.8 Viewer is told `reason`;
     /// then the session has ended, and the host closes the connection once the bytes are sent.
     pub fn reject(&mut self, reason: &str) {
         if let Phase::Handshake(handshake) = &mut self.phase {
@@ -242,11 +293,14 @@ impl ServerSession {
 
     /// Next bytes to send to the Viewer, if any.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
-        let mut bytes = match &mut self.phase {
+        let bytes = match &mut self.phase {
             Phase::Handshake(handshake) => handshake.take_transmit(),
-            Phase::Messages { .. } => Vec::new(),
+            Phase::Messages { .. } if !self.handshake_sent.is_empty() => {
+                std::mem::take(&mut self.handshake_sent)
+            }
+            Phase::Messages { .. } if self.unsealed.is_empty() => return None,
+            Phase::Messages { channel, .. } => channel.seal(&std::mem::take(&mut self.unsealed)),
         };
-        bytes.append(&mut self.transmit);
         (!bytes.is_empty()).then_some(bytes)
     }
 
@@ -255,53 +309,69 @@ impl ServerSession {
         self.events.pop_front()
     }
 
+    /// Whether the session is encrypted: inside TLS, or by RSA-AES. It is not after a login that
+    /// protected the credentials alone ([`SecurityType::RsaAes128LoginOnly`],
+    /// [`SecurityType::RsaAes256LoginOnly`]).
+    pub fn is_encrypted(&self) -> bool {
+        match &self.phase {
+            Phase::Handshake(handshake) => handshake.is_encrypted(),
+            Phase::Messages { encrypted, .. } => *encrypted,
+        }
+    }
+
     fn process<F: Framebuffer>(&mut self, data: &[u8], framebuffer: &mut F) -> Result<(), Error> {
-        let data = match &mut self.phase {
-            Phase::Handshake(handshake) => {
-                match handshake.receive(data).map_err(Error::Handshake)? {
-                    Some(Step::Authenticate {
-                        challenge,
-                        response,
-                    }) => {
-                        self.events.push_back(Event::Authenticate {
-                            challenge,
-                            response,
-                        });
-                        return Ok(());
-                    }
-                    Some(Step::NoAuthentication) => {
-                        unreachable!("the session's handshake does not confirm None")
-                    }
-                    Some(Step::ClientInit { shared }) => {
-                        let format = framebuffer.pixel_format();
-                        if !format.true_colour || !format.is_valid() {
-                            return Err(Error::UnsupportedPixelFormat(format));
-                        }
-                        let (width, height) = framebuffer.size();
-                        self.size = (width, height);
-                        handshake.server_init(&ServerInit {
-                            width,
-                            height,
-                            pixel_format: format,
-                            name: self.name.clone(),
-                        });
-                        self.events.push_back(Event::Connected { shared });
-                    }
-                    None => return Ok(()),
+        let handshake = match &mut self.phase {
+            Phase::Handshake(handshake) => handshake,
+            Phase::Messages { channel, .. } => {
+                channel.receive(data);
+                return self.read_channel(framebuffer);
+            }
+        };
+        match handshake.receive(data).map_err(Error::Handshake)? {
+            Some(Step::Authenticate(credentials)) => {
+                self.events.push_back(Event::Authenticate(credentials));
+            }
+            Some(Step::StartTls) => self.events.push_back(Event::StartTls),
+            Some(Step::NoAuthentication) => {
+                unreachable!("the session's handshake does not confirm None")
+            }
+            Some(Step::ClientInit { shared }) => {
+                let format = framebuffer.pixel_format();
+                if !format.true_colour || !format.is_valid() {
+                    return Err(Error::UnsupportedPixelFormat(format));
                 }
+                let (width, height) = framebuffer.size();
+                self.size = (width, height);
+                handshake.server_init(&ServerInit {
+                    width,
+                    height,
+                    pixel_format: format,
+                    name: self.name.clone(),
+                });
+                self.events.push_back(Event::Connected { shared });
                 let remaining = handshake.take_remaining();
-                let mut bytes = handshake.take_transmit();
-                bytes.append(&mut self.transmit);
-                self.transmit = bytes;
+                self.handshake_sent = handshake.take_transmit();
                 self.phase = Phase::Messages {
                     reader: ClientMessageReader::new(self.limits),
                     received: Vec::new(),
+                    encrypted: handshake.is_encrypted(),
+                    channel: handshake.take_channel(),
                 };
-                remaining
+                self.read_messages(&remaining, framebuffer)?;
+                self.read_channel(framebuffer)?;
             }
-            Phase::Messages { .. } => data.to_vec(),
-        };
-        self.read_messages(&data, framebuffer)
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn read_channel<F: Framebuffer>(&mut self, framebuffer: &mut F) -> Result<(), Error> {
+        while let Phase::Messages { channel, .. } = &mut self.phase
+            && let Some(messages) = channel.read().map_err(|e| Error::Message(e.into()))?
+        {
+            self.read_messages(&messages, framebuffer)?;
+        }
+        Ok(())
     }
 
     fn read_messages<F: Framebuffer>(
@@ -309,7 +379,10 @@ impl ServerSession {
         data: &[u8],
         framebuffer: &mut F,
     ) -> Result<(), Error> {
-        let Phase::Messages { reader, received } = &mut self.phase else {
+        let Phase::Messages {
+            reader, received, ..
+        } = &mut self.phase
+        else {
             return Ok(());
         };
         received.extend_from_slice(data);
@@ -391,9 +464,9 @@ impl ServerSession {
             width,
             height,
         };
-        self.transmit
+        self.unsealed
             .extend_from_slice(&server_message::framebuffer_update(1));
-        self.transmit
+        self.unsealed
             .extend_from_slice(&server_message::rectangle(whole, encoding::DESKTOP_SIZE));
         self.resized = false;
         if width > 0 && height > 0 {
@@ -407,13 +480,13 @@ impl ServerSession {
         let copy = self.copy.take();
         let count = u16::try_from(rects.len() + usize::from(copy.is_some()))
             .expect("a region holds few rectangles");
-        self.transmit
+        self.unsealed
             .extend_from_slice(&server_message::framebuffer_update(count));
         if let Some((rect, src_x, src_y)) = copy {
-            self.transmit
+            self.unsealed
                 .extend_from_slice(&server_message::rectangle(rect, encoding::COPY_RECT));
-            self.transmit.extend_from_slice(&src_x.to_be_bytes());
-            self.transmit.extend_from_slice(&src_y.to_be_bytes());
+            self.unsealed.extend_from_slice(&src_x.to_be_bytes());
+            self.unsealed.extend_from_slice(&src_y.to_be_bytes());
         }
         let native = framebuffer.pixel_format();
         let format = self.format.unwrap_or(native);
@@ -426,9 +499,9 @@ impl ServerSession {
                 expected,
                 "Framebuffer::read returned the wrong number of bytes for {rect:?}"
             );
-            self.transmit
+            self.unsealed
                 .extend_from_slice(&server_message::rectangle(rect, encoding::RAW));
-            self.transmit
+            self.unsealed
                 .extend_from_slice(&convert(&pixels, &native, &format));
         }
     }

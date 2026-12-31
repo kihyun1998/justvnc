@@ -4,7 +4,8 @@
         feature = "server",
         feature = "proxy",
         feature = "tokio",
-        feature = "tls"
+        feature = "tls",
+        feature = "rsa-aes"
     ),
     doc = include_str!("../../../README.md")
 )]

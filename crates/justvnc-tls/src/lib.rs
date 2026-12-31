@@ -1,5 +1,8 @@
-//! TLS to a VNC server over a Tokio stream, with rustls: what the client role and the Proxy share
-//! for VeNCrypt's certificate subtypes.
+//! TLS over a Tokio stream, with rustls, for VeNCrypt's certificate subtypes: what the client role,
+//! the server role and the Proxy share.
+
+mod maybe_tls;
+mod server;
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -12,8 +15,10 @@ use rustls::pki_types::{self, CertificateDer, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
-pub use tokio_rustls::client::TlsStream;
+pub use maybe_tls::MaybeTls;
+pub use server::{InvalidCertificate, ServerCertificate, accept_tls};
 
 /// The DNS name or the IP address a server was reached by.
 #[derive(Debug, Clone, PartialEq, Eq)]

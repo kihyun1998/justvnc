@@ -5,7 +5,7 @@
 use justvnc_proto::server_message::{Framed, ServerMessageReader};
 use justvnc_server::{
     CutText, Event, Framebuffer, Limits, PixelFormat, Rect, SecurityType, ServerConfig,
-    ServerSession, verify,
+    ServerSession,
 };
 
 const VIEWER: &[u8] = include_bytes!("fixtures/tightvnc-viewer-3.8-vncauth.viewer.bin");
@@ -73,14 +73,10 @@ fn serves_what_tightvnc_viewer_sent() {
     let mut sent = Vec::new();
 
     session.receive(VIEWER, &mut recorder).unwrap();
-    let Some(Event::Authenticate {
-        challenge,
-        response,
-    }) = session.poll_event()
-    else {
+    let Some(Event::Authenticate(credentials)) = session.poll_event() else {
         panic!("no authentication");
     };
-    assert!(verify(b"justvnc", &challenge, &response));
+    assert!(credentials.matches_password(b"justvnc"));
     session.accept(&mut recorder).unwrap();
     while let Some(bytes) = session.poll_transmit() {
         sent.extend(bytes);

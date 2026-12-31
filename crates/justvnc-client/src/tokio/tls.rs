@@ -1,11 +1,8 @@
 //! TLS for the tokio driver, with rustls: VeNCrypt's certificate subtypes.
 
-use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
-use justvnc_tls::{Certificate, ServerName, StartTlsError, TlsStream, start_tls};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+pub use justvnc_tls::MaybeTls;
+use justvnc_tls::{Certificate, ServerName, StartTlsError, start_tls};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{ConnectError, Connection, READ_BUFFER, finish_handshake, next_event};
 use crate::{ClientConfig, ClientSession, Event, Host, ServerKey};
@@ -31,18 +28,6 @@ pub enum UntrustedIdentity {
     /// An RSA key (RSA-AES), which nothing ever vouches for. Comes only with the feature
     /// `rsa-aes`.
     ServerKey(ServerKey),
-}
-
-/// The stream of a [`connect_tls`] connection: TLS over `S` where the login went through one, and
-/// `S` alone otherwise. RSA-AES encrypts over `S` alone, so [`Connection::is_encrypted`] can be
-/// `true` for either.
-#[derive(Debug)]
-pub struct MaybeTls<S>(Transport<S>);
-
-#[derive(Debug)]
-enum Transport<S> {
-    Plain(S),
-    Tls(Box<TlsStream<S>>),
 }
 
 /// Runs the client handshake over `stream`, in TLS where the server has a certificate. With the
@@ -114,17 +99,17 @@ where
                     }
                 }
                 session.tls_started();
-                MaybeTls(Transport::Tls(Box::new(stream)))
+                MaybeTls::tls(stream)
             }
             #[cfg(feature = "rsa-aes")]
             Event::ServerKey(key) => {
                 let accepted = accept_untrusted(UntrustedIdentity::ServerKey(key));
                 session = super::rsa_aes::go_on_if_accepted(session, accepted).await?;
-                MaybeTls(Transport::Plain(stream))
+                MaybeTls::plain(stream)
             }
             Event::Connected(desktop) => {
                 return Ok(Connection {
-                    stream: MaybeTls(Transport::Plain(stream)),
+                    stream: MaybeTls::plain(stream),
                     session,
                     desktop,
                     buf,
@@ -141,56 +126,6 @@ impl From<StartTlsError> for ConnectError {
         match e {
             StartTlsError::Closed => Self::Closed,
             StartTlsError::Handshake(e) => Self::Tls(e),
-        }
-    }
-}
-
-impl<S> MaybeTls<S> {
-    /// The stream that was given to [`connect_tls`]. Reading or writing it directly breaks TLS.
-    pub fn get_ref(&self) -> &S {
-        match &self.0 {
-            Transport::Plain(stream) => stream,
-            Transport::Tls(stream) => stream.get_ref().0,
-        }
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaybeTls<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match &mut self.0 {
-            Transport::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Transport::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
-        }
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaybeTls<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match &mut self.0 {
-            Transport::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Transport::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.0 {
-            Transport::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Transport::Tls(stream) => Pin::new(stream).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.0 {
-            Transport::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Transport::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }

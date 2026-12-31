@@ -53,7 +53,7 @@ fn serve_viewer(
         viewer,
         ProxyConfig::default(),
         tap,
-        |_, _| async { false },
+        |_| async { false },
         || async { Ok(target) },
     ));
     (served, events)
@@ -688,7 +688,7 @@ mod rsa_aes {
             proxy,
             ProxyConfig::default(),
             events.clone(),
-            |_, _| async { false },
+            |_| async { false },
             || async { Ok(with_user(target).judged_by(|_| async { true })) },
         );
         let played = async {
@@ -741,7 +741,7 @@ mod rsa_aes {
             proxy,
             ProxyConfig::default(),
             Events::default(),
-            |_, _| async { false },
+            |_| async { false },
             || async { Ok(target) },
         ));
         let mut server = pin!(async {

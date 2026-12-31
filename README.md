@@ -17,14 +17,14 @@ Nothing is on by default. Turn on the roles you use:
 | `record` | `justvnc::record`: Recordings of sessions, written and read; with `client`, replayed |
 | `frames` | Recordings exported as PNG keyframes and changed regions, with an index |
 | `tokio` | the Tokio drivers of whichever roles are on |
-| `tls` | TLS for the Tokio drivers of the client role and of the Proxy's connection to its Target, with rustls; includes those drivers |
-| `rsa-aes` | RSA-AES (RA2) logins for the client role and the Proxy's connection to its Target, for servers with an RSA key and no certificate, in pure Rust |
+| `tls` | TLS for the Tokio drivers of whichever roles are on, with rustls; includes those drivers |
+| `rsa-aes` | RSA-AES (RA2) logins for whichever roles are on: encryption with an RSA key and no certificate, in pure Rust |
 | `ms-logon` | MS-Logon II, III and IV logins for the client role, for UltraVNC servers that take a Windows account, in pure Rust |
 | `jpeg` | Tight JPEG for the client role and the decoder, in pure Rust |
 
 `justvnc::proto`, the handshakes, messages and framing, is always there.
 
-Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, in the client role and from the Proxy to its Target VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256), and in the client role UltraVNC's MS-Logon II, III and IV; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
+Supported: RFB 3.3, 3.7 and 3.8; security types None and VNC authentication, VeNCrypt with a server certificate (X509None, X509Vnc, X509Plain) and RSA-AES (RA2, RA2_256, RA2ne, RA2ne_256) in every role, and in the client role UltraVNC's MS-Logon II, III and IV; Raw, CopyRect, ZRLE and Tight (JPEG with `jpeg`), with DesktopSize and LastRect; clipboard text in Latin-1, and in the client role as UTF-8 where the server has Extended Clipboard; the cursor's shape, requests for another desktop size, continuous updates and key positions (QEMU Extended Key Event) in the client role.
 
 ## Client
 
@@ -171,9 +171,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:5900").await?;
     let (stream, _) = listener.accept().await?;
     let mut screen = Grey;
-    // With SecurityType::VncAuth in the config, decide with justvnc::server::verify.
+    // With SecurityType::VncAuth in the config, decide with Credentials::matches_password.
     let mut connection =
-        accept(stream, ServerConfig::default(), &mut screen, |_, _| async { true }).await?;
+        accept(stream, ServerConfig::default(), &mut screen, |_| async { true }).await?;
     loop {
         connection.serve(&mut screen).await?;
     }
@@ -181,6 +181,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Report changed pixels with `Connection::damage`, moved ones with `copy`, and a new size with `resize`; `serve` and these can share a `tokio::select!`.
+
+### Encrypted logins
+
+`ServerConfig::security` is the list of logins the server offers. With the `tls` feature it can hold the ones over TLS, for which `accept_tls` takes your certificate, and with the `rsa-aes` feature the RSA-AES ones, which need only an RSA key:
+
+```toml
+justvnc = { version = "0.0.0", features = ["server", "tls", "rsa-aes"] }
+```
+
+```rust,no_run
+use justvnc::server::tokio::{ServerCertificate, ServeError, accept_tls};
+use justvnc::server::{Credentials, Framebuffer, RsaAes, RsaKey, SecurityType, ServerConfig};
+use tokio::net::TcpStream;
+
+/// Reads what every connection shares, once.
+fn identity() -> Result<(ServerCertificate, RsaKey), Box<dyn std::error::Error>> {
+    let certificate = ServerCertificate::from_pem(
+        &std::fs::read_to_string("cert.pem")?,
+        &std::fs::read_to_string("key.pem")?,
+    )?;
+    let key = RsaKey::from_pem(&std::fs::read_to_string("rsa.pem")?)?;
+    println!("RSA key: {}", key.server_key().fingerprint);
+    Ok((certificate, key))
+}
+
+async fn serve(
+    stream: TcpStream,
+    certificate: ServerCertificate,
+    key: RsaKey,
+    screen: &mut impl Framebuffer,
+) -> Result<(), ServeError> {
+    let config = ServerConfig {
+        security: vec![SecurityType::X509Plain, SecurityType::RsaAes256],
+        rsa_aes: Some(RsaAes { key, asks_username: true }),
+        ..ServerConfig::default()
+    };
+    let authenticate = |credentials: Credentials| async move {
+        let alice = matches!(
+            &credentials,
+            Credentials::Password { username: Some(name), .. } if name == "alice"
+        );
+        alice && credentials.matches_password(b"secret")
+    };
+    let mut connection = accept_tls(stream, certificate, config, screen, authenticate).await?;
+    assert!(connection.is_encrypted());
+    loop {
+        connection.serve(screen).await?;
+    }
+}
+```
+
+| `SecurityType` | The Viewer gives | The session is encrypted |
+|---|---|---|
+| `None` | nothing | no |
+| `VncAuth` | a password, of which 8 bytes count | no |
+| `X509None`, `X509Vnc`, `X509Plain` | nothing, as `VncAuth`, a user name and a password | yes, with TLS |
+| `RsaAes128`, `RsaAes256` (RA2, RA2_256) | a password, and a user name where `asks_username` is set | yes |
+| `RsaAes128LoginOnly`, `RsaAes256LoginOnly` (RA2ne, RA2ne_256) | the same | no, the login alone |
+
+- The Viewer chooses from the list, so it may take an unencrypted login wherever the list holds one. A list that holds only logins that encrypt the session demands encryption. A Viewer that has none of them, one that speaks RFB 3.3 among them, is then turned away before it is asked for a credential.
+- After RA2ne and RA2ne_256 the session is not encrypted: what is typed and what is on the screen can be read on the network. `Connection::is_encrypted` is `false` after them.
+- One function decides every login that has credentials. `Credentials::matches_password` checks the password in whichever form it came, but not the user name.
+- A clone of a `ServerCertificate` or an `RsaKey` shares the one certificate or key. To replace a certificate, make a new one and give it to the connections that follow; those already made go on with theirs. Making and renewing certificates is up to you.
+- Nothing vouches for an RSA key: a Viewer shows its fingerprint, `ServerKey::fingerprint`, to its user, who has to know the right one from you. Keep the key, since a new one looks to the user like somebody else's server.
+- Without `tls`, `accept` serves the RSA-AES logins. Give it no login over TLS: it panics.
 
 ## Proxy
 
@@ -191,7 +256,7 @@ justvnc = { version = "0.0.0", features = ["proxy", "tokio"] }
 ```rust,no_run
 use justvnc::proxy::tokio::{Target, serve};
 use justvnc::proxy::{
-    ClientMessage, ProxyConfig, SecurityType, Tap, TargetMessage, Verdict, verify,
+    ClientMessage, Credentials, ProxyConfig, SecurityType, Tap, TargetMessage, Verdict,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -224,9 +289,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // The Viewer authenticates with a one-time token; only then is the Target reached, with
     // its real password, which the Viewer never sees.
-    let authenticate = |challenge, response| async move {
-        verify(b"one-time", &challenge, &response)
-    };
+    let authenticate =
+        |credentials: Credentials| async move { credentials.matches_password(b"one-time") };
     let connect = || async {
         let stream = TcpStream::connect("127.0.0.1:5900")
             .await
@@ -282,7 +346,11 @@ async fn connect() -> Result<Target<TcpStream>, String> {
 - Without the function no encrypted login is chosen.
 - By default a Target that offers no encrypted login is still logged in to, and `Event::TargetConnected` tells the Tap whether the connection is `encrypted`. `require_encryption: true` makes that an error instead, before a credential is sent. The RA2ne types protect the login alone, so `encrypted` is `false` after them.
 - The Viewer learns only that the connection to the Target failed. Where this function refused the Target, or the connection or its encryption failed, the reason is in the error `serve` returns and in the Tap's `Event::Closed`.
-- The connection between the Viewer and the Proxy is not encrypted by this.
+- This says nothing about the connection between the Viewer and the Proxy, which has its own logins.
+
+### Encryption to the Viewer
+
+`ProxyConfig::security` is the same list as the server role's, with the same `rsa_aes` beside it, and what is said there holds here too. `serve_tls` takes a `ServerCertificate` after the Viewer's stream, and otherwise what `serve` takes. The two connections are encrypted independently of each other: `Event::ViewerAuthenticated` tells the Tap whether the Viewer's is, and `Event::TargetConnected` whether the Target's is. The Tap sees every message in the clear.
 
 ## Development
 

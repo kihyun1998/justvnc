@@ -93,7 +93,7 @@ impl From<AlteredMessage> for MessageError {
 
 impl std::fmt::Display for AlteredMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an encrypted message from the server was changed on its way")
+        f.write_str("an encrypted message was changed on its way")
     }
 }
 

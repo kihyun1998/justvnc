@@ -3,7 +3,6 @@
 use justvnc_proto::client_message::{self, ClientMessageReader};
 use justvnc_proto::server::SecurityType;
 use justvnc_proto::server_message;
-use justvnc_proto::vnc_auth;
 use justvnc_proto::{Limits, MessageError, PixelFormat};
 use justvnc_proxy::{
     ClientMessage, CloseReason, CutText, Error, Event, Framed, ProxyConfig, ProxySession,
@@ -101,12 +100,8 @@ impl Run {
             self.to_target.extend(bytes);
         }
         while let Some(event) = self.proxy.poll_event() {
-            if let Event::Authenticate {
-                challenge,
-                response,
-            } = &event
-            {
-                assert!(vnc_auth::verify(b"justvnc", challenge, response));
+            if let Event::Authenticate(credentials) = &event {
+                assert!(credentials.matches_password(b"justvnc"));
                 self.proxy.accept();
             }
             if event == Event::TargetNeeded {
@@ -422,8 +417,9 @@ fn reports_the_session_from_authentication_to_close() {
         .events
         .iter()
         .map(|e| match e {
-            Event::Authenticate { .. } => "authenticate",
-            Event::ViewerAuthenticated => "viewer authenticated",
+            Event::StartViewerTls => "start viewer tls",
+            Event::Authenticate(_) => "authenticate",
+            Event::ViewerAuthenticated { .. } => "viewer authenticated",
             Event::TargetNeeded => "target needed",
             Event::StartTargetTls => "start target tls",
             Event::TargetKey(_) => "target key",

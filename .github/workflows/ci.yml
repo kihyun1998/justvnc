@@ -25,10 +25,12 @@ jobs:
         run: |
           deps=$(cargo tree -p justvnc-proxy --all-features -e normal --prefix none)
           ! echo "$deps" | grep -E '^(flate2|miniz_oxide|zune-jpeg|justvnc-decode|x25519-dalek|curve25519-dalek|chacha20poly1305|chacha20|poly1305|blake2) '
-      - name: The Proxy carries no TLS or RSA-AES library unless asked to
+      - name: The server role and the Proxy carry no TLS or RSA-AES library unless asked to
         run: |
-          deps=$(cargo tree -p justvnc-proxy --features tokio -e normal --prefix none)
-          ! echo "$deps" | grep -E '^(justvnc-tls|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2) '
+          for role in server proxy; do
+            deps=$(cargo tree -p "justvnc-$role" --features tokio -e normal --prefix none)
+            ! echo "$deps" | grep -E '^(justvnc-tls|rustls|tokio-rustls|aws-lc-rs|rsa|aes|eax|sha1|sha2) ' || exit 1
+          done
 
   wasm:
     runs-on: ubuntu-latest
@@ -56,6 +58,8 @@ jobs:
       - run: cargo test -p justvnc --features client,tls --test features
       - run: cargo test -p justvnc --features client,rsa-aes --test features
       - run: cargo test -p justvnc --features client,ms-logon --test features
+      - run: cargo test -p justvnc --features server,tls --test features
+      - run: cargo test -p justvnc --features server,rsa-aes --test features
       - run: cargo test -p justvnc --features proxy,tls --test features
       - run: cargo test -p justvnc --features proxy,rsa-aes --test features
 

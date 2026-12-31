@@ -2,88 +2,18 @@
 
 use rsa::rand_core::CryptoRng;
 use rsa::traits::PublicKeyParts;
-use rsa::{BoxedUint, PrivateKey, PublicKey};
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use rsa::{PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
 use super::{ClientHandshake, State};
-use crate::channel::{AlteredMessage, Cipher, Encryption};
+use crate::channel::{AlteredMessage, Encryption};
+use crate::rsa_aes::{
+    self, ASKS_PASSWORD, ASKS_USERNAME_AND_PASSWORD, KINDS_BY_PREFERENCE, Kind, Strength,
+    UnusableKey, key_message,
+};
 use crate::{Channel, HandshakeError, Password, ServerKey};
 
-const SERVER_KEY_BITS: std::ops::RangeInclusive<u32> = 1024..=8192;
 const CLIENT_KEY_BITS: u16 = 2048;
-
-const ASKS_USERNAME_AND_PASSWORD: u8 = 1;
-const ASKS_PASSWORD: u8 = 2;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Kind {
-    security_type: u8,
-    strength: Strength,
-    encrypts_session: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Strength {
-    Aes128,
-    Aes256,
-}
-
-const KINDS_BY_PREFERENCE: [Kind; 4] = [
-    Kind {
-        security_type: 129,
-        strength: Strength::Aes256,
-        encrypts_session: true,
-    },
-    Kind {
-        security_type: 5,
-        strength: Strength::Aes128,
-        encrypts_session: true,
-    },
-    Kind {
-        security_type: 130,
-        strength: Strength::Aes256,
-        encrypts_session: false,
-    },
-    Kind {
-        security_type: 6,
-        strength: Strength::Aes128,
-        encrypts_session: false,
-    },
-];
-
-impl Strength {
-    fn random_len(self) -> usize {
-        match self {
-            Self::Aes128 => 16,
-            Self::Aes256 => 32,
-        }
-    }
-
-    fn hash(self, first: &[u8], second: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Aes128 => Sha1::new()
-                .chain_update(first)
-                .chain_update(second)
-                .finalize()
-                .to_vec(),
-            Self::Aes256 => Sha256::new()
-                .chain_update(first)
-                .chain_update(second)
-                .finalize()
-                .to_vec(),
-        }
-    }
-
-    fn cipher(self, receiver_random: &[u8], sender_random: &[u8]) -> Cipher {
-        let hash = Zeroizing::new(self.hash(receiver_random, sender_random));
-        match self {
-            Self::Aes128 => Cipher::aes128(hash.first_chunk().expect("SHA-1 gives 20 bytes")),
-            Self::Aes256 => Cipher::aes256(hash.first_chunk().expect("SHA-256 gives 32 bytes")),
-        }
-    }
-}
 
 /// The RSA key a client makes for one RSA-AES login (feature `rsa-aes`), of 2048 bits. It is
 /// overwritten with zeros when it is dropped, and its `Debug` output shows nothing of it.
@@ -98,16 +28,6 @@ impl ClientKey {
             PrivateKey::new(rng, usize::from(CLIENT_KEY_BITS))
                 .expect("a random source that cannot fail gives a key"),
         )
-    }
-
-    fn encoded(&self) -> Vec<u8> {
-        let size = self.0.size();
-        let mut encoded = u32::from(CLIENT_KEY_BITS).to_be_bytes().to_vec();
-        for number in [self.0.n_bytes(), self.0.e_bytes()] {
-            encoded.resize(encoded.len() + size - number.len(), 0);
-            encoded.extend_from_slice(&number);
-        }
-        encoded
     }
 
     fn decrypt(&self, encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>, AlteredMessage> {
@@ -187,16 +107,12 @@ impl ClientHandshake {
         let strength = login.kind.strength;
         let mut client_random = Zeroizing::new(vec![0; strength.random_len()]);
         rng.fill_bytes(&mut client_random);
-        let encrypted = public
-            .pkcs1v15_encrypt_with_rng(rng, &client_random)
-            .expect("a key of 1024 bits or more takes 32 bytes");
-        let length = u16::try_from(encrypted.len()).expect("a key has at most 8192 bits");
-        let encoded = client_key.encoded();
+        let random = rsa_aes::random_message(public, rng, &client_random);
+        let encoded = key_message(&client_key.0);
         let client_hash = strength.hash(&encoded, &server_key.encoded);
         let server_hash = strength.hash(&server_key.encoded, &encoded);
         self.transmit.extend(encoded);
-        self.transmit.extend(length.to_be_bytes());
-        self.transmit.extend(encrypted);
+        self.transmit.extend(random);
         login.stage = Stage::ServerRandom(Box::new(KeysExchanged {
             client_key,
             client_random,
@@ -273,15 +189,8 @@ impl KeysExchanged {
         channel: &mut Channel,
         transmit: &mut Vec<u8>,
     ) -> Result<Option<(usize, Stage)>, HandshakeError> {
-        let Some(length) = received.first_chunk::<2>() else {
-            return Ok(None);
-        };
-        let length = usize::from(u16::from_be_bytes(*length));
-        if length != self.client_key.0.size() {
-            return Err(HandshakeError::AlteredMessage);
-        }
-        let end = 2 + length;
-        let Some(encrypted) = received.get(2..end) else {
+        let size = self.client_key.0.size();
+        let Some((encrypted, end)) = rsa_aes::read_random_message(received, size)? else {
             return Ok(None);
         };
         let server_random = self.client_key.decrypt(encrypted)?;
@@ -301,37 +210,14 @@ impl KeysExchanged {
 }
 
 fn read_server_key(received: &[u8]) -> Result<Option<(usize, Stage)>, HandshakeError> {
-    let Some(bits) = received.first_chunk::<4>() else {
-        return Ok(None);
-    };
-    let bits = u32::from_be_bytes(*bits);
-    if !SERVER_KEY_BITS.contains(&bits) {
-        return Err(HandshakeError::UnsupportedServerKeySize { bits });
-    }
-    let size = bits.div_ceil(8) as usize;
-    let Some(encoded) = received.get(..4 + 2 * size) else {
-        return Ok(None);
-    };
-    let (modulus, exponent) = encoded[4..].split_at(size);
-    let zeros = exponent.iter().take_while(|&&byte| byte == 0).count();
-    let public = PublicKey::new(
-        BoxedUint::from_be_slice_vartime(modulus),
-        BoxedUint::from_be_slice_vartime(&exponent[zeros..]),
-    )
-    .map_err(|_| HandshakeError::InvalidServerKey)?;
-    if public.size() != size {
-        return Err(HandshakeError::InvalidServerKey);
-    }
-    let fingerprint: Vec<String> = Sha1::digest(encoded)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let server_key = ServerKey {
-        encoded: encoded.to_vec(),
-        fingerprint: fingerprint.join("-"),
-        sha256: Sha256::digest(encoded).into(),
-    };
-    Ok(Some((encoded.len(), Stage::Answer { server_key, public })))
+    let key = rsa_aes::read_key_message(received).map_err(|unusable| match unusable {
+        UnusableKey::Size { bits } => HandshakeError::UnsupportedServerKeySize { bits },
+        UnusableKey::Invalid => HandshakeError::InvalidServerKey,
+    })?;
+    Ok(key.map(|(message, public)| {
+        let server_key = rsa_aes::server_key(message);
+        (message.len(), Stage::Answer { server_key, public })
+    }))
 }
 
 fn read_server_hash(

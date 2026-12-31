@@ -3,7 +3,7 @@
 
 use justvnc_proto::client_message;
 use justvnc_proto::server::SecurityType;
-use justvnc_proto::vnc_auth::{self, CHALLENGE_LEN};
+use justvnc_proto::vnc_auth::CHALLENGE_LEN;
 use justvnc_proto::{HandshakeError, Password, PixelFormat, ProtocolVersion, Rect};
 use justvnc_proxy::{
     CloseReason, Error, Event, ProxyConfig, ProxySession, TargetFailure, TargetLogin,
@@ -140,19 +140,18 @@ fn authenticated(viewer: &[u8]) -> Run {
     let challenge = VIEWER_HANDSHAKE[14..30].try_into().unwrap();
     let mut run = Run::new(ProxySession::with_challenge(vncauth_config(), challenge));
     run.viewer(viewer);
-    let Some(Event::Authenticate {
-        challenge,
-        response,
-    }) = run.events.pop()
-    else {
+    let Some(Event::Authenticate(credentials)) = run.events.pop() else {
         panic!("{:?}", run.events);
     };
-    assert!(vnc_auth::verify(b"justvnc", &challenge, &response));
+    assert!(credentials.matches_password(b"justvnc"));
     run.proxy.accept();
     run.drain();
     assert_eq!(
         run.events,
-        [Event::ViewerAuthenticated, Event::TargetNeeded]
+        [
+            Event::ViewerAuthenticated { encrypted: false },
+            Event::TargetNeeded
+        ]
     );
     run.events.clear();
     run
@@ -362,7 +361,10 @@ fn closes_on_a_viewer_before_3_8_without_telling_it_why() {
     run.viewer(b"RFB 003.007\n\x01");
     assert_eq!(
         run.events,
-        [Event::ViewerAuthenticated, Event::TargetNeeded]
+        [
+            Event::ViewerAuthenticated { encrypted: false },
+            Event::TargetNeeded
+        ]
     );
     let sent = run.to_viewer.len();
 

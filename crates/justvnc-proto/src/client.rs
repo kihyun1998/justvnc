@@ -10,6 +10,7 @@ pub use rsa::rand_core;
 #[cfg(feature = "rsa-aes")]
 pub use rsa_aes::ClientKey;
 
+use crate::limits::check_limit;
 use crate::vencrypt::{self, X509};
 use crate::vnc_auth::{self, CHALLENGE_LEN};
 use crate::{
@@ -483,11 +484,4 @@ impl std::fmt::Debug for ClientHandshake {
             .field("encrypted", &self.encrypted)
             .finish_non_exhaustive()
     }
-}
-
-fn check_limit(field: &'static str, length: u32, max: u32) -> Result<(), HandshakeError> {
-    if length > max {
-        return Err(HandshakeError::LimitExceeded { field, length, max });
-    }
-    Ok(())
 }

@@ -1,5 +1,6 @@
 //! The server's side of an RSA-AES login, for tests. Its keys are made when a test runs.
 
+pub mod answers;
 mod crypto;
 
 use std::sync::LazyLock;
@@ -7,28 +8,17 @@ use std::sync::LazyLock;
 use aes::{Aes128, Aes256};
 use eax::aead::{AeadInOut, KeyInit};
 use eax::{Eax, Nonce, Tag};
+use justvnc_proto::RsaKey;
 use justvnc_proto::client::ClientKey;
 use rsa::PrivateKey;
+use rsa::pkcs8::EncodePrivateKey;
 use rsa::traits::PublicKeyParts;
 
+use answers::SERVER_RANDOM;
 pub use crypto::{CLIENT_KEY_LEN, FixedRng, encrypts_session, random_len};
-
-/// The random numbers `interop/rsa_aes_answers.py` uses. The 128-bit types take the first half.
-pub const CLIENT_RANDOM: [u8; 32] = counting_from(0x01);
-pub const SERVER_RANDOM: [u8; 32] = counting_from(0xa0);
 
 pub const ASKS_USERNAME_AND_PASSWORD: u8 = 1;
 pub const ASKS_PASSWORD: u8 = 2;
-
-const fn counting_from(first: u8) -> [u8; 32] {
-    let mut bytes = [0; 32];
-    let mut i = 0;
-    while i < bytes.len() {
-        bytes[i] = first + i as u8;
-        i += 1;
-    }
-    bytes
-}
 
 static SERVER_KEY: LazyLock<PrivateKey> =
     LazyLock::new(|| PrivateKey::new(&mut FixedRng::starting_with(b"server"), 1024).unwrap());
@@ -39,6 +29,11 @@ static CLIENT_KEY: LazyLock<ClientKey> =
 /// One client key for all of a test program's logins, since making one is slow.
 pub fn client_key() -> ClientKey {
     CLIENT_KEY.clone()
+}
+
+/// The key of [`ScriptedServer`], as a host gives it to the server role.
+pub fn host_key() -> RsaKey {
+    RsaKey::from_der(SERVER_KEY.to_pkcs8_der().unwrap().as_bytes()).unwrap()
 }
 
 /// A key message: `bits`, and both numbers as long as that.

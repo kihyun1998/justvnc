@@ -7,12 +7,12 @@ pub use justvnc_proto::CutText;
 #[cfg(feature = "rsa-aes")]
 pub use justvnc_proto::client::{ClientKey, rand_core};
 pub use justvnc_proto::client_message::ClientMessage;
-pub use justvnc_proto::server::SecurityType;
+pub use justvnc_proto::server::{Credentials, SecurityType};
 pub use justvnc_proto::server_message::Framed;
 pub use justvnc_proto::vnc_auth::{CHALLENGE_LEN, verify};
 pub use justvnc_proto::{
-    HandshakeError, Limits, MessageError, Password, PixelFormat, ProtocolVersion, ServerInit,
-    ServerKey,
+    HandshakeError, InvalidRsaKey, Limits, MessageError, Password, PixelFormat, ProtocolVersion,
+    RsaAes, RsaKey, ServerInit, ServerKey,
 };
 pub use session::{
     CloseReason, Error, Event, ProxyConfig, ProxySession, TargetFailure, TargetLogin,

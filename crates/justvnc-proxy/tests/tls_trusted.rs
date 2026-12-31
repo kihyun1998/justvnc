@@ -39,7 +39,7 @@ async fn relay_to(identity: Identity, accept: bool) -> (bool, Result<(), String>
         proxy,
         ProxyConfig::default(),
         ForwardAll,
-        |_, _| async { false },
+        |_| async { false },
         || async { Ok(target) },
     );
     let server = async {

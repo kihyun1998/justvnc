@@ -1,6 +1,6 @@
 [package]
 name = "justvnc-tls"
-description = "TLS to a VNC server for the client role and the Proxy, with rustls"
+description = "TLS for the roles and the Proxy, with rustls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use rcgen::{CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
+use justvnc_tls::ServerCertificate;
+use rcgen::{Certificate, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
 use rustls::crypto::aws_lc_rs::{default_provider, sign::any_supported_type};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -17,11 +18,34 @@ use tokio_rustls::server::TlsStream;
 #[derive(Debug)]
 pub struct Identity(Arc<CertifiedKey>);
 
+pub fn self_signed() -> (Certificate, KeyPair) {
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    (params.self_signed(&key).unwrap(), key)
+}
+
+/// A self-signed certificate for the server role or the Proxy.
+pub fn server_certificate() -> ServerCertificate {
+    let (certificate, key) = self_signed();
+    ServerCertificate::from_pem(&certificate.pem(), &key.serialize_pem()).unwrap()
+}
+
+/// Plays a Viewer up to the server's go-ahead for TLS. `more` goes out in one piece with the choice
+/// of `subtype`.
+pub async fn viewer_up_to_tls(viewer: &mut DuplexStream, subtype: u32, more: &[u8]) {
+    // The version, security type 19, VeNCrypt 0.2 and the subtype.
+    let mut choices = [&b"RFB 003.008\n"[..], &[19, 0, 2]].concat();
+    choices.extend(subtype.to_be_bytes());
+    choices.extend(more);
+    viewer.write_all(&choices).await.unwrap();
+    // The version, one security type, VeNCrypt 0.2, its acceptance, one subtype and the go-ahead.
+    let mut up_to_tls = [0; 12 + 2 + 2 + 1 + 5 + 1];
+    viewer.read_exact(&mut up_to_tls).await.unwrap();
+}
+
 impl Identity {
     pub fn self_signed() -> Self {
-        let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-        let certificate = params.self_signed(&key).unwrap();
+        let (certificate, key) = self_signed();
         Self::new(certificate.der().clone(), &key)
     }
 

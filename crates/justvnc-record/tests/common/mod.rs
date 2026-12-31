@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use justvnc_proto::client_message;
 use justvnc_proto::server::SecurityType;
-use justvnc_proto::{Rect, ServerInit, vnc_auth};
+use justvnc_proto::{Rect, ServerInit};
 use justvnc_proxy::{Event as ProxyEvent, ProxyConfig, ProxySession, Tap, TargetLogin};
 use justvnc_record::{Direction, RecordingWriter};
 
@@ -77,11 +77,8 @@ pub fn record_with(
     // Accepting the Viewer leads to the Proxy asking for the Target.
     while let Some(event) = proxy.poll_event() {
         match event {
-            ProxyEvent::Authenticate {
-                challenge,
-                response,
-            } => {
-                assert!(vnc_auth::verify(password.unwrap(), &challenge, &response));
+            ProxyEvent::Authenticate(credentials) => {
+                assert!(credentials.matches_password(password.unwrap()));
                 proxy.accept();
             }
             ProxyEvent::TargetNeeded => proxy.connect_target(TargetLogin::default()),

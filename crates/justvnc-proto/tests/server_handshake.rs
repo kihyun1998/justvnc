@@ -2,22 +2,27 @@
 //! configured as the recorded server was, it must send what that server sent.
 
 use justvnc_proto::client::ClientHandshake;
-use justvnc_proto::server::{SecurityType, ServerHandshake, Step};
-use justvnc_proto::vnc_auth::{self, CHALLENGE_LEN};
+use justvnc_proto::server::{Credentials, SecurityType, ServerHandshake, Step};
+use justvnc_proto::vnc_auth::CHALLENGE_LEN;
 use justvnc_proto::{HandshakeError, Limits, Password, ProtocolVersion, ServerInit};
 
 macro_rules! fixture {
     ($name:literal) => {
+        fixture!($name, "")
+    };
+    ($name:literal, $part:literal) => {
         (
             include_bytes!(concat!(
                 "../../justvnc-client/tests/fixtures/",
                 $name,
+                $part,
                 ".server.bin"
             ))
             .as_slice(),
             include_bytes!(concat!(
                 "../../justvnc-client/tests/fixtures/",
                 $name,
+                $part,
                 ".client.bin"
             ))
             .as_slice(),
@@ -74,36 +79,42 @@ fn recorded(server: &[u8]) -> Recorded {
     }
 }
 
-/// Runs the server side on the recorder's bytes, `chunk` bytes at a time, deciding VNC
-/// authentication with `PASSWORD`. Returns what it sent and how it ended.
-fn serve(
-    rec: &Recorded,
+/// What a handshake sent, and how it ended: with the shared flag once the client sent ClientInit.
+type Served = (Vec<u8>, Result<Option<bool>, HandshakeError>);
+
+/// Runs the server side on the recorder's bytes, `chunk` bytes at a time, deciding every login
+/// with `PASSWORD`.
+fn serve(rec: &Recorded, client: &[u8], chunk: usize) -> Served {
+    let mut handshake = ServerHandshake::new(rec.version, rec.security.clone(), rec.challenge);
+    go_on(&mut handshake, rec.init.as_ref(), client, chunk)
+}
+
+/// Runs `handshake` on `client`, `chunk` bytes at a time, up to where it waits for TLS.
+fn go_on(
+    handshake: &mut ServerHandshake,
+    init: Option<&ServerInit>,
     client: &[u8],
     chunk: usize,
-) -> (Vec<u8>, Result<Option<bool>, HandshakeError>) {
-    let mut handshake = ServerHandshake::new(rec.version, rec.security.clone(), rec.challenge);
+) -> Served {
     let mut sent = handshake.take_transmit();
     let mut shared = None;
     for piece in client.chunks(chunk) {
         let mut step = handshake.receive(piece);
         loop {
             match step {
-                Ok(Some(Step::Authenticate {
-                    challenge,
-                    response,
-                })) => {
-                    if vnc_auth::verify(PASSWORD, &challenge, &response) {
+                Ok(Some(Step::Authenticate(credentials))) => {
+                    if credentials.matches_password(PASSWORD) {
                         handshake.accept();
                     } else {
-                        handshake.reject("Authentication failure");
+                        handshake.reject(reason_for(&credentials));
                     }
                 }
                 Ok(Some(Step::NoAuthentication)) => handshake.accept(),
                 Ok(Some(Step::ClientInit { shared: flag })) => {
-                    handshake.server_init(rec.init.as_ref().unwrap());
+                    handshake.server_init(init.unwrap());
                     shared = Some(flag);
                 }
-                Ok(None) => break,
+                Ok(Some(Step::StartTls) | None) => break,
                 Err(e) => {
                     sent.extend(handshake.take_transmit());
                     return (sent, Err(e));
@@ -114,6 +125,14 @@ fn serve(
         sent.extend(handshake.take_transmit());
     }
     (sent, Ok(shared))
+}
+
+/// TigerVNC's reasons.
+fn reason_for(credentials: &Credentials) -> &'static str {
+    match credentials {
+        Credentials::VncAuth { .. } => "Authentication failure",
+        Credentials::Password { .. } => "Authentication failure: invalid password or username",
+    }
 }
 
 /// The server's bytes, with the true-colour flag of ServerInit written as 1: x11vnc sends 0xff,
@@ -172,15 +191,13 @@ fn serves_3_8_with_vnc_authentication_as_x11vnc_does() {
     let step = handshake.receive(client).unwrap();
     sent.extend(handshake.take_transmit());
     assert_eq!(sent, server[..12 + 2 + CHALLENGE_LEN]);
-    let Some(Step::Authenticate {
-        challenge,
-        response,
-    }) = step
-    else {
-        panic!("{step:?}");
-    };
-    assert_eq!(challenge, rec.challenge);
-    assert_eq!(response[..], client[13..13 + CHALLENGE_LEN]);
+    assert_eq!(
+        step,
+        Some(Step::Authenticate(Credentials::VncAuth {
+            challenge: rec.challenge,
+            response: client[13..13 + CHALLENGE_LEN].try_into().unwrap(),
+        }))
+    );
 }
 
 #[test]
@@ -357,4 +374,329 @@ fn accepts_security_type_none_before_3_8_by_going_on_to_client_init() {
         handshake.receive(&[]),
         Ok(Some(Step::ClientInit { shared: false }))
     );
+}
+
+/// TigerVNC's side of a VeNCrypt login and the recorder's, before TLS and inside it.
+macro_rules! tls_fixture {
+    ($name:literal) => {{
+        let (server, client) = fixture!($name);
+        let (tls_server, tls_client) = fixture!($name, ".tls");
+        [server, client, tls_server, tls_client]
+    }};
+}
+
+/// The logins the recorded TigerVNC offered, in its order.
+const X509: [SecurityType; 3] = [
+    SecurityType::X509Plain,
+    SecurityType::X509Vnc,
+    SecurityType::X509None,
+];
+
+/// Checks that the server role sends what TigerVNC sent, before TLS and inside it.
+fn check_over_tls(recording: [&[u8]; 4], ends: Result<Option<bool>, HandshakeError>) {
+    let [server, client, tls_server, tls_client] = recording;
+    // The recorder's ClientInit is answered with a ServerInit of 36 bytes, its name "justvnc-test".
+    let init = tls_server.last_chunk::<36>().and_then(|init| {
+        let none = b"RFB 003.008\n\x01\x01\0\0\0\0";
+        let mut reader = ClientHandshake::new(false, None, Limits::default());
+        reader.receive(&[none, &init[..]].concat()).ok().flatten()
+    });
+    // Where VNC authentication is chosen, its challenge comes first.
+    let challenge = *tls_server.first_chunk().unwrap();
+    for chunk in [client.len().max(tls_client.len()), 1] {
+        let mut handshake = ServerHandshake::new(ProtocolVersion::V3_8, X509.to_vec(), challenge);
+
+        let before = go_on(&mut handshake, None, client, chunk);
+        assert_eq!(before, (server.to_vec(), Ok(None)), "chunk {chunk}");
+        assert!(!handshake.is_encrypted());
+
+        handshake.tls_started();
+        let inside = go_on(&mut handshake, init.as_ref(), tls_client, chunk);
+        assert_eq!(inside, (tls_server.to_vec(), ends.clone()), "chunk {chunk}");
+        assert!(handshake.is_encrypted());
+    }
+}
+
+#[test]
+fn serves_x509none_as_tigervnc_does() {
+    check_over_tls(
+        tls_fixture!("tigervnc-3.8-vencrypt-x509none"),
+        Ok(Some(true)),
+    );
+}
+
+#[test]
+fn serves_x509none_under_3_7_as_tigervnc_does() {
+    // The SecurityResult that None has only from 3.8 on comes here too.
+    check_over_tls(
+        tls_fixture!("tigervnc-3.7-vencrypt-x509none"),
+        Ok(Some(true)),
+    );
+}
+
+#[test]
+fn serves_x509vnc_as_tigervnc_does() {
+    check_over_tls(
+        tls_fixture!("tigervnc-3.8-vencrypt-x509vnc"),
+        Ok(Some(true)),
+    );
+}
+
+#[test]
+fn serves_x509plain_as_tigervnc_does() {
+    check_over_tls(
+        tls_fixture!("tigervnc-3.8-vencrypt-x509plain"),
+        Ok(Some(true)),
+    );
+}
+
+#[test]
+fn refuses_a_wrong_password_over_tls_with_tigervncs_reason() {
+    check_over_tls(
+        tls_fixture!("tigervnc-3.8-vencrypt-x509plain-wrong-password"),
+        Err(HandshakeError::SecurityFailed {
+            reason: Some("Authentication failure: invalid password or username".into()),
+        }),
+    );
+}
+
+/// A handshake offering `security`, fed `client`, and what it sent after its version.
+fn fed(
+    security: &[SecurityType],
+    client: &[u8],
+) -> (
+    ServerHandshake,
+    Vec<u8>,
+    Result<Option<Step>, HandshakeError>,
+) {
+    let mut handshake = ServerHandshake::new(ProtocolVersion::V3_8, security.to_vec(), [7; 16]);
+    handshake.take_transmit();
+    let step = handshake.receive(client);
+    let sent = handshake.take_transmit();
+    (handshake, sent, step)
+}
+
+/// A 3.8 client that takes security type 19 and VeNCrypt 0.2, up to its subtype.
+const VENCRYPT: &[u8] = b"RFB 003.008\n\x13\x00\x02";
+
+fn choosing(subtype: u32) -> Vec<u8> {
+    [VENCRYPT, &subtype.to_be_bytes()].concat()
+}
+
+/// A handshake offering `login` alone, once TLS is up.
+fn inside_tls(login: SecurityType, subtype: u32) -> ServerHandshake {
+    let (mut handshake, _, step) = fed(&[login], &choosing(subtype));
+    assert_eq!(step, Ok(Some(Step::StartTls)));
+    handshake.tls_started();
+    handshake
+}
+
+#[test]
+fn offers_the_logins_over_tls_together_where_the_first_of_them_stands() {
+    let security = [
+        SecurityType::X509Vnc,
+        SecurityType::VncAuth,
+        SecurityType::X509None,
+    ];
+
+    let (_, sent, step) = fed(&security, VENCRYPT);
+
+    // Security types 19 and 2, VeNCrypt's version 0.2 and its acceptance, and subtypes 261 and 260.
+    assert_eq!(
+        sent,
+        b"\x02\x13\x02\x00\x02\x00\x02\0\0\x01\x05\0\0\x01\x04"
+    );
+    assert_eq!(step, Ok(None));
+}
+
+#[test]
+fn hands_the_user_name_and_the_password_of_x509plain_to_the_host() {
+    let mut handshake = inside_tls(SecurityType::X509Plain, 262);
+
+    let step = handshake.receive(b"\0\0\0\x05\0\0\0\x03J\xc3\xb6rgpw!");
+
+    assert_eq!(
+        step,
+        Ok(Some(Step::Authenticate(Credentials::Password {
+            username: Some("J\u{f6}rg".into()),
+            password: Password::new("pw!"),
+        })))
+    );
+}
+
+#[test]
+fn refuses_a_user_name_that_is_not_utf_8_without_asking_the_host() {
+    let mut handshake = inside_tls(SecurityType::X509Plain, 262);
+
+    let result = handshake.receive(b"\0\0\0\x01\0\0\0\x01\xffp");
+
+    let reason = "The user name is not UTF-8";
+    assert_eq!(
+        result,
+        Err(HandshakeError::SecurityFailed {
+            reason: Some(reason.into())
+        })
+    );
+    assert_eq!(
+        handshake.take_transmit(),
+        [b"\0\0\0\x01\0\0\0\x1a", reason.as_bytes()].concat()
+    );
+}
+
+#[test]
+fn refuses_longer_credentials_than_tigervnc_takes_before_they_arrive() {
+    for (lengths, field) in [
+        (b"\0\0\x04\x01\0\0\0\x01", "username-length"),
+        (b"\0\0\x04\0\0\0\x04\x01", "password-length"),
+    ] {
+        let mut handshake = inside_tls(SecurityType::X509Plain, 262);
+
+        assert_eq!(
+            handshake.receive(lengths),
+            Err(HandshakeError::LimitExceeded {
+                field,
+                length: 1025,
+                max: 1024
+            })
+        );
+    }
+    let mut handshake = inside_tls(SecurityType::X509Plain, 262);
+    assert_eq!(handshake.receive(b"\0\0\x04\0\0\0\x04\0"), Ok(None));
+}
+
+#[test]
+fn refuses_a_vencrypt_version_other_than_0_2() {
+    for version in [[0, 1], [0, 0], [0, 3], [1, 2]] {
+        let client = [b"RFB 003.008\n\x13", &version[..]].concat();
+
+        let (_, sent, result) = fed(&[SecurityType::X509None], &client);
+
+        let [major, minor] = version;
+        assert_eq!(
+            result,
+            Err(HandshakeError::UnsupportedVeNCryptVersion { major, minor })
+        );
+        // Security type 19, version 0.2, and TigerVNC's refusal of the client's.
+        assert_eq!(sent, [1, 19, 0, 2, 0xff]);
+    }
+}
+
+#[test]
+fn refuses_a_vencrypt_subtype_it_did_not_offer() {
+    // X509None, the anonymous TLSNone, and Plain without TLS.
+    for subtype in [260, 257, 256] {
+        let security = [SecurityType::X509Vnc, SecurityType::None];
+
+        let (_, sent, result) = fed(&security, &choosing(subtype));
+
+        assert_eq!(
+            result,
+            Err(HandshakeError::UnexpectedVeNCryptSubtype { value: subtype })
+        );
+        assert_eq!(sent.last(), Some(&0), "the subtype is refused");
+    }
+}
+
+#[test]
+fn refuses_what_a_client_sends_before_tls() {
+    let early = [&choosing(260)[..], &[1]].concat();
+    let (_, _, step) = fed(&[SecurityType::X509None], &early);
+    assert_eq!(step, Ok(Some(Step::StartTls)));
+
+    let (mut handshake, ..) = fed(&[SecurityType::X509None], &early);
+    assert_eq!(handshake.receive(&[]), Err(HandshakeError::DataBeforeTls));
+    handshake.tls_started();
+    assert_eq!(handshake.take_transmit(), []);
+    assert_eq!(handshake.receive(&[]), Err(HandshakeError::DataBeforeTls));
+
+    let (mut handshake, ..) = fed(&[SecurityType::X509None], &choosing(260));
+    assert_eq!(handshake.receive(&[]), Ok(None));
+    assert_eq!(handshake.receive(&[1]), Err(HandshakeError::DataBeforeTls));
+
+    let (mut handshake, ..) = fed(&[SecurityType::X509None], &early);
+    handshake.tls_started();
+    assert_eq!(handshake.receive(&[]), Err(HandshakeError::DataBeforeTls));
+}
+
+#[test]
+fn waits_for_the_host_before_answering_x509none() {
+    let mut handshake =
+        ServerHandshake::new(ProtocolVersion::V3_7, vec![SecurityType::X509None], [0; 16])
+            .confirming_none();
+    assert_eq!(handshake.receive(&choosing(260)), Ok(Some(Step::StartTls)));
+    handshake.take_transmit();
+
+    handshake.tls_started();
+
+    assert_eq!(handshake.receive(&[]), Ok(Some(Step::NoAuthentication)));
+    assert_eq!(handshake.take_transmit(), []);
+    handshake.reject("Target unreachable");
+    // Under 3.7 a SecurityResult without a reason.
+    assert_eq!(handshake.take_transmit(), [0, 0, 0, 1]);
+}
+
+#[test]
+fn takes_the_first_login_that_3_3_has() {
+    let security = [
+        SecurityType::X509Plain,
+        SecurityType::VncAuth,
+        SecurityType::None,
+    ];
+
+    let (_, sent, step) = fed(&security, b"RFB 003.003\n");
+
+    assert_eq!(step, Ok(None));
+    assert_eq!(sent, [&[0, 0, 0, 2][..], &[7; CHALLENGE_LEN]].concat());
+}
+
+#[test]
+fn refuses_a_3_3_client_where_every_login_is_encrypted() {
+    let (mut handshake, sent, result) = fed(&X509, b"RFB 003.003\n");
+
+    let refused = Err(HandshakeError::NoSecurityTypeForVersion {
+        version: ProtocolVersion::V3_3,
+    });
+    assert_eq!(result, refused);
+    let reason = b"RFB 3.3 has none of the logins this server offers";
+    // Security type 0, and the reason after its length.
+    assert_eq!(sent, [b"\0\0\0\0\0\0\0\x31", &reason[..]].concat());
+    assert_eq!(handshake.receive(&[0; 16]), refused);
+    assert_eq!(handshake.take_transmit(), []);
+}
+
+#[test]
+fn says_whether_credentials_hold_a_password() {
+    let challenge = [7; CHALLENGE_LEN];
+    let vnc_auth = Credentials::VncAuth {
+        challenge,
+        response: justvnc_proto::vnc_auth::response(b"justvnc-secret", &challenge),
+    };
+    let password = Credentials::Password {
+        username: None,
+        password: Password::new("justvnc-secret"),
+    };
+
+    assert!(vnc_auth.matches_password(b"justvnc-secret"));
+    assert!(vnc_auth.matches_password(b"justvnc-"), "only 8 bytes count");
+    assert!(!vnc_auth.matches_password(b"justvnc_"));
+    assert!(password.matches_password(b"justvnc-secret"));
+    for wrong in [&b"justvnc-"[..], b"justvnc-secret2", b"justvnc-secreT", b""] {
+        assert!(!password.matches_password(wrong), "{wrong:?}");
+    }
+}
+
+#[test]
+fn shows_no_password_in_its_debug_output() {
+    let mut handshake = inside_tls(SecurityType::X509Plain, 262);
+    // "Secr" and the first bytes of a password that is still on its way.
+    let step = handshake.receive(b"\0\0\0\0\0\0\0\x0aSecr").unwrap();
+    assert_eq!(step, None);
+    let waiting = format!("{handshake:?}");
+
+    let step = handshake.receive(b"et-one").unwrap();
+
+    for shown in [waiting, format!("{handshake:?} {step:?}")] {
+        assert!(!shown.contains("83, 101, 99, 114"), "{shown}");
+        assert!(!shown.contains("Secr"), "{shown}");
+    }
 }

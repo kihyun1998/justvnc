@@ -15,6 +15,9 @@ pub enum HandshakeError {
     /// A 3.3 server chose a security type other than 0, 1 or 2, or a client chose one the
     /// server did not offer.
     UnexpectedSecurityType { value: u32 },
+    /// The session speaks a version that has none of the logins the host offers (server role): 3.3
+    /// has None and VNC authentication alone. The client was told, before it sent a credential.
+    NoSecurityTypeForVersion { version: ProtocolVersion },
     /// None of the security types the server offered is one this session accepts.
     NoSupportedSecurityType { offered: Vec<u8> },
     /// The server requires a user name and a password (VeNCrypt's X509Plain, RSA-AES that asks for
@@ -37,7 +40,7 @@ pub enum HandshakeError {
     /// `offered` holds the server's security types, or its VeNCrypt subtypes where it was asked for
     /// them. No credential was sent.
     EncryptionUnavailable { offered: Vec<u32> },
-    /// The server speaks a VeNCrypt version other than 0.2.
+    /// The peer speaks a VeNCrypt version other than 0.2.
     UnsupportedVeNCryptVersion { major: u8, minor: u8 },
     /// The server refused VeNCrypt version 0.2.
     VeNCryptVersionRefused,
@@ -49,8 +52,10 @@ pub enum HandshakeError {
     NoSupportedVeNCryptSubtype { offered: Vec<u32> },
     /// The server refused the VeNCrypt subtype it had offered.
     VeNCryptSubtypeRefused { subtype: u32 },
-    /// Bytes arrived after the server's go-ahead for TLS and before TLS. An honest server waits for
-    /// the client there, so somebody on the network may have put them in.
+    /// The client chose a VeNCrypt subtype the server did not offer (server role).
+    UnexpectedVeNCryptSubtype { value: u32 },
+    /// Bytes arrived outside TLS where TLS had to start. An honest peer sends none there, so somebody
+    /// on the network may have put them in.
     DataBeforeTls,
     /// The server's RSA key has fewer than 1024 bits or more than 8192. Only the feature `rsa-aes`
     /// gives this.
@@ -58,12 +63,21 @@ pub enum HandshakeError {
     /// The server's RSA key is not one that can be encrypted to. Only the feature `rsa-aes` gives
     /// this.
     InvalidServerKey,
+    /// The client's RSA key has fewer than 1024 bits or more than 8192 (server role). Only the
+    /// feature `rsa-aes` gives this.
+    UnsupportedClientKeySize { bits: u32 },
+    /// The client's RSA key is not one that can be encrypted to (server role). Only the feature
+    /// `rsa-aes` gives this.
+    InvalidClientKey,
     /// Bytes arrived after the server's RSA key and before this client answered with its own. An
     /// honest server waits for the client there. Only the feature `rsa-aes` gives this.
     DataBeforeClientKey,
-    /// An encrypted message from the server does not decrypt: it was changed on its way. Only the
+    /// An encrypted message from the peer does not decrypt: it was changed on its way. Only the
     /// feature `rsa-aes` gives this.
     AlteredMessage,
+    /// The client saw other RSA keys than this server did, so somebody may be sitting between the
+    /// two (server role). It was not asked for credentials. Only the feature `rsa-aes` gives this.
+    ClientHashMismatch,
     /// The server saw other RSA keys than this client did, so somebody may be sitting between the
     /// two. No credential was sent. Only the feature `rsa-aes` gives this.
     ServerHashMismatch,
@@ -71,7 +85,7 @@ pub enum HandshakeError {
     /// or a password (2). No credential was sent. Only the feature `rsa-aes` gives this.
     UnexpectedCredentialsAsked { value: u8 },
     /// Authentication failed: the server reported it, or (server role) the host rejected the
-    /// response. Only 3.8 carries a reason.
+    /// credentials. Only 3.8 carries a reason.
     SecurityFailed { reason: Option<String> },
     /// The peer announced a length above the configured limit.
     LimitExceeded {
@@ -93,7 +107,7 @@ pub enum MessageError {
     RectangleOutOfBounds { rect: Rect },
     /// A message or rectangle that breaks its encoding's rules, as described.
     Malformed(&'static str),
-    /// An encrypted message from the server does not decrypt: it was changed on its way. Only the
+    /// An encrypted message from the peer does not decrypt: it was changed on its way. Only the
     /// feature `rsa-aes` gives this.
     AlteredMessage,
     /// The peer announced a value above the configured limit.
@@ -122,6 +136,11 @@ impl std::fmt::Display for HandshakeError {
             Self::UnexpectedSecurityType { value } => {
                 write!(f, "unexpected security type {value}")
             }
+            Self::NoSecurityTypeForVersion { version } => write!(
+                f,
+                "RFB {}.{} has none of the logins this server offers",
+                version.major, version.minor
+            ),
             Self::NoSupportedSecurityType { offered } => write!(
                 f,
                 "none of the security types the server offered ({offered:?}) is supported"
@@ -163,7 +182,7 @@ impl std::fmt::Display for HandshakeError {
             ),
             Self::UnsupportedVeNCryptVersion { major, minor } => write!(
                 f,
-                "the server speaks VeNCrypt {major}.{minor}, which is not supported"
+                "the peer speaks VeNCrypt {major}.{minor}, which is not supported"
             ),
             Self::VeNCryptVersionRefused => f.write_str("the server refused VeNCrypt 0.2"),
             Self::NoVeNCryptSubtypes => f.write_str("the server offered no VeNCrypt subtype"),
@@ -174,16 +193,27 @@ impl std::fmt::Display for HandshakeError {
             Self::VeNCryptSubtypeRefused { subtype } => {
                 write!(f, "the server refused its VeNCrypt subtype {subtype}")
             }
-            Self::DataBeforeTls => f.write_str("the server sent data before TLS was started"),
+            Self::UnexpectedVeNCryptSubtype { value } => {
+                write!(f, "the client chose VeNCrypt subtype {value}, which was not offered")
+            }
+            Self::DataBeforeTls => f.write_str("the peer sent data before TLS was started"),
             Self::UnsupportedServerKeySize { bits } => write!(
                 f,
                 "the server's RSA key has {bits} bits, and only 1024 to 8192 are supported"
             ),
             Self::InvalidServerKey => f.write_str("the server's RSA key is not valid"),
+            Self::UnsupportedClientKeySize { bits } => write!(
+                f,
+                "the client's RSA key has {bits} bits, and only 1024 to 8192 are supported"
+            ),
+            Self::InvalidClientKey => f.write_str("the client's RSA key is not valid"),
             Self::DataBeforeClientKey => {
                 f.write_str("the server sent data before it had the client's RSA key")
             }
             Self::AlteredMessage => AlteredMessage.fmt(f),
+            Self::ClientHashMismatch => {
+                f.write_str("the client saw other RSA keys than the ones exchanged here")
+            }
             Self::ServerHashMismatch => {
                 f.write_str("the server saw other RSA keys than the ones exchanged here")
             }
