@@ -727,14 +727,19 @@ mod tls {
         Attempt { result, sent }
     }
 
-    /// The types of the TLS records in `bytes` (RFC 8446 5.1: type, version, length).
-    fn record_types(mut bytes: &[u8]) -> Vec<u8> {
-        let mut types = Vec::new();
+    /// The type and the length of each TLS record in `bytes` (RFC 8446 5.1: type, version, length).
+    fn records(mut bytes: &[u8]) -> Vec<(u8, u16)> {
+        let mut records = Vec::new();
         while let Some((&[kind, _, _, high, low], rest)) = bytes.split_first_chunk() {
-            types.push(kind);
-            bytes = &rest[usize::from(u16::from_be_bytes([high, low]))..];
+            let length = u16::from_be_bytes([high, low]);
+            records.push((kind, length));
+            bytes = &rest[usize::from(length)..];
         }
-        types
+        records
+    }
+
+    fn types(records: &[(u8, u16)]) -> Vec<u8> {
+        records.iter().map(|&(kind, _)| kind).collect()
     }
 
     #[tokio::test]
@@ -764,6 +769,9 @@ mod tls {
     /// Under TLS 1.3 the client sends ClientHello (22), ChangeCipherSpec (20) and, as application
     /// data (23), Finished. X509Plain's login would be one more record.
     const TLS_HANDSHAKE_ONLY: [u8; 3] = [22, 20, 23];
+    /// close_notify under TLS 1.3 goes out as application data: the alert's 2 bytes, the type it
+    /// really has and a 16-byte tag. X509Plain's login is longer.
+    const CLOSE_NOTIFY: (u8, u16) = (23, 2 + 1 + 16);
 
     #[tokio::test]
     #[ignore = "needs a running TigerVNC with TLS_USER; set JUSTVNC_TIGERVNC_TLS_ADDR"]
@@ -776,7 +784,9 @@ mod tls {
             matches!(result, Err(ConnectError::CertificateRefused)),
             "{result:?}"
         );
-        assert_eq!(record_types(&sent[19..]), TLS_HANDSHAKE_ONLY);
+        let mut records = records(&sent[19..]);
+        assert_eq!(records.pop(), Some(CLOSE_NOTIFY));
+        assert_eq!(types(&records), TLS_HANDSHAKE_ONLY);
     }
 
     #[tokio::test]
@@ -801,7 +811,7 @@ mod tls {
         }
 
         assert_eq!(
-            record_types(&sent.lock().unwrap()[19..]),
+            types(&records(&sent.lock().unwrap()[19..])),
             TLS_HANDSHAKE_ONLY
         );
     }
