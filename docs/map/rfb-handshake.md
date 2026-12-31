@@ -4,7 +4,8 @@ How a session gets from TCP connect to ServerInit. Client side: `justvnc_proto::
 
 ## Rules taken from the specs
 
-- **Versions.** Only 3.3, 3.7 and 3.8 exist. Anything else a server reports (Apple's 3.889, RealVNC's 4.x/5.x, the miswritten 3.5) is interpreted as 3.3 (RFC 6143 §7.1.1, Appendix A; vnc-rs does the same). The client answers with the server's version when it is 3.7 or 3.8, and with 3.3 otherwise. It never asks for more than the server offered.
+- **Versions.** Only 3.3, 3.7 and 3.8 exist. The client answers 3.7 with 3.7, 3.8 and everything above it (Apple's 3.889, Intel AMT's 4.0, RealVNC's 4.1 and 5.0) with 3.8, and everything else (3.3, the miswritten 3.5) with 3.3, and then follows the rules of the version it answered. It never asks for more than the server offered.
+- **Above 3.8 the client departs from RFC 6143 (maintainer's call, #55).** Section 7.1.1 says that other version numbers "should be interpreted as 3.3 since they do not implement the different handshake in 3.7 or 3.8". A Mac does implement it: after `RFB 003.003` macOS 27, with no VNC password allowed, refused with "Incompatible Version.", and after `RFB 003.008` it sent a list of security types ([r-shell#428](https://github.com/GOODBOY008/r-shell/issues/428)). justvnc itself has not been tried against a Mac. Other clients, read in their source on 2026-12-31: TigerVNC and gtk-vnc answer every version above 3.8 with 3.8; libvncclient does too, but takes 3.14 and 3.16 as 3.4 and 3.6; noVNC does for 3.889, 4.0, 4.1 and 5.0 and fails on a version it does not list; vnc-rs answers 3.889 with 3.8 only where its host set up the Apple account login, and every other version it does not know with 3.3.
 - **Security type in 3.3.** The server decides and sends a U32: 0 (refused, followed by a reason), 1 (None) or 2 (VNC authentication). The client sends no security-type byte. Any other value is a protocol violation (`UnexpectedSecurityType`).
 - **Security type in 3.7 and 3.8.** The server lists types; the client takes the first one, in the server's order, that it can do. VNC authentication counts only when a password is configured. If VNC authentication was offered and nothing usable was, the error is `PasswordRequired`, not `NoSupportedSecurityType`. A host that can do TLS or judge a server's key changes the first rule, and so does MS-Logon: "VeNCrypt", "RSA-AES" and "MS-Logon", below.
 - **SecurityResult after None.** In 3.8 the server sends SecurityResult (U32) even for security type None. In 3.3 and 3.7 it does not, and goes straight to ServerInit. Getting this wrong reads the first four bytes of ServerInit as a status and desynchronises silently.
@@ -72,7 +73,7 @@ What it costs a Proxy that relays full-screen updates is in `relaying-through-a-
 
 The expected bytes in `crates/justvnc-client/tests/rsa_aes.rs` come from pycryptodome (`interop/rsa_aes_answers.py`). With both random numbers fixed, every encrypted message is fixed but the two hashes, which depend on the RSA keys; those are made when the tests run.
 
-RealVNC's own server was not tried. It gives its version as 4.x or 5.x, which counts as 3.3 here ("Versions", above), and 3.3 has no list to choose RSA-AES from.
+RealVNC's own server was not tried. It gives its version as 4.x or 5.x, which is answered with 3.8 ("Versions", above), so a list of security types is expected from it. Whether RSA-AES is in that list, and whether this login works there, is not known.
 
 ## MS-Logon
 

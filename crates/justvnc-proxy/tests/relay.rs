@@ -199,6 +199,20 @@ fn relays_tightvnc_viewer_to_tigervnc() {
 }
 
 #[test]
+fn logs_in_to_a_target_above_3_8_by_the_rules_of_3_8() {
+    let mut run = authenticated(VIEWER);
+    run.proxy.connect_target(TargetLogin::default());
+
+    run.target(&[b"RFB 003.889\n", &TARGET[12..]].concat());
+
+    // The version, the security type and ClientInit, as the recorder sent them.
+    assert_eq!(run.to_target[..14], TARGET_CLIENT[..14]);
+    assert_eq!(run.error, None);
+    let told = [&[0, 0, 0, 0], &TARGET[12 + 2 + 4..]].concat();
+    assert_eq!(run.viewer_was_told(), told);
+}
+
+#[test]
 fn narrows_set_encodings_to_what_it_can_frame() {
     let tightvnc_viewer = [7, 1, 16, 5, 2, 0, -26, -223, -224, -232, -239];
 

@@ -211,8 +211,8 @@ impl ClientHandshake {
             return Ok(None);
         };
         let server = ProtocolVersion::parse(bytes).ok_or(HandshakeError::MalformedVersion)?;
-        self.version = match server {
-            ProtocolVersion::V3_7 | ProtocolVersion::V3_8 => server,
+        self.version = match server.min(ProtocolVersion::V3_8) {
+            version @ (ProtocolVersion::V3_7 | ProtocolVersion::V3_8) => version,
             _ => ProtocolVersion::V3_3,
         };
         self.transmit.extend_from_slice(&self.version.to_bytes());

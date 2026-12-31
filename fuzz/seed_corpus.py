@@ -33,6 +33,10 @@ TAKES_KEY_POSITIONS = struct.pack(">BxH4Hi", 0, 1, 0, 0, 720, 400, -258)
 WIDE_SCREEN = struct.pack(">HH", 4000, 128)
 WIDE_FILL = struct.pack(">BxH4Hi", 0, 1, 0, 0, 4000, 128, 7) + b"\x80\x01\x02\x03"
 
+# Nor this: a server above 3.8. These 3.8 recordings are also written with a Mac's version.
+ABOVE_3_8 = ("tigervnc-3.8-none", "tigervnc-3.8-vncauth", "tigervnc-3.8-vncauth-wrong-password",
+             "tightvnc-3.8-loopback-refused")
+
 DEFAULT_MAX_CUT_TEXT_LENGTH = 1 << 20
 OVERSIZED_CUT_TEXT = struct.pack(">B3xI", 3, DEFAULT_MAX_CUT_TEXT_LENGTH + 1) + b"text"
 
@@ -169,6 +173,9 @@ def main():
         for chunk in (0, 7):
             write("client_handshake", f"{name}-{chunk}", bytes([password, chunk]) + b)
             write("client_session", f"{name}-{chunk}", bytes([password, chunk]) + b)
+            if name in ABOVE_3_8:
+                write("client_handshake", f"{name}-{chunk}-above-3.8",
+                      bytes([password, chunk]) + b"RFB 003.889\n" + b[12:])
         # The recordings with messages are RFB 3.8 with one security type, None.
         if b[:12] != b"RFB 003.008\n" or b[12:14] != b"\x01\x01" or len(b) < 18 + 24:
             continue

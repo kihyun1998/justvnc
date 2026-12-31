@@ -155,25 +155,52 @@ fn leaves_extended_clipboard_out_where_the_clipboard_is_off() {
     );
 }
 
+fn version_answer(server: &[u8]) -> Vec<u8> {
+    let mut session = ClientSession::new(ClientConfig::default());
+    receive(&mut session, server).unwrap();
+    drain_transmit(&mut session)
+}
+
 #[test]
-fn answers_a_nonstandard_server_version_with_3_3() {
-    // RFC 6143 7.1.1: versions other than 3.3, 3.7 and 3.8 are interpreted as 3.3.
+fn answers_3_7_and_3_8_with_the_servers_own_version() {
+    for version in [b"RFB 003.007\n", b"RFB 003.008\n"] {
+        assert_eq!(version_answer(version), version);
+    }
+}
+
+#[test]
+fn answers_a_version_above_3_8_with_3_8() {
     for version in [
-        &b"RFB 003.889
-"[..],
-        b"RFB 004.001
-",
-        b"RFB 003.005
-",
+        b"RFB 003.009\n",
+        b"RFB 003.014\n",
+        b"RFB 003.889\n",
+        b"RFB 004.000\n",
+        b"RFB 004.001\n",
+        b"RFB 005.000\n",
     ] {
-        let mut session = ClientSession::new(ClientConfig::default());
-
-        receive(&mut session, version).unwrap();
-
         assert_eq!(
-            drain_transmit(&mut session),
-            b"RFB 003.003
-"
+            version_answer(version),
+            b"RFB 003.008\n",
+            "{}",
+            version.escape_ascii()
+        );
+    }
+}
+
+#[test]
+fn answers_any_other_version_with_3_3() {
+    for version in [
+        b"RFB 000.000\n",
+        b"RFB 002.009\n",
+        b"RFB 003.003\n",
+        b"RFB 003.005\n",
+        b"RFB 003.006\n",
+    ] {
+        assert_eq!(
+            version_answer(version),
+            b"RFB 003.003\n",
+            "{}",
+            version.escape_ascii()
         );
     }
 }
@@ -453,6 +480,72 @@ fn reports_tigervnc_rejecting_a_wrong_password_with_its_reason() {
         })
     );
     assert_eq!(drain_transmit(&mut session), rec.client);
+}
+
+/// What a 3.8 server sent, with the version a Mac reports in front.
+fn reporting_3_889(server: &[u8]) -> Vec<u8> {
+    [b"RFB 003.889\n", &server[VERSION_3_8.len()..]].concat()
+}
+
+#[test]
+fn logs_in_to_a_server_above_3_8_by_the_rules_of_3_8() {
+    // Version, security type None, ClientInit with the shared flag set.
+    let none = Recording {
+        server: TIGERVNC_NONE,
+        client: b"RFB 003.008\n\x01\x01",
+    };
+    for (rec, config) in [
+        (none, ClientConfig::default()),
+        (
+            recording!("tigervnc-3.8-vncauth"),
+            with_password("justvnc-secret"),
+        ),
+    ] {
+        let mut session = ClientSession::new(config);
+
+        receive(&mut session, &reporting_3_889(rec.server)).unwrap();
+
+        assert_eq!(
+            drain_transmit(&mut session),
+            [rec.client, SET_ENCODINGS].concat()
+        );
+        let Ok(Some(Event::Connected(desktop))) = session.poll_event() else {
+            panic!("expected Connected");
+        };
+        assert_eq!((desktop.width, desktop.height), (1024, 768));
+        assert_eq!(desktop.name.as_bytes(), b"justvnc-test");
+    }
+}
+
+#[test]
+fn reports_the_reason_when_a_server_above_3_8_fails_the_login() {
+    let rec = recording!("tigervnc-3.8-vncauth-wrong-password");
+    let mut session = ClientSession::new(with_password("wrong-pw"));
+
+    let result = receive(&mut session, &reporting_3_889(rec.server));
+
+    assert_eq!(
+        result,
+        Err(HandshakeError::SecurityFailed {
+            reason: Some("Authentication failure".into())
+        })
+    );
+    assert_eq!(drain_transmit(&mut session), rec.client);
+}
+
+#[test]
+fn reports_the_reason_when_a_server_above_3_8_refuses_the_connection() {
+    let mut session = ClientSession::new(ClientConfig::default());
+
+    let result = receive(&mut session, &reporting_3_889(TIGHTVNC_REFUSED));
+
+    assert_eq!(
+        result,
+        Err(HandshakeError::ConnectionRefused {
+            reason: "Sorry, loopback connections are not enabled".into()
+        })
+    );
+    assert_eq!(drain_transmit(&mut session), b"RFB 003.008\n");
 }
 
 fn assert_connects_to_x11vnc(rec: Recording, config: ClientConfig) {
