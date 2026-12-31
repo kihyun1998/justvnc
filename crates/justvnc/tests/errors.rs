@@ -64,12 +64,6 @@ fn says_what_happened() {
             "the peer's ProtocolVersion message is malformed",
         ),
         (
-            Box::new(HandshakeError::UnsupportedVersion {
-                server: ProtocolVersion { major: 4, minor: 1 },
-            }),
-            "the server speaks RFB 4.1, which is not supported",
-        ),
-        (
             Box::new(HandshakeError::UnsupportedClientVersion {
                 client: ProtocolVersion { major: 5, minor: 0 },
             }),

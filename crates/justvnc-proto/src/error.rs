@@ -5,8 +5,6 @@ use crate::{AlteredMessage, ProtocolVersion, Rect};
 pub enum HandshakeError {
     /// The peer's ProtocolVersion message is not "RFB xxx.yyy\n".
     MalformedVersion,
-    /// The server offers a version this session does not speak.
-    UnsupportedVersion { server: ProtocolVersion },
     /// The client asked for a version other than RFB 3.x (server role).
     UnsupportedClientVersion { client: ProtocolVersion },
     /// The server refused the connection before authentication, with its reason.
@@ -112,11 +110,6 @@ impl std::fmt::Display for HandshakeError {
             Self::MalformedVersion => {
                 f.write_str("the peer's ProtocolVersion message is malformed")
             }
-            Self::UnsupportedVersion { server } => write!(
-                f,
-                "the server speaks RFB {}.{}, which is not supported",
-                server.major, server.minor
-            ),
             Self::UnsupportedClientVersion { client } => write!(
                 f,
                 "the client asked for RFB {}.{}, which is not supported",
